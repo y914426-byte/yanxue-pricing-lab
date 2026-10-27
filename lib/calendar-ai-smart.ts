@@ -7,6 +7,8 @@ export interface ActivityDetail {
   id?: string;
   name: string;
   date: string;
+  startTime?: string;
+  duration?: string;
   audience?: string;
   people?: number;
   place?: string;

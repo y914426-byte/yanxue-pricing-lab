@@ -4,6 +4,7 @@
  */
 
 import { ActivityDetail } from './calendar-ai-smart';
+import { formatActivityTimeSlot } from './beijing-time';
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
@@ -32,6 +33,7 @@ export function exportEventsToExcel(events: ActivityDetail[], filename = '江南
     '序号',
     '活动日期',
     '星期',
+    '活动时间与时长',
     '活动主题',
     '状态',
     '研学对象',
@@ -55,6 +57,7 @@ export function exportEventsToExcel(events: ActivityDetail[], filename = '江南
   // 数据行
   events.forEach((e, idx) => {
     const weekday = getWeekday(e.date);
+    const timeSlot = formatActivityTimeSlot(e.startTime, e.duration);
     const statusText = STATUS_LABELS[e.status || ''] || e.status || '待定';
     const flowText = (e.flow || '').replace(/\n/g, '<br/>');
     const matsText = (e.materials || [])
@@ -65,7 +68,7 @@ export function exportEventsToExcel(events: ActivityDetail[], filename = '江南
 
     const rowBg = idx % 2 === 0 ? '#ffffff' : '#fbfaf7';
     const statusBg =
-      e.status === 'confirmed'
+      e.status === 'completed' || e.status === 'confirmed'
         ? '#edf5ef; color: #27563c; font-weight: bold;'
         : '#fef7ec; color: #d97706; font-weight: bold;';
 
@@ -73,6 +76,7 @@ export function exportEventsToExcel(events: ActivityDetail[], filename = '江南
       <td style="padding: 8px 10px; border: 1px solid #e2ddd3; text-align: center; vertical-align: top;">${idx + 1}</td>
       <td style="padding: 8px 10px; border: 1px solid #e2ddd3; text-align: center; vertical-align: top; font-weight: bold;">${e.date}</td>
       <td style="padding: 8px 10px; border: 1px solid #e2ddd3; text-align: center; vertical-align: top;">${weekday}</td>
+      <td style="padding: 8px 10px; border: 1px solid #e2ddd3; text-align: center; vertical-align: top; font-family: monospace; font-weight: bold; color: #27563c;">${timeSlot}</td>
       <td style="padding: 8px 12px; border: 1px solid #e2ddd3; vertical-align: top; font-weight: bold; color: #1e2c22;">${e.name}</td>
       <td style="padding: 8px 10px; border: 1px solid #e2ddd3; text-align: center; vertical-align: top; background-color: ${statusBg}">${statusText}</td>
       <td style="padding: 8px 10px; border: 1px solid #e2ddd3; text-align: center; vertical-align: top;">${e.audience || '-'}</td>
@@ -129,6 +133,7 @@ export function exportEventsToCSV(events: ActivityDetail[], filename = '研学�
     '序号',
     '活动日期',
     '星期',
+    '开始时间与时长',
     '活动名称',
     '状态',
     '研学对象',
@@ -151,6 +156,7 @@ export function exportEventsToCSV(events: ActivityDetail[], filename = '研学�
 
   events.forEach((e, idx) => {
     const weekday = getWeekday(e.date);
+    const timeSlot = formatActivityTimeSlot(e.startTime, e.duration);
     const statusText = STATUS_LABELS[e.status || ''] || e.status || '';
     const flowText = (e.flow || '').replace(/\r?\n/g, '；');
     const matsText = (e.materials || [])
@@ -164,6 +170,7 @@ export function exportEventsToCSV(events: ActivityDetail[], filename = '研学�
         idx + 1,
         e.date,
         weekday,
+        timeSlot,
         e.name,
         statusText,
         e.audience || '',
@@ -202,6 +209,7 @@ export function printActivityDocument(event: ActivityDetail) {
   }
 
   const statusText = STATUS_LABELS[event.status || ''] || event.status || '已确认';
+  const timeSlot = formatActivityTimeSlot(event.startTime, event.duration);
   const mats = event.materials || [];
   const doneCount = mats.filter((m) => m.done).length;
 
@@ -225,7 +233,9 @@ export function printActivityDocument(event: ActivityDetail) {
           <td style="padding: 6px 8px; border: 1px solid #ccc; font-weight: bold;">${m.name}</td>
           <td style="padding: 6px 8px; border: 1px solid #ccc; text-align: center; width: 80px;">${m.qty}</td>
           <td style="padding: 6px 8px; border: 1px solid #ccc; color: #666; font-size: 12px;">${m.note || '-'}</td>
-          <td style="padding: 6px 8px; border: 1px solid #ccc; text-align: center; width: 70px; font-weight: bold; color: ${m.done ? '#27563c' : '#c2410c'};">
+          <td style="padding: 6px 8px; border: 1px solid #ccc; text-align: center; width: 70px; font-weight: bold; color: ${
+            m.done ? '#27563c' : '#c2410c'
+          };">
             ${m.done ? '☑ 已备齐' : '☐ 待准备'}
           </td>
         </tr>`
@@ -270,7 +280,7 @@ export function printActivityDocument(event: ActivityDetail) {
         <div class="header">
           <div class="sub">江南农耕研学 · 现场营运执行工作单</div>
           <div class="title">${event.name}</div>
-          <div class="sub">活动日期：${event.date} | 状态：【${statusText}】</div>
+          <div class="sub">活动日期：${event.date} | 活动时间：${timeSlot} | 状态：【${statusText}】</div>
         </div>
 
         <div class="meta-grid">

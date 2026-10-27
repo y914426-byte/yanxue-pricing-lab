@@ -4,10 +4,14 @@
  * 支持日程提醒闹钟（提前1天、提前2小时弹窗通知）
  */
 
+import { computeEndTime } from './beijing-time';
+
 export interface CalendarEventItem {
   id: string;
   name: string;
   date: string; // YYYY-MM-DD
+  startTime?: string; // HH:mm
+  duration?: string;
   audience?: string;
   people?: number;
   place?: string;
@@ -17,13 +21,20 @@ export interface CalendarEventItem {
   note?: string;
 }
 
+function toICSTimeStr(hhmm = '09:00'): string {
+  const clean = (hhmm || '09:00').trim();
+  const m = clean.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return '090000';
+  return `${String(m[1]).padStart(2, '0')}${m[2]}00`;
+}
+
 function formatDateToICS(dateStr: string, timeStr = '090000'): string {
   // dateStr: YYYY-MM-DD -> YYYYMMDDT090000
   const clean = dateStr.replace(/-/g, '');
   return `${clean}T${timeStr}`;
 }
 
-function formatEndDateToICS(dateStr: string, timeStr = '170000'): string {
+function formatEndDateToICS(dateStr: string, timeStr = '110000'): string {
   const clean = dateStr.replace(/-/g, '');
   return `${clean}T${timeStr}`;
 }
@@ -45,8 +56,10 @@ export function generateSingleEventICS(event: CalendarEventItem): string {
     .replace(/[-:]/g, '')
     .replace(/\.\d{3}/, '');
 
-  const dtStart = formatDateToICS(event.date, '090000');
-  const dtEnd = formatEndDateToICS(event.date, '170000');
+  const startHHMM = event.startTime || '09:00';
+  const endHHMM = computeEndTime(startHHMM, event.duration || '2小时');
+  const dtStart = formatDateToICS(event.date, toICSTimeStr(startHHMM));
+  const dtEnd = formatEndDateToICS(event.date, toICSTimeStr(endHHMM));
   const uid = `yanxue-${event.id || Date.now()}@yanxue-pricing-lab.pages.dev`;
 
   const summary = `【农耕研学】${event.name}`;
@@ -55,7 +68,7 @@ export function generateSingleEventICS(event: CalendarEventItem): string {
   // 拼接详情说明
   const details = [
     `活动名称：${event.name}`,
-    `活动日期：${event.date}`,
+    `活动日期：${event.date} ${startHHMM} - ${endHHMM}（持续 ${event.duration || '2小时'}）`,
     `活动场地：${location}`,
     `参与人群：${event.audience || '未指定'}（预计 ${event.people || 0} 人）`,
     event.flow ? `\n【行程流程】\n${event.flow}` : '',
@@ -128,15 +141,17 @@ export function downloadBatchICS(events: CalendarEventItem[], title = '研学排
     .replace(/\.\d{3}/, '');
 
   const vevents = events.map((event) => {
-    const dtStart = formatDateToICS(event.date, '090000');
-    const dtEnd = formatEndDateToICS(event.date, '170000');
+    const startHHMM = event.startTime || '09:00';
+    const endHHMM = computeEndTime(startHHMM, event.duration || '2小时');
+    const dtStart = formatDateToICS(event.date, toICSTimeStr(startHHMM));
+    const dtEnd = formatEndDateToICS(event.date, toICSTimeStr(endHHMM));
     const uid = `yanxue-${event.id || Math.random()}@yanxue-pricing-lab.pages.dev`;
     const summary = `【农耕研学】${event.name}`;
     const location = event.place || '江南农耕文化园研学基地';
 
     const details = [
       `活动名称：${event.name}`,
-      `活动日期：${event.date}`,
+      `活动日期：${event.date} ${startHHMM}-${endHHMM} (${event.duration || '2小时'})`,
       `场地：${location}`,
       `人数：${event.people || 0} 人`,
       event.flow ? `流程：${event.flow}` : '',

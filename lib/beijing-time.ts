@@ -96,6 +96,53 @@ export function getShanghaiNow(): { dateStr: string; timeStr: string } {
 }
 
 /**
+ * 从持续时长文本（如 "2小时"、"2.5小时"、"90分钟"、"半天 (3小时)"、"全天 (6小时)"）解析分钟数
+ */
+export function parseDurationMinutes(duration?: string | null): number {
+  if (!duration) return 120;
+  const s = String(duration).trim();
+  const minMatch = s.match(/(\d+(?:\.\d+)?)\s*分/);
+  if (minMatch) return Math.round(Number(minMatch[1]));
+  const hourMatch = s.match(/(\d+(?:\.\d+)?)\s*(?:小时|h|H|时)/);
+  if (hourMatch) return Math.round(Number(hourMatch[1]) * 60);
+  if (s.includes('全天')) return 360;
+  if (s.includes('半天')) return 180;
+  const numOnly = s.match(/^(\d+(?:\.\d+)?)$/);
+  if (numOnly) return Math.round(Number(numOnly[1]) * 60);
+  return 120;
+}
+
+/**
+ * 根据开始时间 (HH:mm) 与持续时间文本计算结束时间 (HH:mm)
+ */
+export function computeEndTime(startTime?: string | null, duration?: string | null): string {
+  const cleanStart = startTime && /^\d{1,2}:\d{2}$/.test(startTime.trim()) ? startTime.trim() : '09:00';
+  const [h, m] = cleanStart.split(':').map(Number);
+  const addMins = parseDurationMinutes(duration);
+  const totalMins = Math.min(23 * 60 + 59, h * 60 + m + addMins);
+  const endH = String(Math.floor(totalMins / 60)).padStart(2, '0');
+  const endM = String(totalMins % 60).padStart(2, '0');
+  return `${endH}:${endM}`;
+}
+
+/**
+ * 格式化展示开始时间、结束时间与持续时长，例如 "09:00-11:00 (2小时)"
+ */
+export function formatActivityTimeSlot(
+  startTime?: string | null,
+  duration?: string | null,
+  compact = false
+): string {
+  const start = startTime && /^\d{1,2}:\d{2}$/.test(startTime.trim()) ? startTime.trim().padStart(5, '0') : '09:00';
+  const dur = duration && duration.trim() ? duration.trim() : '2小时';
+  const end = computeEndTime(start, dur);
+  if (compact) {
+    return `${start} · ${dur}`;
+  }
+  return `${start} - ${end}（${dur}）`;
+}
+
+/**
  * 判断日历中的某场活动是否已经结束（用于展示“活动复盘”与“上传照片”入口）
  * @param eventDate 活动日期 YYYY-MM-DD
  * @param endTime 可选活动结束时间 HH:mm（如未提供，则默认为当天 17:30 以后或按日期判断）

@@ -4,44 +4,45 @@ import { useEffect, useMemo, useState } from 'react';
 import { GoogleSignIn } from '@/components/google-sign-in';
 import { QQSignIn } from '@/components/qq-sign-in';
 import { GlobalNav } from '@/components/global-nav';
-import { downloadEventICS, downloadBatchICS } from '@/lib/calendar-ics';
-import { 
-  Calendar as CalendarIcon, 
-  Clock, 
-  MapPin, 
-  Users, 
-  CheckCircle2, 
-  AlertCircle, 
-  ArrowRight, 
-  Plus, 
-  Trash2, 
-  Copy, 
-  Calculator, 
+import { downloadEventICS } from '@/lib/calendar-ics';
+import {
+  Calendar as CalendarIcon,
+  Clock,
+  MapPin,
+  Users,
+  CheckCircle2,
+  AlertCircle,
+  ArrowRight,
+  Plus,
+  Trash2,
+  Copy,
+  Calculator,
   Sparkles,
   PackageCheck,
   ChevronLeft,
   ChevronRight,
   Bell,
   Mail,
-  ShieldCheck,
-  UserPlus,
   Download,
   ClipboardCheck,
   Camera,
   MessageSquare,
   Share2,
   AlertTriangle,
-  FileSpreadsheet,
-  Printer,
   Check,
-  Send,
-  Eye,
-  Filter,
   ChevronDown,
-  MoreHorizontal
+  RotateCcw,
+  Timer
 } from 'lucide-react';
 import { PermissionManagementModal } from '@/components/permission-management-modal';
-import { getBeijingToday, getBeijingMonth, isBeijingToday, isActivityCompleted } from '@/lib/beijing-time';
+import {
+  getBeijingToday,
+  getBeijingMonth,
+  isBeijingToday,
+  isActivityCompleted,
+  computeEndTime,
+  formatActivityTimeSlot
+} from '@/lib/beijing-time';
 import { ActivityReviewDrawer } from '@/components/ActivityReviewDrawer';
 import { canUploadActivityPhotos } from '@/lib/calendar-permissions';
 import { CalendarShareModal } from '@/components/calendar/CalendarShareModal';
@@ -52,12 +53,13 @@ import {
   smartGenerateMaterials,
   smartGeneratePrecautions,
 } from '@/lib/calendar-ai-smart';
-import { exportEventsToExcel } from '@/lib/calendar-excel';
 
 type M = { name: string; qty: string; note: string; done: boolean };
 type E = {
   id: string;
   date: string;
+  startTime?: string;
+  duration?: string;
   name: string;
   audience: string;
   people: number;
@@ -78,9 +80,14 @@ const labels: Record<string, string> = {
   cancelled: '已取消',
 };
 
+const START_TIME_PRESETS = ['08:30', '09:00', '09:30', '10:00', '13:00', '13:30', '14:00', '15:00'];
+const DURATION_PRESETS = ['1.5小时', '2小时', '2.5小时', '半天 (3小时)', '4小时', '全天 (6小时)'];
+
 const blank = (): E => ({
   id: '',
   date: getBeijingToday(),
+  startTime: '09:00',
+  duration: '半天 (3小时)',
   name: '',
   audience: '',
   people: 0,
@@ -92,7 +99,8 @@ const blank = (): E => ({
     { name: '水稻收割物料与手套', qty: '按人均 1 份', note: '劳作手作', done: false },
     { name: '随队便携急救医药箱', qty: '1 箱', note: '应急防护', done: true },
   ],
-  precautions: '👟【穿戴建议】请所有营员穿着透气长衣长裤与防滑运动鞋，带遮阳草帽。\n🌾【农具安全】镰刀等工具刀刃向外，听从主导师指挥，低幼儿童需家长陪同劳作。\n🦟【防暑防虫】基地日照充足，请自备防晒霜与驱蚊液，多补充温水，若有不适立即报告。',
+  precautions:
+    '👟【穿戴建议】请所有营员穿着透气长衣长裤与防滑运动鞋，带遮阳草帽。\n🌾【农具安全】镰刀等工具刀刃向外，听从主导师指挥，低幼儿童需家长陪同劳作。\n🦟【防暑防虫】基地日照充足，请自备防晒霜与驱蚊液，多补充温水，若有不适立即报告。',
   note: '',
 });
 
@@ -107,8 +115,9 @@ const quickMaterialPresets = [
 ];
 
 export default function Calendar() {
+  const currentBeijingMonth = getBeijingMonth();
   const [events, setEvents] = useState<E[]>([]);
-  const [month, setMonth] = useState(getBeijingMonth());
+  const [month, setMonth] = useState(currentBeijingMonth);
   const [current, setCurrent] = useState<E | null>(null);
   const [form, setForm] = useState<E>(blank());
   const [editing, setEditing] = useState(false);
@@ -145,7 +154,7 @@ export default function Calendar() {
   const [toastMessage, setToastMessage] = useState('');
   const showToast = (msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(''), 2500);
+    setTimeout(() => setToastMessage(''), 2600);
   };
 
   // 权限管理弹窗状态
@@ -171,7 +180,9 @@ export default function Calendar() {
 
   // 打开具体某天的微信分享
   const openDailyShare = (dateStr: string) => {
-    const dayEvents = events.filter((e) => e.date === dateStr);
+    const dayEvents = events
+      .filter((e) => e.date === dateStr)
+      .sort((a, b) => (a.startTime || '09:00').localeCompare(b.startTime || '09:00'));
     setShareEvent(null);
     setShareDailyDate(dateStr);
     setShareDailyEvents(dayEvents);
@@ -222,7 +233,11 @@ export default function Calendar() {
       const r = await fetch('/api/learning-calendar', { cache: 'no-store' });
       const d = (await r.json()) as any;
       if (!r.ok) throw new Error(d.error);
-      const loadedEvents: E[] = d.events || [];
+      const loadedEvents: E[] = (d.events || []).map((ev: E) => ({
+        ...ev,
+        startTime: ev.startTime || '09:00',
+        duration: ev.duration || '2小时',
+      }));
       setEvents(loadedEvents);
       setCanEdit(!!d.canEdit);
       setIsAdmin(!!d.isAdmin);
@@ -306,12 +321,17 @@ export default function Calendar() {
   useEffect(() => {
     void load();
     void loadAccount();
-    // 检查 url query 是否有 action=new 或 date
+    // 检查 url query 是否有 action=new 或 date 或 month
     if (typeof window !== 'undefined') {
       const p = new URLSearchParams(window.location.search);
       if (p.get('action') === 'new') {
         setForm(blank());
         setEditing(true);
+      }
+      const targetMonth = p.get('month');
+      if (targetMonth && /^\d{4}-\d{2}$/.test(targetMonth)) {
+        setMonth(targetMonth);
+        setSelectedDate(targetMonth + '-01');
       }
       const targetDate = p.get('date');
       if (targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
@@ -321,15 +341,27 @@ export default function Calendar() {
     }
   }, []);
 
-  const monthEvents = useMemo(() => events.filter((e) => e.date.startsWith(month)), [events, month]);
+  // 按日期 + 开始时间升序排列
+  const monthEvents = useMemo(
+    () =>
+      events
+        .filter((e) => e.date.startsWith(month))
+        .sort(
+          (a, b) =>
+            a.date.localeCompare(b.date) ||
+            (a.startTime || '09:00').localeCompare(b.startTime || '09:00')
+        ),
+    [events, month]
+  );
+
   const list = useMemo(
     () =>
       monthEvents.filter(
         (e) =>
           (!query ||
-            `${e.name} ${e.audience} ${e.place} ${e.flow} ${e.note} ${e.precautions || ''} ${e.materials
-              .map((x) => x.name + ' ' + x.note)
-              .join(' ')}`
+            `${e.name} ${e.audience} ${e.place} ${e.startTime || ''} ${e.duration || ''} ${e.flow} ${e.note} ${
+              e.precautions || ''
+            } ${e.materials.map((x) => x.name + ' ' + x.note).join(' ')}`
               .toLowerCase()
               .includes(query.trim().toLowerCase())) &&
           (statusFilter === 'all' ||
@@ -340,21 +372,47 @@ export default function Calendar() {
     [monthEvents, query, statusFilter]
   );
 
-  const selectedDayEvents = list.filter((e) => e.date === selectedDate);
-  const stats = useMemo(
-    () => ({
+  // 统计所有有活动的月份以及前后常用月份，供快速切换按钮使用
+  const quickMonths = useMemo(() => {
+    const [cy, cm] = currentBeijingMonth.split('-').map(Number);
+    const set = new Set<string>();
+    for (let offset = -2; offset <= 3; offset++) {
+      const d = new Date(cy, cm - 1 + offset, 1);
+      set.add(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+    }
+    events.forEach((e) => {
+      if (e.date && e.date.length >= 7) set.add(e.date.slice(0, 7));
+    });
+    set.add(month);
+    return Array.from(set).sort();
+  }, [events, currentBeijingMonth, month]);
+
+  const stats = useMemo(() => {
+    const activeDays = new Set(monthEvents.map((e) => e.date)).size;
+    const completed = monthEvents.filter((e) => e.status === 'completed').length;
+    const confirmed = monthEvents.filter((e) => e.status === 'confirmed').length;
+    const pending = monthEvents.filter((e) => e.status === 'pending' || e.status === 'booking').length;
+    const unreadyMaterials = monthEvents.reduce(
+      (n, e) => n + (e.materials || []).filter((m) => !m.done).length,
+      0
+    );
+    return {
       total: monthEvents.length,
+      activeDays,
       people: monthEvents.reduce((s, e) => s + Number(e.people || 0), 0),
-      confirmed: monthEvents.filter((e) => e.status === 'confirmed').length,
-      pending: monthEvents.filter((e) => e.status === 'pending' || e.status === 'booking').length,
-    }),
-    [monthEvents]
-  );
+      completed,
+      confirmed,
+      pending,
+      unreadyMaterials,
+    };
+  }, [monthEvents]);
 
   const [y, m] = month.split('-').map(Number);
+  const isCurrentBeijingMonth = month === currentBeijingMonth;
   const first = new Date(y, m - 1, 1).getDay();
   const count = new Date(y, m, 0).getDate();
-  const days = Array.from({ length: 42 }, (_, i) => {
+  const totalCells = Math.ceil((first + count) / 7) * 7;
+  const days = Array.from({ length: totalCells }, (_, i) => {
     const n = i - first + 1;
     return n > 0 && n <= count ? n : null;
   });
@@ -377,7 +435,11 @@ export default function Calendar() {
       setError('请选择有效日期');
       return;
     }
-    const body = form.id ? form : { ...form, id: crypto.randomUUID() };
+    const body: E = {
+      ...(form.id ? form : { ...form, id: crypto.randomUUID() }),
+      startTime: (form.startTime || '09:00').trim() || '09:00',
+      duration: (form.duration || '2小时').trim() || '2小时',
+    };
     try {
       setSaving(true);
       const r = await fetch('/api/learning-calendar', {
@@ -388,6 +450,7 @@ export default function Calendar() {
       const d = (await r.json()) as any;
       if (!r.ok) throw new Error(d.error || '保存失败');
       setEditing(false);
+      showToast(form.id ? '✓ 活动修改已保存' : '🎉 新研学活动已排期');
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : '保存失败');
@@ -398,7 +461,18 @@ export default function Calendar() {
 
   const updateStatusDirect = async (event: E, newStatus: string) => {
     const next = { ...event, status: newStatus };
-    setCurrent(next);
+    setEvents((prev) => prev.map((x) => (x.id === event.id ? next : x)));
+    if (current && current.id === event.id) {
+      setCurrent(next);
+    }
+    if (!canEdit) {
+      showToast(
+        newStatus === 'completed'
+          ? `✓ 已标记「${event.name}」为已完成（访客预览）`
+          : `已切换「${event.name}」状态为${labels[newStatus] || newStatus}`
+      );
+      return;
+    }
     try {
       const r = await fetch('/api/learning-calendar', {
         method: 'PUT',
@@ -407,10 +481,23 @@ export default function Calendar() {
       });
       const d = (await r.json()) as any;
       if (!r.ok) throw new Error(d.error || '状态保存失败');
+      showToast(
+        newStatus === 'completed'
+          ? `🎉 已将「${event.name}」标记为已完成！`
+          : `✓ 已将「${event.name}」状态更新为「${labels[newStatus] || newStatus}」`
+      );
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : '状态保存失败');
+      await load();
     }
+  };
+
+  // 一键切换活动“已完成 / 未完成(已确定)”状态
+  const toggleEventCompleted = async (event: E, ev?: React.MouseEvent) => {
+    if (ev) ev.stopPropagation();
+    const nextStatus = event.status === 'completed' ? 'confirmed' : 'completed';
+    await updateStatusDirect(event, nextStatus);
   };
 
   const updateMaterials = async (event: E, index: number) => {
@@ -455,7 +542,7 @@ export default function Calendar() {
     const r = await fetch('/api/learning-calendar', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({id}),
+      body: JSON.stringify({ id }),
     });
     const d = (await r.json()) as any;
     if (!r.ok) {
@@ -494,13 +581,13 @@ export default function Calendar() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#faf9f6] text-[#1c1917]">
+    <div className="min-h-screen flex flex-col bg-[#faf9f5] text-[#1c1917]">
       <GlobalNav
         active="calendar"
         hideCta={true}
         extraRight={
           <div className="flex items-center gap-1.5 sm:gap-2">
-            {/* 紧凑型排期工具下拉菜单，大幅节约顶栏横向空间 */}
+            {/* 紧凑型排期工具下拉菜单 */}
             <div className="relative">
               <button
                 type="button"
@@ -532,7 +619,7 @@ export default function Calendar() {
                         className="w-full text-left px-3 py-2 hover:bg-emerald-50 hover:text-emerald-900 flex items-center gap-2 transition-colors font-medium"
                       >
                         <Share2 className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>微信分享本月排期</span>
+                        <span>微信分享当月排期</span>
                       </button>
                       <button
                         onClick={() => {
@@ -551,7 +638,6 @@ export default function Calendar() {
                           onClick={() => {
                             setHeaderMoreOpen(false);
                             setShowPermissions(true);
-                            void loadPermissions();
                           }}
                           className="w-full text-left px-3 py-2 hover:bg-stone-50 flex items-center gap-2 transition-colors"
                         >
@@ -573,7 +659,8 @@ export default function Calendar() {
                 }}
                 className="global-btn-cta text-xs px-3 py-1.5 whitespace-nowrap"
               >
-                <Plus className="w-3.5 h-3.5" /> <span className="hidden xs:inline">新建活动</span><span className="xs:hidden">新建</span>
+                <Plus className="w-3.5 h-3.5" /> <span className="hidden xs:inline">新建活动</span>
+                <span className="xs:hidden">新建</span>
               </button>
             )}
           </div>
@@ -581,25 +668,27 @@ export default function Calendar() {
       />
       <style>{calendarStyles}</style>
 
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-8 py-8 space-y-6">
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-8 py-6 sm:py-8 space-y-6">
         {/* 顶部标题区 */}
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-end gap-4 pb-4 border-b border-stone-200/80">
           <div>
             <div className="flex items-center gap-2 text-xs font-semibold tracking-wider uppercase text-emerald-800 mb-1">
-              <span>🌾 研学排期 · 履约协同中心</span>
+              <span>🌾 研学排期 · 多场次时间轴与履约中心</span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-serif font-bold text-stone-900 tracking-tight">
               研学排期日历
             </h1>
             <p className="text-xs sm:text-sm text-stone-600 mt-1">
-              全生命周期统筹出团日程、参与规模、物资备货与手机/电脑日历双重提醒
+              支持单日多场次活动排期（精确到开始时间与持续时长）、一键标记活动完成状态及任意月份运营统计切换
             </p>
           </div>
 
           <div className="flex items-center gap-3 flex-wrap">
             {account?.user ? (
               <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border border-stone-200 text-xs text-stone-600 shadow-sm">
-                <span>当前登录：<strong className="text-stone-900">{account.user.email}</strong></span>
+                <span>
+                  当前登录：<strong className="text-stone-900">{account.user.email}</strong>
+                </span>
                 {isAdmin ? (
                   <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 font-semibold border border-emerald-200/60">
                     超级管理员
@@ -655,99 +744,250 @@ export default function Calendar() {
               <AlertCircle className="w-4 h-4 flex-shrink-0" />
               <span>{error}</span>
             </div>
-            <button onClick={load} className="underline text-xs hover:text-red-900">重新加载</button>
+            <button onClick={load} className="underline text-xs hover:text-red-900">
+              重新加载
+            </button>
           </div>
         )}
 
-        {/* 月度统计卡片：高对比度、大字号清晰易读 */}
-        <section className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-          <div className="p-5 rounded-xl bg-white border border-stone-200 shadow-xs hover:border-[#27563c]/40 transition-all flex items-center justify-between">
-            <div>
-              <span className="text-xs font-medium text-stone-500 block">本月活动场次</span>
-              <div className="mt-1.5 flex items-baseline gap-1">
-                <span className="text-2xl font-serif font-bold text-stone-900">{stats.total}</span>
-                <span className="text-xs text-stone-500">场</span>
+        {/* 月度选择与统计概览面板 (默认本月，可一键切换任意月份查看对应统计) */}
+        <section className="rounded-2xl bg-white border border-[#e3ded2] shadow-xs p-5 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3.5 border-b border-[#f1eee5]">
+            <div className="flex items-center gap-3 flex-wrap">
+              <div className="flex items-center gap-1.5 bg-[#f8f7f2] p-1 rounded-xl border border-[#e3ded2]">
+                <button
+                  aria-label="上个月"
+                  onClick={() => shift(-1)}
+                  className="w-8 h-8 rounded-lg bg-white hover:bg-[#edf5ef] border border-stone-200/80 flex items-center justify-center text-stone-700 hover:text-[#27563c] transition-colors shadow-2xs"
+                  title="查看上个月统计与排期"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <div className="relative flex items-center px-2">
+                  <strong className="text-base sm:text-lg font-serif font-extrabold text-[#1e2c22] min-w-[115px] text-center">
+                    {y} 年 {m} 月
+                  </strong>
+                  <input
+                    type="month"
+                    aria-label="选择统计月份"
+                    value={month}
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        setMonth(e.target.value);
+                        setSelectedDate(e.target.value + '-01');
+                      }
+                    }}
+                    className="ml-1 text-xs px-2 py-1 rounded-lg border border-stone-200 bg-white text-stone-700 cursor-pointer hover:border-[#27563c] focus:outline-none"
+                    title="直接选择任意年月"
+                  />
+                </div>
+                <button
+                  aria-label="下个月"
+                  onClick={() => shift(1)}
+                  className="w-8 h-8 rounded-lg bg-white hover:bg-[#edf5ef] border border-stone-200/80 flex items-center justify-center text-stone-700 hover:text-[#27563c] transition-colors shadow-2xs"
+                  title="查看下个月统计与排期"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
               </div>
+
+              {isCurrentBeijingMonth ? (
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1 rounded-full bg-[#edf5ef] text-[#27563c] border border-[#c9e3d2]">
+                  <span className="w-2 h-2 rounded-full bg-emerald-600 animate-pulse" />
+                  当前默认：本月实时情况
+                </span>
+              ) : (
+                <button
+                  onClick={() => {
+                    setMonth(currentBeijingMonth);
+                    setSelectedDate(getBeijingToday());
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-full bg-[#27563c] text-white hover:bg-[#1e4530] shadow-2xs transition-colors"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>回到本月 ({currentBeijingMonth})</span>
+                </button>
+              )}
             </div>
-            <CalendarIcon className="w-5 h-5 text-[#27563c]" />
+
+            {/* 快捷月份切换胶囊条 */}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11px] font-semibold text-stone-400 mr-1">快速切换月份：</span>
+              {quickMonths.map((qm) => {
+                const isSelected = qm === month;
+                const isCur = qm === currentBeijingMonth;
+                const countInMonth = events.filter((e) => e.date.startsWith(qm)).length;
+                const [qy, qmNum] = qm.split('-').map(Number);
+                return (
+                  <button
+                    key={qm}
+                    onClick={() => {
+                      setMonth(qm);
+                      setSelectedDate(qm + '-01');
+                    }}
+                    className={`text-xs px-2.5 py-1 rounded-lg font-semibold transition-all flex items-center gap-1 border ${
+                      isSelected
+                        ? 'bg-[#27563c] text-white border-[#27563c] shadow-2xs'
+                        : 'bg-[#faf9f5] text-stone-600 border-stone-200 hover:border-[#27563c]/50 hover:text-[#27563c]'
+                    }`}
+                  >
+                    <span>
+                      {qy !== Number(currentBeijingMonth.slice(0, 4)) ? `${qy}年` : ''}
+                      {qmNum}月{isCur ? '(本月)' : ''}
+                    </span>
+                    {countInMonth > 0 && (
+                      <span
+                        className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                          isSelected ? 'bg-white/20 text-white' : 'bg-emerald-100 text-emerald-900'
+                        }`}
+                      >
+                        {countInMonth}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          <div className="p-5 rounded-xl bg-white border border-stone-200 shadow-xs hover:border-[#27563c]/40 transition-all flex items-center justify-between">
-            <div>
-              <span className="text-xs font-medium text-stone-500 block">预计参与总人数</span>
-              <div className="mt-1.5 flex items-baseline gap-1">
-                <span className="text-2xl font-serif font-bold text-[#27563c]">{stats.people.toLocaleString()}</span>
+          {/* 5 维月度核心指标卡片 */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
+            <div className="p-4 rounded-xl bg-[#faf9f5] border border-[#e8e3d8] hover:border-[#27563c]/40 transition-all flex flex-col justify-between">
+              <div className="flex items-center justify-between text-stone-500">
+                <span className="text-xs font-semibold">
+                  {isCurrentBeijingMonth ? '本月活动总数' : `${m}月活动总数`}
+                </span>
+                <CalendarIcon className="w-4 h-4 text-[#27563c]" />
+              </div>
+              <div className="mt-2 flex items-baseline gap-1.5">
+                <span className="text-2xl sm:text-3xl font-serif font-extrabold text-stone-900">
+                  {stats.total}
+                </span>
+                <span className="text-xs text-stone-500">场</span>
+              </div>
+              <span className="text-[11px] text-stone-400 mt-1 block">
+                分布在 {stats.activeDays} 个出团日
+              </span>
+            </div>
+
+            <div className="p-4 rounded-xl bg-[#faf9f5] border border-[#e8e3d8] hover:border-[#27563c]/40 transition-all flex flex-col justify-between">
+              <div className="flex items-center justify-between text-stone-500">
+                <span className="text-xs font-semibold">预计参与总人数</span>
+                <Users className="w-4 h-4 text-[#27563c]" />
+              </div>
+              <div className="mt-2 flex items-baseline gap-1.5">
+                <span className="text-2xl sm:text-3xl font-serif font-extrabold text-[#27563c]">
+                  {stats.people.toLocaleString()}
+                </span>
                 <span className="text-xs text-stone-500">人</span>
               </div>
+              <span className="text-[11px] text-stone-400 mt-1 block">
+                场均约 {stats.total ? Math.round(stats.people / stats.total) : 0} 人/场
+              </span>
             </div>
-            <Users className="w-5 h-5 text-[#27563c]" />
-          </div>
 
-          <div className="p-5 rounded-xl bg-white border border-stone-200 shadow-xs hover:border-emerald-300 transition-all flex items-center justify-between">
-            <div>
-              <span className="text-xs font-medium text-stone-500 block">已确定活动</span>
-              <div className="mt-1.5 flex items-baseline gap-1">
-                <span className="text-2xl font-serif font-bold text-emerald-700">{stats.confirmed}</span>
-                <span className="text-xs text-stone-500">场</span>
+            <div
+              onClick={() => setStatusFilter(statusFilter === 'completed' ? 'all' : 'completed')}
+              className={`p-4 rounded-xl border transition-all flex flex-col justify-between cursor-pointer ${
+                statusFilter === 'completed'
+                  ? 'bg-emerald-50/80 border-emerald-500 ring-2 ring-emerald-500/20'
+                  : 'bg-[#faf9f5] border-[#e8e3d8] hover:border-emerald-400'
+              }`}
+              title="点击筛选已完成活动"
+            >
+              <div className="flex items-center justify-between text-stone-500">
+                <span className="text-xs font-semibold">已完成活动</span>
+                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+              </div>
+              <div className="mt-2 flex items-baseline justify-between">
+                <div className="flex items-baseline gap-1.5">
+                  <span className="text-2xl sm:text-3xl font-serif font-extrabold text-emerald-700">
+                    {stats.completed}
+                  </span>
+                  <span className="text-xs text-stone-500">场</span>
+                </div>
+                <span className="text-[11px] font-bold text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded-full">
+                  {stats.total ? Math.round((stats.completed / stats.total) * 100) : 0}%
+                </span>
+              </div>
+              <div className="w-full bg-stone-200/80 h-1.5 rounded-full overflow-hidden mt-1.5">
+                <div
+                  className="bg-emerald-600 h-full rounded-full transition-all"
+                  style={{
+                    width: `${stats.total ? Math.round((stats.completed / stats.total) * 100) : 0}%`,
+                  }}
+                />
               </div>
             </div>
-            <CheckCircle2 className="w-5 h-5 text-emerald-600" />
-          </div>
 
-          <div className="p-5 rounded-xl bg-white border border-stone-200 shadow-xs hover:border-amber-300 transition-all flex items-center justify-between">
-            <div>
-              <span className="text-xs font-medium text-stone-500 block">待跟进预约</span>
-              <div className="mt-1.5 flex items-baseline gap-1">
-                <span className="text-2xl font-serif font-bold text-[#d97706]">{stats.pending}</span>
+            <div
+              onClick={() => setStatusFilter(statusFilter === 'confirmed' ? 'all' : 'confirmed')}
+              className={`p-4 rounded-xl border transition-all flex flex-col justify-between cursor-pointer ${
+                statusFilter === 'confirmed'
+                  ? 'bg-emerald-50/80 border-emerald-500 ring-2 ring-emerald-500/20'
+                  : 'bg-[#faf9f5] border-[#e8e3d8] hover:border-emerald-300'
+              }`}
+              title="点击筛选已确定待执行活动"
+            >
+              <div className="flex items-center justify-between text-stone-500">
+                <span className="text-xs font-semibold">已确定待执行</span>
+                <Clock className="w-4 h-4 text-teal-600" />
+              </div>
+              <div className="mt-2 flex items-baseline gap-1.5">
+                <span className="text-2xl sm:text-3xl font-serif font-extrabold text-teal-700">
+                  {stats.confirmed}
+                </span>
                 <span className="text-xs text-stone-500">场</span>
               </div>
+              <span className="text-[11px] text-stone-400 mt-1 block">已锁定档期与场地</span>
             </div>
-            <Clock className="w-5 h-5 text-amber-600" />
+
+            <div
+              onClick={() => setStatusFilter(statusFilter === 'followup' ? 'all' : 'followup')}
+              className={`p-4 rounded-xl border transition-all flex flex-col justify-between cursor-pointer col-span-2 sm:col-span-1 ${
+                statusFilter === 'followup'
+                  ? 'bg-amber-50/80 border-amber-500 ring-2 ring-amber-500/20'
+                  : 'bg-[#faf9f5] border-[#e8e3d8] hover:border-amber-300'
+              }`}
+              title="点击筛选待跟进预约活动"
+            >
+              <div className="flex items-center justify-between text-stone-500">
+                <span className="text-xs font-semibold">待跟进 / 待备物资</span>
+                <PackageCheck className="w-4 h-4 text-amber-600" />
+              </div>
+              <div className="mt-2 flex items-baseline gap-2">
+                <div>
+                  <span className="text-2xl sm:text-3xl font-serif font-extrabold text-[#d97706]">
+                    {stats.pending}
+                  </span>
+                  <span className="text-xs text-stone-500 ml-1">场待确认</span>
+                </div>
+              </div>
+              <span className="text-[11px] text-amber-700 font-medium mt-1 block">
+                另有 {stats.unreadyMaterials} 项物资待备齐
+              </span>
+            </div>
           </div>
         </section>
 
-        {/* 工具栏 (月份切换、搜索、状态筛选、视图切换) */}
-        <div className="p-4 rounded-xl bg-white border border-stone-200/80 shadow-sm flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-2">
-            <button
-              aria-label="上个月"
-              onClick={() => shift(-1)}
-              className="w-8 h-8 rounded-lg border border-stone-200 bg-stone-50 hover:bg-white flex items-center justify-center text-sm transition-colors"
-            >
-              <ChevronLeft className="w-4 h-4 text-stone-600" />
-            </button>
-            <strong className="text-base font-serif font-bold text-stone-900 px-2 min-w-[110px] text-center">
-              {y} 年 {m} 月
-            </strong>
-            <button
-              aria-label="下个月"
-              onClick={() => shift(1)}
-              className="w-8 h-8 rounded-lg border border-stone-200 bg-stone-50 hover:bg-white flex items-center justify-center text-sm transition-colors"
-            >
-              <ChevronRight className="w-4 h-4 text-stone-600" />
-            </button>
-            <button
-              onClick={() => setMonth(getBeijingMonth())}
-              className="text-xs font-medium px-2.5 py-1.5 rounded-lg border border-stone-200 bg-stone-50 hover:bg-white text-emerald-800 transition-colors"
-            >
-              回到本月
-            </button>
-          </div>
-
-          <div className="flex items-center gap-3 flex-1 max-w-md">
+        {/* 工具栏 (搜索、状态筛选、视图切换、分享与导出) */}
+        <div className="p-3.5 sm:p-4 rounded-2xl bg-white border border-[#e3ded2] shadow-xs flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 flex-1 min-w-[260px] max-w-xl">
             <input
-              placeholder="搜索活动名称、场地、流程或物资…"
+              placeholder="搜索活动名称、开始时间、场地、流程或物资…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              className="flex-1 text-xs px-3 py-2 rounded-lg border border-stone-200 bg-stone-50/70 focus:bg-white focus:outline-none focus:border-emerald-700 transition-colors"
+              className="flex-1 text-xs px-3.5 py-2 rounded-xl border border-stone-200 bg-[#faf9f5] focus:bg-white focus:outline-none focus:border-[#27563c] transition-colors"
             />
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
-              className="text-xs px-3 py-2 rounded-lg border border-stone-200 bg-stone-50/70 focus:bg-white text-stone-900"
+              className="text-xs px-3 py-2 rounded-xl border border-stone-200 bg-[#faf9f5] focus:bg-white text-stone-900 font-medium"
             >
-              <option value="all">全部状态</option>
-              <option value="followup">待跟进</option>
+              <option value="all">全部状态 ({monthEvents.length})</option>
+              <option value="completed">✓ 已完成 ({stats.completed})</option>
+              <option value="confirmed">● 已确定 ({stats.confirmed})</option>
+              <option value="followup">⏳ 待跟进 ({stats.pending})</option>
               {Object.entries(labels).map(([k, v]) => (
                 <option key={k} value={k}>
                   {v}
@@ -757,22 +997,22 @@ export default function Calendar() {
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
-            <div className="flex rounded-lg border border-stone-200 p-0.5 bg-stone-100 text-xs">
+            <div className="flex rounded-xl border border-stone-200 p-0.5 bg-stone-100 text-xs">
               <button
-                className={`px-3 py-1.5 rounded-md font-semibold transition-colors ${
-                  view === 'calendar' ? 'bg-white text-emerald-900 shadow-sm' : 'text-stone-600'
+                className={`px-3.5 py-1.5 rounded-lg font-bold transition-colors ${
+                  view === 'calendar' ? 'bg-white text-[#27563c] shadow-xs' : 'text-stone-600'
                 }`}
                 onClick={() => setView('calendar')}
               >
-                月历视图
+                📅 月历排期视图
               </button>
               <button
-                className={`px-3 py-1.5 rounded-md font-semibold transition-colors ${
-                  view === 'list' ? 'bg-white text-emerald-900 shadow-sm' : 'text-stone-600'
+                className={`px-3.5 py-1.5 rounded-lg font-bold transition-colors ${
+                  view === 'list' ? 'bg-white text-[#27563c] shadow-xs' : 'text-stone-600'
                 }`}
                 onClick={() => setView('list')}
               >
-                列表视图
+                📋 时间轴列表视图
               </button>
             </div>
 
@@ -785,16 +1025,16 @@ export default function Calendar() {
                 setShareDailyEvents(monthEvents);
                 setShareModalOpen(true);
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-emerald-900 shadow-2xs transition-colors"
-              title="生成本月研学排期微信通报并分享给团队/微信群"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-xs font-bold text-emerald-900 shadow-2xs transition-colors"
+              title="生成当月研学排期微信通报并分享给团队/微信群"
             >
               <Share2 className="w-3.5 h-3.5 text-emerald-700" />
-              <span>微信分享本月排期</span>
+              <span>微信分享当月排期</span>
             </button>
 
             <button
               onClick={() => openExportModal(null)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 text-xs font-medium text-stone-700 shadow-sm transition-colors"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-stone-200 bg-white hover:bg-stone-50 text-xs font-semibold text-stone-700 shadow-2xs transition-colors"
               title="一键导出 Excel 排期报表、手机/电脑系统日历 (.ics)、A4 打印工作单"
             >
               <Download className="w-3.5 h-3.5 text-[#d97706]" />
@@ -803,39 +1043,72 @@ export default function Calendar() {
           </div>
         </div>
 
-        {/* 月历网格视图 */}
+        {/* 月历网格视图（彻底解决单日多场活动遮挡问题，支持显示时间+持续时长+一键完成按钮） */}
         {view === 'calendar' && (
-          <section className="bg-white rounded-2xl border border-[#e3ded2] shadow-sm overflow-hidden">
-            <div className="grid grid-cols-7 bg-[#fbfaf7] border-b border-[#e3ded2] text-center text-xs font-bold text-[#5d6e62]">
+          <section className="bg-white rounded-2xl border border-[#dfd9cc] shadow-sm overflow-hidden">
+            {/* 星期表头 */}
+            <div className="grid grid-cols-7 bg-[#f6f4ed] border-b border-[#dfd9cc] text-center text-xs font-extrabold text-[#495a4e]">
               {['周日', '周一', '周二', '周三', '周四', '周五', '周六'].map((day, i) => (
-                <div key={day} className={`py-3 ${i === 0 || i === 6 ? 'text-[#8b998e]' : ''}`}>
+                <div
+                  key={day}
+                  className={`py-3 tracking-wider ${
+                    i === 0 || i === 6 ? 'text-[#8c6d46] bg-[#f3efe4]/50' : ''
+                  }`}
+                >
                   {day}
                 </div>
               ))}
             </div>
 
-            <div className="grid grid-cols-7 divide-x divide-y divide-[#f1eee5]">
+            {/* 日期网格：自适应高度，单日多场活动从上往下自然排布、绝不裁切 */}
+            <div className="grid grid-cols-7 divide-x divide-y divide-[#eeeae0]">
               {days.map((n, i) => {
                 const date = n ? month + '-' + String(n).padStart(2, '0') : '';
-                const es = list.filter((e) => e.date === date);
+                const es = list
+                  .filter((e) => e.date === date)
+                  .sort((a, b) => (a.startTime || '09:00').localeCompare(b.startTime || '09:00'));
                 const isToday = isBeijingToday(date);
+                const isWeekend = i % 7 === 0 || i % 7 === 6;
 
                 return (
                   <div
                     key={i}
-                    className={`min-h-[110px] p-2 flex flex-col justify-between transition-colors ${
-                      n ? 'hover:bg-[#faf9f5]' : 'bg-[#faf9f6]/40'
-                    } ${isToday ? 'bg-[#edf5ef]/30' : ''}`}
+                    className={`min-h-[148px] p-2 sm:p-2.5 flex flex-col justify-start gap-2 transition-colors ${
+                      !n
+                        ? 'bg-[#faf9f5]/70'
+                        : isToday
+                        ? 'bg-[#edf7f0]/45 ring-1 ring-inset ring-[#27563c]/30'
+                        : isWeekend
+                        ? 'bg-[#fcfbf8] hover:bg-[#faf8f2]'
+                        : 'bg-white hover:bg-[#faf9f5]'
+                    }`}
                   >
                     {n && (
-                      <div className="flex justify-between items-center mb-1">
-                        <span
-                          className={`text-xs font-bold inline-flex items-center justify-center w-6 h-6 rounded-full ${
-                            isToday ? 'bg-[#27563c] text-white shadow-xs' : 'text-[#5d6e62]'
-                          }`}
-                        >
-                          {n}
-                        </span>
+                      <div className="flex justify-between items-center">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`text-xs font-extrabold inline-flex items-center justify-center w-6 h-6 rounded-full transition-colors ${
+                              isToday
+                                ? 'bg-[#27563c] text-white shadow-xs'
+                                : es.length > 0
+                                ? 'bg-[#f1eee5] text-[#1e2c22]'
+                                : 'text-[#6e7d73]'
+                            }`}
+                          >
+                            {n}
+                          </span>
+                          {isToday && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-[#27563c]/10 text-[#27563c]">
+                              今日
+                            </span>
+                          )}
+                          {es.length > 1 && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-amber-100/90 text-amber-900 border border-amber-200/80">
+                              {es.length}场
+                            </span>
+                          )}
+                        </div>
+
                         <div className="flex items-center gap-0.5">
                           {es.length > 0 && (
                             <button
@@ -844,19 +1117,21 @@ export default function Calendar() {
                                 ev.stopPropagation();
                                 openDailyShare(date);
                               }}
-                              className="text-stone-400 hover:text-emerald-800 text-xs p-1 hover:bg-emerald-50 rounded transition-colors"
+                              className="text-stone-400 hover:text-emerald-800 text-xs p-1 hover:bg-emerald-50 rounded-md transition-colors"
                             >
-                              <Share2 className="w-3 h-3 text-emerald-700" />
+                              <Share2 className="w-3.5 h-3.5 text-emerald-700" />
                             </button>
                           )}
                           {canEdit && (
                             <button
-                              title={`在此日期安排活动`}
+                              title={`在 ${date} 新增活动（支持同日多场次）`}
                               onClick={() => {
-                                setForm({ ...blank(), date });
+                                // 如果当天已有活动，智能默认下午场 13:30，方便同日排多场
+                                const defaultStart = es.length === 1 && (es[0].startTime || '09:00') < '12:00' ? '13:30' : '09:00';
+                                setForm({ ...blank(), date, startTime: defaultStart });
                                 setEditing(true);
                               }}
-                              className="text-[#8b998e] hover:text-[#27563c] text-xs px-1 hover:bg-[#edf5ef] rounded"
+                              className="w-6 h-6 inline-flex items-center justify-center text-[#6e7d73] hover:text-[#27563c] text-sm font-bold hover:bg-[#edf5ef] rounded-md transition-colors"
                             >
                               ＋
                             </button>
@@ -865,27 +1140,88 @@ export default function Calendar() {
                       </div>
                     )}
 
-                    <div className="space-y-1 overflow-y-auto max-h-[85px] scrollbar-none">
-                      {es.map((e) => (
-                        <button
-                          key={e.id}
-                          onClick={() => setCurrent(e)}
-                          className={`w-full text-left p-1.5 rounded-lg text-[11px] leading-tight block border transition-all ${
-                            e.status === 'confirmed'
-                              ? 'bg-[#edf5ef] text-[#27563c] border-[#c9e3d2] hover:border-emerald-500'
-                              : e.status === 'pending'
-                              ? 'bg-[#fef7ec] text-[#d97706] border-[#f7dfbe] hover:border-amber-500'
-                              : e.status === 'booking'
-                              ? 'bg-[#eff6ff] text-[#2563eb] border-[#bfdbfe] hover:border-blue-500'
-                              : 'bg-gray-100 text-gray-700 border-gray-200'
-                          }`}
-                        >
-                          <strong className="block truncate font-bold">{e.name}</strong>
-                          <span className="text-[10px] opacity-80 mt-0.5 block truncate">
-                            {e.people} 人 · {labels[e.status] || e.status}
-                          </span>
-                        </button>
-                      ))}
+                    {/* 当日活动卡片列表（按开始时间排序，显示开始时间+持续时长+一键完成按钮） */}
+                    <div className="space-y-1.5 flex-1">
+                      {es.map((e) => {
+                        const isDone = e.status === 'completed';
+                        const startStr = e.startTime || '09:00';
+                        const durStr = e.duration || '2小时';
+                        const endStr = computeEndTime(startStr, durStr);
+
+                        const cardStyle = isDone
+                          ? 'bg-[#f4f7f4] text-[#2f4236] border-[#cfe0d4] border-l-[3.5px] border-l-[#27563c] hover:border-[#27563c]'
+                          : e.status === 'confirmed'
+                          ? 'bg-[#edf7f0] text-[#164e2e] border-[#bce3c8] border-l-[3.5px] border-l-[#16a34a] hover:border-emerald-500'
+                          : e.status === 'pending'
+                          ? 'bg-[#fffbeb] text-[#92400e] border-[#fde68a] border-l-[3.5px] border-l-[#d97706] hover:border-amber-500'
+                          : e.status === 'booking'
+                          ? 'bg-[#eff6ff] text-[#1e40af] border-[#bfdbfe] border-l-[3.5px] border-l-[#2563eb] hover:border-blue-500'
+                          : 'bg-stone-100 text-stone-600 border-stone-200 border-l-[3.5px] border-l-stone-400';
+
+                        return (
+                          <div
+                            key={e.id}
+                            onClick={() => setCurrent(e)}
+                            className={`group/card w-full text-left p-2 rounded-xl text-[11px] leading-tight border shadow-3xs transition-all cursor-pointer hover:shadow-xs ${cardStyle}`}
+                          >
+                            {/* 第一行：时间段与持续时长 + 一键完成切换按钮 */}
+                            <div className="flex items-center justify-between gap-1 mb-1">
+                              <span
+                                className={`inline-flex items-center gap-1 font-mono font-bold text-[10px] px-1.5 py-0.5 rounded-md ${
+                                  isDone
+                                    ? 'bg-white/90 text-[#27563c] border border-[#cfe0d4]'
+                                    : 'bg-white/90 text-stone-800 border border-black/5'
+                                }`}
+                                title={`开始时间：${startStr}，预计结束：${endStr}，持续时长：${durStr}`}
+                              >
+                                <Clock className="w-2.5 h-2.5 text-[#27563c] flex-shrink-0" />
+                                <span>{startStr}</span>
+                                <span className="opacity-70 font-sans font-semibold">· {durStr}</span>
+                              </span>
+
+                              {/* 活动是否已完成的一键按钮 */}
+                              <button
+                                type="button"
+                                onClick={(ev) => void toggleEventCompleted(e, ev)}
+                                title={
+                                  isDone
+                                    ? '当前已完成，点击可改回「已确定」待执行状态'
+                                    : '点击一键标记此活动为「已完成」'
+                                }
+                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-bold border transition-all flex-shrink-0 ${
+                                  isDone
+                                    ? 'bg-[#27563c] text-white border-[#27563c] shadow-3xs hover:bg-[#1e4530]'
+                                    : 'bg-white/90 text-stone-600 border-stone-300/90 hover:bg-[#27563c] hover:text-white hover:border-[#27563c]'
+                                }`}
+                              >
+                                <Check className="w-2.5 h-2.5 stroke-[2.5]" />
+                                <span>{isDone ? '已完成' : '完成'}</span>
+                              </button>
+                            </div>
+
+                            {/* 第二行：活动名称 */}
+                            <strong
+                              className={`block font-extrabold text-xs leading-snug line-clamp-2 ${
+                                isDone ? 'text-[#274231]' : ''
+                              }`}
+                            >
+                              {e.name}
+                            </strong>
+
+                            {/* 第三行：参与人数 + 场地/状态 */}
+                            <div className="flex items-center justify-between gap-1 mt-1.5 pt-1 border-t border-black/5 text-[10px] opacity-90">
+                              <span className="font-semibold truncate">
+                                👥 {e.people}人 {e.place ? `· ${e.place}` : ''}
+                              </span>
+                              {!isDone && (
+                                <span className="font-bold flex-shrink-0">
+                                  {labels[e.status] || e.status}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 );
@@ -894,127 +1230,153 @@ export default function Calendar() {
           </section>
         )}
 
-        {/* 列表视图 */}
+        {/* 列表视图 (带开始时间、持续时长与一键完成按钮) */}
         {view === 'list' && (
           <section className="bg-white rounded-2xl border border-[#e3ded2] shadow-sm overflow-hidden p-4">
             {list.length === 0 ? (
               <div className="py-16 text-center text-xs text-[#5d6e62]">
-                当前月份没有符合筛选条件的活动。
+                当前所选月份（{month}）没有符合筛选条件的活动。
               </div>
             ) : (
               <div className="divide-y divide-[#f1eee5]">
                 {list
                   .slice()
-                  .sort((a, b) => a.date.localeCompare(b.date))
-                  .map((e) => (
-                    <div
-                      key={e.id}
-                      onClick={() => setCurrent(e)}
-                      className="py-4 px-3 flex items-center justify-between gap-4 hover:bg-[#faf9f5] rounded-xl cursor-pointer transition-colors"
-                    >
-                      <div className="flex items-center gap-4 min-w-0">
-                        <div className="text-center w-14 flex-shrink-0">
-                          <span className="block text-xl font-extrabold text-[#27563c]">
-                            {e.date.slice(8)}
-                          </span>
-                          <small className="text-[10px] text-[#5d6e62] block">
-                            {e.date.slice(0, 7)}
-                          </small>
-                        </div>
-                        <div className="min-w-0">
-                          <strong className="text-base font-bold text-[#1e2c22] block truncate">
-                            {e.name}
-                          </strong>
-                          <div className="flex items-center gap-3 text-xs text-[#5d6e62] mt-1 flex-wrap">
-                            <span>🎯 {e.audience || '对象未填'}</span>
-                            <span>👥 {e.people} 人</span>
-                            <span>📍 {e.place || '场地未填'}</span>
-                            <span>
-                              📦 物资：
-                              {e.materials.filter((x) => x.done).length}/{e.materials.length} 项
+                  .sort(
+                    (a, b) =>
+                      a.date.localeCompare(b.date) ||
+                      (a.startTime || '09:00').localeCompare(b.startTime || '09:00')
+                  )
+                  .map((e) => {
+                    const isDone = e.status === 'completed';
+                    const startStr = e.startTime || '09:00';
+                    const durStr = e.duration || '2小时';
+                    const endStr = computeEndTime(startStr, durStr);
+
+                    return (
+                      <div
+                        key={e.id}
+                        onClick={() => setCurrent(e)}
+                        className="py-4 px-3 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-[#faf9f5] rounded-xl cursor-pointer transition-colors"
+                      >
+                        <div className="flex items-center gap-4 min-w-0">
+                          <div className="text-center w-16 py-1.5 rounded-xl bg-[#f8f7f2] border border-[#e3ded2] flex-shrink-0">
+                            <span className="block text-xl font-extrabold text-[#27563c]">
+                              {e.date.slice(8)}
                             </span>
+                            <small className="text-[10px] text-[#5d6e62] block font-semibold">
+                              {e.date.slice(5, 7)}月
+                            </small>
+                          </div>
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="inline-flex items-center gap-1 text-xs font-mono font-bold px-2 py-0.5 rounded-md bg-[#edf5ef] text-[#27563c] border border-[#c9e3d2]">
+                                <Clock className="w-3 h-3" />
+                                {startStr} - {endStr}（{durStr}）
+                              </span>
+                              <strong className="text-base font-extrabold text-[#1e2c22] truncate">
+                                {e.name}
+                              </strong>
+                            </div>
+                            <div className="flex items-center gap-3 text-xs text-[#5d6e62] flex-wrap">
+                              <span>🎯 {e.audience || '对象未填'}</span>
+                              <span>👥 {e.people} 人</span>
+                              <span>📍 {e.place || '场地未填'}</span>
+                              <span>
+                                📦 物资：
+                                {e.materials.filter((x) => x.done).length}/{e.materials.length} 项
+                              </span>
+                            </div>
                           </div>
                         </div>
-                      </div>
 
-                      <div className="flex items-center gap-2 flex-shrink-0" onClick={(ev) => ev.stopPropagation()}>
-                        {/* 微信分享按钮 */}
-                        <button
-                          type="button"
-                          onClick={() => openEventShare(e)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-50 hover:bg-emerald-100 text-[#27563c] border border-emerald-200 text-xs font-semibold shadow-2xs transition"
-                          title="微信分享此活动及待办清单"
+                        <div
+                          className="flex items-center gap-2 flex-shrink-0 flex-wrap"
+                          onClick={(ev) => ev.stopPropagation()}
                         >
-                          <Share2 className="w-3.5 h-3.5 text-emerald-700" />
-                          <span>分享</span>
-                        </button>
+                          {/* 一键完成切换按钮 */}
+                          <button
+                            type="button"
+                            onClick={(ev) => void toggleEventCompleted(e, ev)}
+                            className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold border transition-all shadow-2xs ${
+                              isDone
+                                ? 'bg-[#27563c] text-white border-[#27563c] hover:bg-[#1e4530]'
+                                : 'bg-white text-[#27563c] border-[#27563c]/40 hover:bg-[#edf5ef]'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>{isDone ? '已完成 (点击撤回)' : '标记为已完成'}</span>
+                          </button>
 
-                        {/* 注意事项按钮 */}
-                        <button
-                          type="button"
-                          onClick={() => openPrecautionsModal(e)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-semibold shadow-2xs transition"
-                          title="查看行前注意事项与安全防范"
-                        >
-                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                          <span>注意事项</span>
-                        </button>
+                          {/* 微信分享按钮 */}
+                          <button
+                            type="button"
+                            onClick={() => openEventShare(e)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-[#27563c] border border-emerald-200 text-xs font-semibold shadow-2xs transition"
+                            title="微信分享此活动及待办清单"
+                          >
+                            <Share2 className="w-3.5 h-3.5 text-emerald-700" />
+                            <span>分享</span>
+                          </button>
 
-                        {isActivityCompleted(e.date, null, e.status) && (
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openReviewModal(e, 'review')}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-stone-50 hover:bg-stone-100 text-stone-600 border border-stone-200 text-xs font-semibold shadow-2xs transition"
-                              title="活动执行复盘与团队优化讨论"
-                            >
-                              <ClipboardCheck className="w-3.5 h-3.5 text-[#27563c]" />
-                              <span>复盘</span>
-                            </button>
-                            {isPhotoAdmin ? (
+                          {/* 注意事项按钮 */}
+                          <button
+                            type="button"
+                            onClick={() => openPrecautionsModal(e)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-semibold shadow-2xs transition"
+                            title="查看行前注意事项与安全防范"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                            <span>注意事项</span>
+                          </button>
+
+                          {isActivityCompleted(e.date, endStr, e.status) && (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openReviewModal(e, 'review')}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-stone-50 hover:bg-stone-100 text-stone-600 border border-stone-200 text-xs font-semibold shadow-2xs transition"
+                                title="活动执行复盘与团队优化讨论"
+                              >
+                                <ClipboardCheck className="w-3.5 h-3.5 text-[#27563c]" />
+                                <span>复盘</span>
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => openReviewModal(e, 'photos')}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-semibold shadow-2xs transition"
-                                title="管理员上传活动现场照片"
+                                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-semibold shadow-2xs transition"
+                                title={isPhotoAdmin ? '管理员上传活动现场照片' : '浏览现场照片'}
                               >
                                 <Camera className="w-3.5 h-3.5" />
                               </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => openReviewModal(e, 'photos')}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-stone-50 hover:bg-stone-100 text-stone-600 border border-stone-200 text-xs transition"
-                                title="浏览现场照片"
-                              >
-                                <Camera className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        )}
-                        <span
-                          className={`text-xs px-2.5 py-1 rounded-full font-medium ${
-                            e.status === 'confirmed'
-                              ? 'bg-[#edf5ef] text-[#27563c]'
-                              : e.status === 'pending'
-                              ? 'bg-[#fef7ec] text-[#d97706]'
-                              : e.status === 'booking'
-                              ? 'bg-[#eff6ff] text-[#2563eb]'
-                              : 'bg-gray-100 text-gray-700'
-                          }`}
-                        >
-                          {labels[e.status] || e.status}
-                        </span>
-                        <ArrowRight className="w-4 h-4 text-[#8b998e]" />
+                            </div>
+                          )}
+
+                          <span
+                            className={`text-xs px-2.5 py-1 rounded-full font-bold ${
+                              e.status === 'completed'
+                                ? 'bg-emerald-100 text-emerald-900'
+                                : e.status === 'confirmed'
+                                ? 'bg-[#edf5ef] text-[#27563c]'
+                                : e.status === 'pending'
+                                ? 'bg-[#fef7ec] text-[#d97706]'
+                                : e.status === 'booking'
+                                ? 'bg-[#eff6ff] text-[#2563eb]'
+                                : 'bg-gray-100 text-gray-700'
+                            }`}
+                          >
+                            {labels[e.status] || e.status}
+                          </span>
+                          <ArrowRight className="w-4 h-4 text-[#8b998e]" />
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
               </div>
             )}
           </section>
         )}
 
-        {/* 活动详情模态弹窗 (全面重构与视觉排版飞跃) */}
+        {/* 活动详情模态弹窗 */}
         {current && (
           <div
             className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-200"
@@ -1025,11 +1387,13 @@ export default function Calendar() {
               onClick={(e) => e.stopPropagation()}
             >
               {/* 头部右上角控制组 */}
-              <div className="flex items-center justify-between gap-3 border-b border-[#f1eee5] pb-4">
+              <div className="flex items-center justify-between gap-3 border-b border-[#f1eee5] pb-4 flex-wrap">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span
                     className={`text-xs px-3 py-1 rounded-full font-bold border shadow-2xs ${
-                      current.status === 'confirmed'
+                      current.status === 'completed'
+                        ? 'bg-[#27563c] text-white border-[#27563c]'
+                        : current.status === 'confirmed'
                         ? 'bg-[#edf5ef] text-[#27563c] border-[#c9e3d2]'
                         : current.status === 'pending'
                         ? 'bg-[#fef7ec] text-[#d97706] border-[#f7dfbe]'
@@ -1038,23 +1402,40 @@ export default function Calendar() {
                         : 'bg-stone-100 text-stone-700 border-stone-200'
                     }`}
                   >
-                    ● {labels[current.status] || current.status}
+                    {current.status === 'completed' ? '✓ ' : '● '}
+                    {labels[current.status] || current.status}
                   </span>
                   <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-stone-100 text-stone-700 flex items-center gap-1">
                     <CalendarIcon className="w-3.5 h-3.5 text-stone-500" />
                     <span>{current.date}</span>
                   </span>
+                  <span className="text-xs font-mono font-bold px-2.5 py-1 rounded-lg bg-[#edf5ef] text-[#27563c] border border-[#c9e3d2] flex items-center gap-1">
+                    <Clock className="w-3.5 h-3.5 text-[#27563c]" />
+                    <span>{formatActivityTimeSlot(current.startTime, current.duration)}</span>
+                  </span>
                 </div>
 
-                {/* 核心快捷操作区：微信分享、注意事项、导出、关闭 */}
-                <div className="flex items-center gap-2">
+                {/* 核心快捷操作区：完成切换、微信分享、注意事项、导出、关闭 */}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    onClick={() => void toggleEventCompleted(current)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border shadow-2xs transition-all ${
+                      current.status === 'completed'
+                        ? 'bg-emerald-50 text-[#27563c] border-emerald-300 hover:bg-emerald-100'
+                        : 'bg-[#27563c] text-white border-[#27563c] hover:bg-[#1e4530]'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{current.status === 'completed' ? '已完成 (点击撤回)' : '✓ 标记为已完成'}</span>
+                  </button>
+
                   <button
                     onClick={() => openEventShare(current)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-bold shadow-sm transition-all"
                     title="生成微信群排版文案、长图海报并分享"
                   >
                     <Share2 className="w-3.5 h-3.5 text-emerald-200" />
-                    <span>📲 分享活动</span>
+                    <span>📲 分享</span>
                   </button>
 
                   <button
@@ -1092,71 +1473,97 @@ export default function Calendar() {
                 </h2>
 
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="px-3 py-1 rounded-lg bg-[#faf8f4] border border-[#e8e2d5] text-[#27563c] font-semibold flex items-center gap-1.5">
+                  <span className="px-3 py-1.5 rounded-lg bg-[#edf5ef] border border-[#c9e3d2] text-[#27563c] font-bold flex items-center gap-1.5">
+                    <Timer className="w-3.5 h-3.5 text-[#27563c]" />
+                    <span>
+                      活动时间：{current.startTime || '09:00'} 开始 · 持续 {current.duration || '2小时'}（预计{' '}
+                      {computeEndTime(current.startTime, current.duration)} 结束）
+                    </span>
+                  </span>
+                  <span className="px-3 py-1.5 rounded-lg bg-[#faf8f4] border border-[#e8e2d5] text-[#27563c] font-semibold flex items-center gap-1.5">
                     <Users className="w-3.5 h-3.5 text-emerald-700" />
                     <span>对象：{current.audience || '亲子/研学团队'}</span>
                   </span>
-                  <span className="px-3 py-1 rounded-lg bg-[#faf8f4] border border-[#e8e2d5] text-stone-800 font-semibold flex items-center gap-1.5">
-                    <span>标定规模：<strong className="text-emerald-800 font-bold">{current.people}</strong> 人</span>
+                  <span className="px-3 py-1.5 rounded-lg bg-[#faf8f4] border border-[#e8e2d5] text-stone-800 font-semibold flex items-center gap-1.5">
+                    <span>
+                      标定规模：<strong className="text-emerald-800 font-bold">{current.people}</strong> 人
+                    </span>
                   </span>
-                  <span className="px-3 py-1 rounded-lg bg-[#faf8f4] border border-[#e8e2d5] text-stone-700 font-semibold flex items-center gap-1.5">
+                  <span className="px-3 py-1.5 rounded-lg bg-[#faf8f4] border border-[#e8e2d5] text-stone-700 font-semibold flex items-center gap-1.5">
                     <MapPin className="w-3.5 h-3.5 text-amber-600" />
                     <span>场地：{current.place || '研学场地待定'}</span>
                   </span>
                 </div>
               </div>
 
-              {/* 快捷状态变更 */}
-              {canEdit && (current.status === 'pending' || current.status === 'booking') && (
-                <div className="p-3.5 bg-[#fef7ec] border border-[#f7dfbe] rounded-2xl flex items-center justify-between gap-3 shadow-2xs">
-                  <span className="text-xs text-[#8c5717] font-medium flex items-center gap-1.5">
-                    <Clock className="w-4 h-4 text-amber-600" />
-                    <span>当前活动处于【待跟进】预约阶段</span>
-                  </span>
-                  <button
-                    onClick={() => void updateStatusDirect(current, 'confirmed')}
-                    className="text-xs font-bold px-3.5 py-1.5 rounded-xl bg-[#27563c] text-white hover:bg-[#1e4530] shadow-2xs transition"
-                  >
-                    ✓ 一键确认为“已确定活动”
-                  </button>
+              {/* 快捷状态变更横幅 */}
+              <div className="p-3.5 bg-[#f8f7f2] border border-[#e3ded2] rounded-2xl flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs text-stone-700 font-medium flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-[#27563c]" />
+                  <span>快捷切换本场活动状态：</span>
                 </div>
-              )}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {(['pending', 'confirmed', 'completed'] as const).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => void updateStatusDirect(current, st)}
+                      className={`text-xs font-bold px-3 py-1.5 rounded-xl border transition-all ${
+                        current.status === st
+                          ? st === 'completed'
+                            ? 'bg-[#27563c] text-white border-[#27563c] shadow-2xs'
+                            : st === 'confirmed'
+                            ? 'bg-emerald-700 text-white border-emerald-700 shadow-2xs'
+                            : 'bg-amber-600 text-white border-amber-600 shadow-2xs'
+                          : 'bg-white text-stone-700 border-stone-200 hover:border-[#27563c]'
+                      }`}
+                    >
+                      {st === 'completed' ? '✓ 已完成' : st === 'confirmed' ? '● 已确定' : '⏳ 待确认'}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-              {/* 活动日程安排 (时间轴 Timeline 视觉升级) */}
+              {/* 活动日程安排 (时间轴 Timeline) */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-bold text-[#1e2c22] flex items-center gap-2">
                     <Clock className="w-4 h-4 text-[#27563c]" />
                     <span>活动流程与日程时间轴</span>
                   </h3>
-                  <span className="text-[11px] text-[#5d6e62]">按计划推进</span>
+                  <span className="text-[11px] text-[#5d6e62]">
+                    {formatActivityTimeSlot(current.startTime, current.duration)}
+                  </span>
                 </div>
 
                 <div className="p-4 rounded-2xl bg-[#faf9f5] border border-[#e5dfd3] text-xs space-y-3">
                   {current.flow ? (
                     <div className="relative pl-6 space-y-3 before:absolute before:left-2 before:top-2 before:bottom-2 before:w-0.5 before:bg-[#c9e3d2]">
-                      {current.flow.split('\n').filter(Boolean).map((line, idx) => {
-                        const timeMatch = line.match(/^(\d{1,2}:\d{2})\s*(.*)$/);
-                        return (
-                          <div key={idx} className="relative flex items-start gap-2.5">
-                            <span className="absolute -left-6 top-1 w-2.5 h-2.5 rounded-full bg-[#27563c] ring-4 ring-[#edf5ef]" />
-                            {timeMatch ? (
-                              <div className="flex-1 flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-2.5">
-                                <span className="font-mono font-bold text-[#27563c] bg-white px-2 py-0.5 rounded border border-[#c9e3d2] shadow-3xs flex-shrink-0">
-                                  {timeMatch[1]}
+                      {current.flow
+                        .split('\n')
+                        .filter(Boolean)
+                        .map((line, idx) => {
+                          const timeMatch = line.match(/^(\d{1,2}:\d{2})\s*(.*)$/);
+                          return (
+                            <div key={idx} className="relative flex items-start gap-2.5">
+                              <span className="absolute -left-6 top-1 w-2.5 h-2.5 rounded-full bg-[#27563c] ring-4 ring-[#edf5ef]" />
+                              {timeMatch ? (
+                                <div className="flex-1 flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-2.5">
+                                  <span className="font-mono font-bold text-[#27563c] bg-white px-2 py-0.5 rounded border border-[#c9e3d2] shadow-3xs flex-shrink-0">
+                                    {timeMatch[1]}
+                                  </span>
+                                  <span className="text-stone-800 font-medium leading-relaxed">
+                                    {timeMatch[2]}
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="text-stone-800 leading-relaxed font-medium">
+                                  {line}
                                 </span>
-                                <span className="text-stone-800 font-medium leading-relaxed">
-                                  {timeMatch[2]}
-                                </span>
-                              </div>
-                            ) : (
-                              <span className="text-stone-800 leading-relaxed font-medium">
-                                {line}
-                              </span>
-                            )}
-                          </div>
-                        );
-                      })}
+                              )}
+                            </div>
+                          );
+                        })}
                     </div>
                   ) : (
                     <div className="py-3 text-center text-[#8b998e]">
@@ -1166,7 +1573,7 @@ export default function Calendar() {
                 </div>
               </div>
 
-              {/* 物资准备清单 (待办 Checklist 强化版) */}
+              {/* 物资准备清单 */}
               <div className="space-y-3">
                 <div className="flex flex-wrap justify-between items-center gap-2">
                   <div className="flex items-center gap-2">
@@ -1178,7 +1585,9 @@ export default function Calendar() {
                       <button
                         onClick={() => setMaterialsFilterTab('all')}
                         className={`px-2 py-0.5 rounded font-semibold transition-colors ${
-                          materialsFilterTab === 'all' ? 'bg-white text-emerald-900 shadow-3xs' : 'text-stone-500'
+                          materialsFilterTab === 'all'
+                            ? 'bg-white text-emerald-900 shadow-3xs'
+                            : 'text-stone-500'
                         }`}
                       >
                         全部 ({current.materials.length})
@@ -1186,7 +1595,9 @@ export default function Calendar() {
                       <button
                         onClick={() => setMaterialsFilterTab('pending')}
                         className={`px-2 py-0.5 rounded font-semibold transition-colors ${
-                          materialsFilterTab === 'pending' ? 'bg-white text-amber-900 shadow-3xs' : 'text-stone-500'
+                          materialsFilterTab === 'pending'
+                            ? 'bg-white text-amber-900 shadow-3xs'
+                            : 'text-stone-500'
                         }`}
                       >
                         待办 ({current.materials.filter((x) => !x.done).length})
@@ -1194,7 +1605,9 @@ export default function Calendar() {
                       <button
                         onClick={() => setMaterialsFilterTab('done')}
                         className={`px-2 py-0.5 rounded font-semibold transition-colors ${
-                          materialsFilterTab === 'done' ? 'bg-white text-emerald-900 shadow-3xs' : 'text-stone-500'
+                          materialsFilterTab === 'done'
+                            ? 'bg-white text-emerald-900 shadow-3xs'
+                            : 'text-stone-500'
                         }`}
                       >
                         已备 ({current.materials.filter((x) => x.done).length})
@@ -1240,7 +1653,10 @@ export default function Calendar() {
                           if (canEdit) {
                             void setAllMaterials(current, true);
                           } else {
-                            const next = { ...current, materials: current.materials.map((x) => ({ ...x, done: true })) };
+                            const next = {
+                              ...current,
+                              materials: current.materials.map((x) => ({ ...x, done: true })),
+                            };
                             setCurrent(next);
                             showToast('已临时标记为全部就绪');
                           }
@@ -1254,7 +1670,10 @@ export default function Calendar() {
                           if (canEdit) {
                             void setAllMaterials(current, false);
                           } else {
-                            const next = { ...current, materials: current.materials.map((x) => ({ ...x, done: false })) };
+                            const next = {
+                              ...current,
+                              materials: current.materials.map((x) => ({ ...x, done: false })),
+                            };
                             setCurrent(next);
                             showToast('已重置为待办');
                           }
@@ -1341,7 +1760,7 @@ export default function Calendar() {
                 </div>
               </div>
 
-              {/* 【新增核心】行前注意事项与安全防范专区卡片 */}
+              {/* 行前注意事项与安全防范专区卡片 */}
               <div className="space-y-2 p-4 rounded-2xl bg-gradient-to-br from-amber-50/90 to-orange-50/60 border border-amber-200/90 shadow-2xs">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-bold text-amber-950 flex items-center gap-1.5">
@@ -1357,7 +1776,10 @@ export default function Calendar() {
                 </div>
 
                 <div className="text-xs text-amber-900 leading-relaxed space-y-1.5 pt-1">
-                  {(current.precautions || '👟 穿戴要求：长衣长裤与防滑运动鞋，带遮阳草帽；\n🌾 农具规范：割稻小镰刀刀口向外，严禁追逐，幼儿须家长一对一陪同；\n🦟 防暑防虫：日照充足多饮温水，自备防蚊液。')
+                  {(
+                    current.precautions ||
+                    '👟 穿戴要求：长衣长裤与防滑运动鞋，带遮阳草帽；\n🌾 农具规范：割稻小镰刀刀口向外，严禁追逐，幼儿须家长一对一陪同；\n🦟 防暑防虫：日照充足多饮温水，自备防蚊液。'
+                  )
                     .split('\n')
                     .filter(Boolean)
                     .map((item, idx) => (
@@ -1384,17 +1806,18 @@ export default function Calendar() {
                   <h3 className="text-sm font-bold text-stone-900 flex items-center gap-1.5">
                     <Bell className="w-4 h-4 text-[#d97706]" /> 活动预约出团提醒 & 系统日历同步
                   </h3>
-                  <span className="text-[11px] text-amber-800 font-medium">支持 iPhone/Mac/Windows 日历闹钟与邮件通告</span>
+                  <span className="text-[11px] text-amber-800 font-medium">
+                    支持 iPhone/Mac/Windows 日历闹钟与邮件通告
+                  </span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                  {/* 手机/电脑日历同步 */}
                   <div className="p-3.5 bg-white rounded-xl border border-amber-200/60 space-y-2">
                     <span className="text-xs font-bold text-stone-900 block flex items-center gap-1">
                       <span>📱</span> 手机 / 电脑系统日历 (.ics)
                     </span>
                     <p className="text-[11px] text-stone-500 leading-relaxed">
-                      一键生成标准 .ics 文件，苹果 iOS、Mac、安卓系统日历、Outlook 均可原生导入，已内置出团前 1 天与 2 小时响铃提醒。
+                      按设定的活动时间（{formatActivityTimeSlot(current.startTime, current.duration)}）生成 .ics 日历事件并内置提醒闹钟。
                     </p>
                     <button
                       onClick={() => downloadEventICS(current as any)}
@@ -1404,7 +1827,6 @@ export default function Calendar() {
                     </button>
                   </div>
 
-                  {/* 邮箱出团提醒 */}
                   <div className="p-3.5 bg-white rounded-xl border border-amber-200/60 space-y-2">
                     <span className="text-xs font-bold text-stone-900 block flex items-center gap-1">
                       <span>✉️</span> 预约出团邮件通知
@@ -1442,7 +1864,11 @@ export default function Calendar() {
               </div>
 
               {/* 活动已结束执行复盘与优化讨论入口 */}
-              {isActivityCompleted(current.date, null, current.status) && (
+              {isActivityCompleted(
+                current.date,
+                computeEndTime(current.startTime, current.duration),
+                current.status
+              ) && (
                 <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-50/90 via-teal-50/70 to-indigo-50/90 border border-emerald-200/80 shadow-2xs space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -1454,7 +1880,7 @@ export default function Calendar() {
                           活动已结束 · 执行复盘与优化讨论
                         </h4>
                         <p className="text-[11px] text-emerald-800">
-                          根据东八区时间判定该活动已结束，团队可记录亮点、现场问题与下次优化，并沉淀现场照片。
+                          团队可记录亮点、现场问题与下次优化，并沉淀现场照片。
                         </p>
                       </div>
                     </div>
@@ -1479,25 +1905,14 @@ export default function Calendar() {
                       <span>💬 团队优化讨论</span>
                     </button>
 
-                    {isPhotoAdmin ? (
-                      <button
-                        type="button"
-                        onClick={() => openReviewModal(current, 'photos')}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold shadow-2xs transition"
-                      >
-                        <Camera className="w-4 h-4 text-indigo-200" />
-                        <span>📷 上传活动照片 (管理员专属)</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => openReviewModal(current, 'photos')}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-indigo-200 hover:bg-indigo-50 text-indigo-700 text-xs font-semibold shadow-3xs transition"
-                      >
-                        <Camera className="w-4 h-4 text-indigo-600" />
-                        <span>🖼️ 浏览现场照片</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => openReviewModal(current, 'photos')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold shadow-2xs transition"
+                    >
+                      <Camera className="w-4 h-4 text-indigo-200" />
+                      <span>{isPhotoAdmin ? '📷 上传活动照片' : '🖼️ 浏览现场照片'}</span>
+                    </button>
                   </div>
                 </div>
               )}
@@ -1525,23 +1940,17 @@ export default function Calendar() {
                   >
                     <Download className="w-3.5 h-3.5 text-stone-500" /> 导出排期与工作单
                   </button>
-
-                  {isActivityCompleted(current.date, null, current.status) && (
-                    <button
-                      type="button"
-                      onClick={() => openReviewModal(current, 'review')}
-                      className="inline-flex items-center gap-1.5 text-xs font-bold px-3.5 py-2 rounded-xl bg-[#27563c] hover:bg-[#1e4530] text-white shadow-2xs transition"
-                    >
-                      <ClipboardCheck className="w-3.5 h-3.5" /> 活动复盘
-                    </button>
-                  )}
                 </div>
 
                 {canEdit && (
                   <div className="flex gap-2">
                     <button
                       onClick={() => {
-                        setForm(current);
+                        setForm({
+                          ...current,
+                          startTime: current.startTime || '09:00',
+                          duration: current.duration || '2小时',
+                        });
                         setCurrent(null);
                         setEditing(true);
                       }}
@@ -1568,7 +1977,7 @@ export default function Calendar() {
           </div>
         )}
 
-        {/* 新增 / 编辑活动弹窗 (增强 AI 智能填充与注意事项管理) */}
+        {/* 新增 / 编辑活动弹窗（增加活动开始时间与持续时长设置，支持同日多场活动） */}
         {editing && (
           <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-200">
             <article
@@ -1585,7 +1994,9 @@ export default function Calendar() {
 
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#f1eee5] pb-3">
                 <div>
-                  <span className="text-xs font-bold text-[#5d6e62] tracking-wider uppercase">ACTIVITY CO-PLANNER</span>
+                  <span className="text-xs font-bold text-[#5d6e62] tracking-wider uppercase">
+                    ACTIVITY CO-PLANNER
+                  </span>
                   <h2 className="text-2xl font-extrabold text-[#1e2c22]">
                     {form.id ? '编辑研学活动' : '安排新研学活动'}
                   </h2>
@@ -1615,7 +2026,7 @@ export default function Calendar() {
                 </label>
 
                 <label className="text-xs font-bold text-[#1e2c22] space-y-1 block">
-                  <span>活动状态</span>
+                  <span>活动状态（可直接选“已完成”）</span>
                   <select
                     value={form.status}
                     onChange={(e) => setForm({ ...form, status: e.target.value })}
@@ -1630,10 +2041,84 @@ export default function Calendar() {
                 </label>
               </div>
 
+              {/* 【新增】活动开始时间与持续时长设置区（支持一天多场活动排期） */}
+              <div className="p-4 rounded-2xl bg-[#edf7f0]/60 border border-[#c9e3d2] space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <span className="text-xs font-extrabold text-[#1e2c22] flex items-center gap-1.5">
+                    <Clock className="w-4 h-4 text-[#27563c]" />
+                    <span>活动开始时间 & 持续时长（一天有多场活动时按开始时间自动排序）</span>
+                  </span>
+                  <span className="text-[11px] font-mono font-bold text-[#27563c] bg-white px-2.5 py-0.5 rounded-full border border-[#c9e3d2]">
+                    预计时段：{formatActivityTimeSlot(form.startTime, form.duration)}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-[#1e2c22] block">
+                      <span>开始时间（如早上 09:00 / 下午 13:30）</span>
+                      <input
+                        type="time"
+                        value={form.startTime || '09:00'}
+                        onChange={(e) => setForm({ ...form, startTime: e.target.value })}
+                        className="mt-1 w-full text-xs p-2.5 rounded-xl border border-[#c9e3d2] bg-white font-mono font-bold text-stone-900"
+                      />
+                    </label>
+                    <div className="flex flex-wrap gap-1">
+                      {START_TIME_PRESETS.map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() => setForm({ ...form, startTime: t })}
+                          className={`text-[11px] px-2 py-0.5 rounded-md border font-mono transition ${
+                            form.startTime === t
+                              ? 'bg-[#27563c] text-white border-[#27563c] font-bold'
+                              : 'bg-white text-stone-600 border-stone-200 hover:border-[#27563c]'
+                          }`}
+                        >
+                          {t}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-[#1e2c22] block">
+                      <span>持续时间（可自由输入或点选下方预设）</span>
+                      <input
+                        type="text"
+                        placeholder="例如：2小时 / 半天 (3小时) / 全天 (6小时)"
+                        value={form.duration || ''}
+                        onChange={(e) => setForm({ ...form, duration: e.target.value })}
+                        className="mt-1 w-full text-xs p-2.5 rounded-xl border border-[#c9e3d2] bg-white font-semibold text-stone-900"
+                      />
+                    </label>
+                    <div className="flex flex-wrap gap-1">
+                      {DURATION_PRESETS.map((d) => (
+                        <button
+                          key={d}
+                          type="button"
+                          onClick={() => setForm({ ...form, duration: d })}
+                          className={`text-[11px] px-2 py-0.5 rounded-md border transition ${
+                            form.duration === d
+                              ? 'bg-[#27563c] text-white border-[#27563c] font-bold'
+                              : 'bg-white text-stone-600 border-stone-200 hover:border-[#27563c]'
+                          }`}
+                        >
+                          {d}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <label className="text-xs font-bold text-[#1e2c22] space-y-1 block">
                 <span className="flex items-center justify-between">
                   <span>活动名称（主题）</span>
-                  <span className="text-[11px] text-stone-400 font-normal">支持输入如：水稻收割、亲子花束、泥田抓鱼</span>
+                  <span className="text-[11px] text-stone-400 font-normal">
+                    支持输入如：水稻收割、亲子花束、泥田抓鱼
+                  </span>
                 </span>
                 <input
                   maxLength={80}
@@ -1680,7 +2165,9 @@ export default function Calendar() {
               <label className="text-xs font-bold text-[#1e2c22] space-y-1 block">
                 <div className="flex justify-between items-center">
                   <span>活动流程（每行一项时间与内容）</span>
-                  <span className="text-[11px] text-[#27563c] font-normal">格式建议：09:00 团队签到破冰</span>
+                  <span className="text-[11px] text-[#27563c] font-normal">
+                    格式建议：09:00 团队签到破冰
+                  </span>
                 </div>
                 <textarea
                   rows={4}
@@ -1795,7 +2282,7 @@ export default function Calendar() {
                 </div>
               </div>
 
-              {/* 【新增】行前注意事项与安全防范编辑 */}
+              {/* 行前注意事项与安全防范编辑 */}
               <div className="space-y-2 pt-2 border-t border-[#f1eee5]">
                 <div className="flex justify-between items-center">
                   <span className="text-xs font-bold text-amber-950 flex items-center gap-1">
@@ -1808,7 +2295,11 @@ export default function Calendar() {
                       onClick={() =>
                         setForm({
                           ...form,
-                          precautions: smartGeneratePrecautions(form.name || '水稻割稻', form.audience, form.place),
+                          precautions: smartGeneratePrecautions(
+                            form.name || '水稻割稻',
+                            form.audience,
+                            form.place
+                          ),
                         })
                       }
                       className="text-amber-800 hover:underline"
@@ -1870,7 +2361,9 @@ export default function Calendar() {
             if (canEdit) {
               void updateMaterials(ev as any, idx);
             } else {
-              const nextMats = (ev.materials || []).map((x, j) => (j === idx ? { ...x, done: !x.done } : x));
+              const nextMats = (ev.materials || []).map((x, j) =>
+                j === idx ? { ...x, done: !x.done } : x
+              );
               const updated = { ...ev, materials: nextMats };
               setShareEvent(updated as any);
               if (current && current.id === ev.id) {
