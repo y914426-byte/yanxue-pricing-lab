@@ -343,7 +343,17 @@ export function smartGenerateDailyWechatText(
       lines.push(`\n🔹【第 ${idx + 1} 场】${ev.name}`);
       lines.push(`   👥 团队：${ev.audience || '未指定'} · ${ev.people || 0}人`);
       lines.push(`   📍 场地：${ev.place || '待定'}`);
-      lines.push(`   🏷️ 状态：${ev.status === 'confirmed' ? '已确定' : '待跟进'}`);
+      lines.push(
+        `   🏷️ 状态：${
+          ev.status === 'completed'
+            ? '已完成'
+            : ev.status === 'confirmed'
+            ? '已确定'
+            : ev.status === 'postponed'
+            ? '已延期'
+            : '待跟进'
+        }`
+      );
       if (ev.flow) {
         const firstLine = ev.flow.split('\n')[0];
         lines.push(`   ⏰ 启动：${firstLine}`);

@@ -76,12 +76,60 @@ const labels: Record<string, string> = {
   confirmed: '已确定',
   pending: '待确认',
   booking: '预约中',
+  postponed: '已延期',
   completed: '已完成',
   cancelled: '已取消',
 };
 
 const START_TIME_PRESETS = ['08:30', '09:00', '09:30', '10:00', '13:00', '13:30', '14:00', '15:00'];
 const DURATION_PRESETS = ['1.5小时', '2小时', '2.5小时', '半天 (3小时)', '4小时', '全天 (6小时)'];
+const POSTPONE_REASON_PRESETS = [
+  '🌧️ 天气/降雨原因',
+  '🏫 校方/客户临时改期',
+  '🌾 场地/作物排期调整',
+  '🚌 车辆/交通调度调整',
+  '👥 报名人数与团期整合',
+];
+
+function addDaysToDate(dateStr: string, days: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return getBeijingToday();
+  const dt = new Date(y, m - 1, d + days);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
+    dt.getDate()
+  ).padStart(2, '0')}`;
+}
+
+function getNextSaturdayDate(dateStr: string): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return getBeijingToday();
+  const dt = new Date(y, m - 1, d);
+  const day = dt.getDay();
+  const offset = day === 6 ? 7 : (6 - day + 7) % 7;
+  return addDaysToDate(dateStr, offset);
+}
+
+function extractPostponeInfo(note?: string): {
+  originalDate?: string;
+  shortOriginalDate?: string;
+  reason?: string;
+  rawLine?: string;
+} | null {
+  if (!note) return null;
+  const line = note
+    .split('\n')
+    .find((l) => l.includes('【延期改期】') || l.includes('【已延期·日期待定】'));
+  if (!line) return null;
+  const dateMatch = line.match(/原定\s*(\d{4}-\d{2}-\d{2})/);
+  const reasonMatch = line.match(/（原因：([^）\n]+)）/);
+  const originalDate = dateMatch ? dateMatch[1] : undefined;
+  return {
+    originalDate,
+    shortOriginalDate: originalDate ? originalDate.slice(5) : undefined,
+    reason: reasonMatch ? reasonMatch[1] : undefined,
+    rawLine: line,
+  };
+}
 
 const blank = (): E => ({
   id: '',
@@ -169,6 +217,26 @@ export default function Calendar() {
   const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
   const [reviewEvent, setReviewEvent] = useState<E | null>(null);
   const [reviewDrawerTab, setReviewDrawerTab] = useState<'review' | 'discussion' | 'photos'>('review');
+
+  // 活动延期与改期调度弹窗状态
+  const [postponeTarget, setPostponeTarget] = useState<E | null>(null);
+  const [postponeMode, setPostponeMode] = useState<'reschedule' | 'tbd'>('reschedule');
+  const [postponeNewDate, setPostponeNewDate] = useState('');
+  const [postponeNewTime, setPostponeNewTime] = useState('09:00');
+  const [postponeNewStatus, setPostponeNewStatus] = useState<'confirmed' | 'pending'>('confirmed');
+  const [postponeReason, setPostponeReason] = useState('');
+  const [postponeSaving, setPostponeSaving] = useState(false);
+
+  const openPostponeModal = (event: E, ev?: React.MouseEvent) => {
+    if (ev) ev.stopPropagation();
+    const existingInfo = extractPostponeInfo(event.note);
+    setPostponeTarget(event);
+    setPostponeMode(event.status === 'postponed' ? 'reschedule' : 'reschedule');
+    setPostponeNewDate(addDaysToDate(event.date, 7));
+    setPostponeNewTime(event.startTime || '09:00');
+    setPostponeNewStatus(event.status === 'pending' ? 'pending' : 'confirmed');
+    setPostponeReason(existingInfo?.reason || '');
+  };
 
   const openReviewModal = (event: E, tab: 'review' | 'discussion' | 'photos' = 'review') => {
     setReviewEvent(event);
@@ -366,7 +434,7 @@ export default function Calendar() {
               .includes(query.trim().toLowerCase())) &&
           (statusFilter === 'all' ||
             (statusFilter === 'followup'
-              ? e.status === 'pending' || e.status === 'booking'
+              ? e.status === 'pending' || e.status === 'booking' || e.status === 'postponed'
               : e.status === statusFilter))
       ),
     [monthEvents, query, statusFilter]
@@ -391,7 +459,10 @@ export default function Calendar() {
     const activeDays = new Set(monthEvents.map((e) => e.date)).size;
     const completed = monthEvents.filter((e) => e.status === 'completed').length;
     const confirmed = monthEvents.filter((e) => e.status === 'confirmed').length;
-    const pending = monthEvents.filter((e) => e.status === 'pending' || e.status === 'booking').length;
+    const pending = monthEvents.filter(
+      (e) => e.status === 'pending' || e.status === 'booking' || e.status === 'postponed'
+    ).length;
+    const postponed = monthEvents.filter((e) => e.status === 'postponed').length;
     const unreadyMaterials = monthEvents.reduce(
       (n, e) => n + (e.materials || []).filter((m) => !m.done).length,
       0
@@ -403,6 +474,7 @@ export default function Calendar() {
       completed,
       confirmed,
       pending,
+      postponed,
       unreadyMaterials,
     };
   }, [monthEvents]);
@@ -498,6 +570,94 @@ export default function Calendar() {
     if (ev) ev.stopPropagation();
     const nextStatus = event.status === 'completed' ? 'confirmed' : 'completed';
     await updateStatusDirect(event, nextStatus);
+  };
+
+  // 提交活动延期 / 改期
+  const submitPostpone = async () => {
+    if (!postponeTarget || postponeSaving) return;
+    if (postponeMode === 'reschedule' && !/^\d{4}-\d{2}-\d{2}$/.test(postponeNewDate)) {
+      alert('请选择有效的新活动日期');
+      return;
+    }
+
+    const existingInfo = extractPostponeInfo(postponeTarget.note);
+    const originDate = existingInfo?.originalDate || postponeTarget.date;
+    const originTime = postponeTarget.startTime || '09:00';
+    const cleanReason = postponeReason.trim();
+    const cleanedOtherNotes = (postponeTarget.note || '')
+      .split('\n')
+      .filter((line) => !line.includes('【延期改期】') && !line.includes('【已延期·日期待定】'))
+      .join('\n')
+      .trim();
+
+    const recordLine =
+      postponeMode === 'reschedule'
+        ? `【延期改期】原定 ${originDate} ${originTime} → 改期至 ${postponeNewDate} ${
+            postponeNewTime || originTime
+          }${cleanReason ? `（原因：${cleanReason}）` : ''}`
+        : `【已延期·日期待定】原定 ${originDate} ${originTime} 暂缓执行${
+            cleanReason ? `（原因：${cleanReason}）` : ''
+          }`;
+
+    const nextNote = cleanedOtherNotes ? `${recordLine}\n${cleanedOtherNotes}` : recordLine;
+    const nextEvent: E =
+      postponeMode === 'reschedule'
+        ? {
+            ...postponeTarget,
+            date: postponeNewDate,
+            startTime: (postponeNewTime || originTime).trim() || '09:00',
+            status: postponeNewStatus,
+            note: nextNote,
+          }
+        : {
+            ...postponeTarget,
+            status: 'postponed',
+            note: nextNote,
+          };
+
+    // 先更新本地状态，支持访客即时预览
+    setEvents((prev) => prev.map((x) => (x.id === postponeTarget.id ? nextEvent : x)));
+    if (current && current.id === postponeTarget.id) {
+      setCurrent(nextEvent);
+    }
+
+    if (postponeMode === 'reschedule' && postponeNewDate.slice(0, 7) !== month) {
+      setMonth(postponeNewDate.slice(0, 7));
+      setSelectedDate(postponeNewDate);
+    }
+
+    if (!canEdit) {
+      setPostponeTarget(null);
+      showToast(
+        postponeMode === 'reschedule'
+          ? `⏳ 已将「${postponeTarget.name}」延期改期至 ${postponeNewDate}（访客预览）`
+          : `⏳ 已将「${postponeTarget.name}」标记为已延期（访客预览）`
+      );
+      return;
+    }
+
+    try {
+      setPostponeSaving(true);
+      const r = await fetch('/api/learning-calendar', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(nextEvent),
+      });
+      const d = (await r.json()) as any;
+      if (!r.ok) throw new Error(d.error || '延期保存失败');
+      setPostponeTarget(null);
+      showToast(
+        postponeMode === 'reschedule'
+          ? `⏳ 已将「${postponeTarget.name}」移至新日期 ${postponeNewDate}，并自动标注原定日期！`
+          : `⏳ 已将「${postponeTarget.name}」设为「已延期（日期待定）」！`
+      );
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '延期保存失败');
+      await load();
+    } finally {
+      setPostponeSaving(false);
+    }
   };
 
   const updateMaterials = async (event: E, index: number) => {
@@ -952,7 +1112,7 @@ export default function Calendar() {
               title="点击筛选待跟进预约活动"
             >
               <div className="flex items-center justify-between text-stone-500">
-                <span className="text-xs font-semibold">待跟进 / 待备物资</span>
+                <span className="text-xs font-semibold">待跟进 / 已延期</span>
                 <PackageCheck className="w-4 h-4 text-amber-600" />
               </div>
               <div className="mt-2 flex items-baseline gap-2">
@@ -960,7 +1120,9 @@ export default function Calendar() {
                   <span className="text-2xl sm:text-3xl font-serif font-extrabold text-[#d97706]">
                     {stats.pending}
                   </span>
-                  <span className="text-xs text-stone-500 ml-1">场待确认</span>
+                  <span className="text-xs text-stone-500 ml-1">
+                    场{stats.postponed > 0 ? `（含延期 ${stats.postponed} 场）` : '待确认'}
+                  </span>
                 </div>
               </div>
               <span className="text-[11px] text-amber-700 font-medium mt-1 block">
@@ -987,7 +1149,8 @@ export default function Calendar() {
               <option value="all">全部状态 ({monthEvents.length})</option>
               <option value="completed">✓ 已完成 ({stats.completed})</option>
               <option value="confirmed">● 已确定 ({stats.confirmed})</option>
-              <option value="followup">⏳ 待跟进 ({stats.pending})</option>
+              <option value="postponed">⏳ 已延期 ({stats.postponed})</option>
+              <option value="followup">📋 待跟进汇总 ({stats.pending})</option>
               {Object.entries(labels).map(([k, v]) => (
                 <option key={k} value={k}>
                   {v}
@@ -1140,16 +1303,20 @@ export default function Calendar() {
                       </div>
                     )}
 
-                    {/* 当日活动卡片列表（按开始时间排序，显示开始时间+持续时长+一键完成按钮） */}
+                    {/* 当日活动卡片列表（按开始时间排序，显示开始时间+持续时长+延期按钮+一键完成按钮） */}
                     <div className="space-y-1.5 flex-1">
                       {es.map((e) => {
                         const isDone = e.status === 'completed';
+                        const isPostponed = e.status === 'postponed';
                         const startStr = e.startTime || '09:00';
                         const durStr = e.duration || '2小时';
                         const endStr = computeEndTime(startStr, durStr);
+                        const postponeInfo = extractPostponeInfo(e.note);
 
                         const cardStyle = isDone
                           ? 'bg-[#f4f7f4] text-[#2f4236] border-[#cfe0d4] border-l-[3.5px] border-l-[#27563c] hover:border-[#27563c]'
+                          : isPostponed
+                          ? 'bg-[#fff7ed] text-[#9a3412] border-[#fed7aa] border-l-[3.5px] border-l-[#ea580c] hover:border-orange-500'
                           : e.status === 'confirmed'
                           ? 'bg-[#edf7f0] text-[#164e2e] border-[#bce3c8] border-l-[3.5px] border-l-[#16a34a] hover:border-emerald-500'
                           : e.status === 'pending'
@@ -1164,39 +1331,59 @@ export default function Calendar() {
                             onClick={() => setCurrent(e)}
                             className={`group/card w-full text-left p-2 rounded-xl text-[11px] leading-tight border shadow-3xs transition-all cursor-pointer hover:shadow-xs ${cardStyle}`}
                           >
-                            {/* 第一行：时间段与持续时长 + 一键完成切换按钮 */}
+                            {/* 第一行：时间段与持续时长 + 延期/完成按钮组 */}
                             <div className="flex items-center justify-between gap-1 mb-1">
                               <span
-                                className={`inline-flex items-center gap-1 font-mono font-bold text-[10px] px-1.5 py-0.5 rounded-md ${
+                                className={`inline-flex items-center gap-0.5 font-mono font-bold text-[10px] px-1.5 py-0.5 rounded-md min-w-0 truncate ${
                                   isDone
                                     ? 'bg-white/90 text-[#27563c] border border-[#cfe0d4]'
+                                    : isPostponed
+                                    ? 'bg-white/90 text-[#c2410c] border border-orange-200'
                                     : 'bg-white/90 text-stone-800 border border-black/5'
                                 }`}
                                 title={`开始时间：${startStr}，预计结束：${endStr}，持续时长：${durStr}`}
                               >
                                 <Clock className="w-2.5 h-2.5 text-[#27563c] flex-shrink-0" />
                                 <span>{startStr}</span>
-                                <span className="opacity-70 font-sans font-semibold">· {durStr}</span>
+                                <span className="opacity-70 font-sans font-semibold truncate">· {durStr}</span>
                               </span>
 
-                              {/* 活动是否已完成的一键按钮 */}
-                              <button
-                                type="button"
-                                onClick={(ev) => void toggleEventCompleted(e, ev)}
-                                title={
-                                  isDone
-                                    ? '当前已完成，点击可改回「已确定」待执行状态'
-                                    : '点击一键标记此活动为「已完成」'
-                                }
-                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-bold border transition-all flex-shrink-0 ${
-                                  isDone
-                                    ? 'bg-[#27563c] text-white border-[#27563c] shadow-3xs hover:bg-[#1e4530]'
-                                    : 'bg-white/90 text-stone-600 border-stone-300/90 hover:bg-[#27563c] hover:text-white hover:border-[#27563c]'
-                                }`}
-                              >
-                                <Check className="w-2.5 h-2.5 stroke-[2.5]" />
-                                <span>{isDone ? '已完成' : '完成'}</span>
-                              </button>
+                              <div className="flex items-center gap-1 flex-shrink-0">
+                                {/* 活动延期 / 改期按钮 */}
+                                {!isDone && (
+                                  <button
+                                    type="button"
+                                    onClick={(ev) => openPostponeModal(e, ev)}
+                                    title="点击办理活动延期改期或标记为已延期"
+                                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-bold border transition-all ${
+                                      isPostponed
+                                        ? 'bg-[#ea580c] text-white border-[#ea580c] hover:bg-[#c2410c]'
+                                        : 'bg-white/90 text-amber-800 border-amber-300/90 hover:bg-amber-600 hover:text-white hover:border-amber-600'
+                                    }`}
+                                  >
+                                    <span>{isPostponed ? '已延期' : '延期'}</span>
+                                  </button>
+                                )}
+
+                                {/* 活动是否已完成的一键按钮 */}
+                                <button
+                                  type="button"
+                                  onClick={(ev) => void toggleEventCompleted(e, ev)}
+                                  title={
+                                    isDone
+                                      ? '当前已完成，点击可改回「已确定」待执行状态'
+                                      : '点击一键标记此活动为「已完成」'
+                                  }
+                                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-bold border transition-all flex-shrink-0 ${
+                                    isDone
+                                      ? 'bg-[#27563c] text-white border-[#27563c] shadow-3xs hover:bg-[#1e4530]'
+                                      : 'bg-white/90 text-stone-600 border-stone-300/90 hover:bg-[#27563c] hover:text-white hover:border-[#27563c]'
+                                  }`}
+                                >
+                                  <Check className="w-2.5 h-2.5 stroke-[2.5]" />
+                                  <span>{isDone ? '已完成' : '完成'}</span>
+                                </button>
+                              </div>
                             </div>
 
                             {/* 第二行：活动名称 */}
@@ -1208,13 +1395,41 @@ export default function Calendar() {
                               {e.name}
                             </strong>
 
+                            {/* 若有延期改期记录或处于已延期状态，展示醒目小标签 */}
+                            {(isPostponed || postponeInfo) && (
+                              <div className="mt-1">
+                                <span
+                                  className={`inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded border max-w-full truncate ${
+                                    isPostponed
+                                      ? 'bg-orange-100/90 text-orange-900 border-orange-300/80'
+                                      : 'bg-amber-100/80 text-amber-900 border-amber-300/70'
+                                  }`}
+                                  title={postponeInfo?.rawLine || '该活动已办理延期'}
+                                >
+                                  <span>
+                                    {isPostponed
+                                      ? `⏳ 已延期${
+                                          postponeInfo?.reason ? ` · ${postponeInfo.reason}` : '（新日期待定）'
+                                        }`
+                                      : `📌 原定 ${postponeInfo?.shortOriginalDate || '前期'} 改期${
+                                          postponeInfo?.reason ? ` · ${postponeInfo.reason}` : ''
+                                        }`}
+                                  </span>
+                                </span>
+                              </div>
+                            )}
+
                             {/* 第三行：参与人数 + 场地/状态 */}
                             <div className="flex items-center justify-between gap-1 mt-1.5 pt-1 border-t border-black/5 text-[10px] opacity-90">
                               <span className="font-semibold truncate">
                                 👥 {e.people}人 {e.place ? `· ${e.place}` : ''}
                               </span>
                               {!isDone && (
-                                <span className="font-bold flex-shrink-0">
+                                <span
+                                  className={`font-bold flex-shrink-0 ${
+                                    isPostponed ? 'text-[#c2410c]' : ''
+                                  }`}
+                                >
                                   {labels[e.status] || e.status}
                                 </span>
                               )}
@@ -1248,9 +1463,11 @@ export default function Calendar() {
                   )
                   .map((e) => {
                     const isDone = e.status === 'completed';
+                    const isPostponed = e.status === 'postponed';
                     const startStr = e.startTime || '09:00';
                     const durStr = e.duration || '2小时';
                     const endStr = computeEndTime(startStr, durStr);
+                    const postponeInfo = extractPostponeInfo(e.note);
 
                     return (
                       <div
@@ -1276,6 +1493,23 @@ export default function Calendar() {
                               <strong className="text-base font-extrabold text-[#1e2c22] truncate">
                                 {e.name}
                               </strong>
+                              {(isPostponed || postponeInfo) && (
+                                <span
+                                  className={`text-[11px] font-bold px-2 py-0.5 rounded-md border ${
+                                    isPostponed
+                                      ? 'bg-orange-100 text-orange-900 border-orange-300'
+                                      : 'bg-amber-50 text-amber-900 border-amber-200'
+                                  }`}
+                                >
+                                  {isPostponed
+                                    ? `⏳ 已延期${
+                                        postponeInfo?.reason ? ` · ${postponeInfo.reason}` : '（新日期待定）'
+                                      }`
+                                    : `📌 原定 ${postponeInfo?.shortOriginalDate || '前期'} 改期${
+                                        postponeInfo?.reason ? ` · ${postponeInfo.reason}` : ''
+                                      }`}
+                                </span>
+                              )}
                             </div>
                             <div className="flex items-center gap-3 text-xs text-[#5d6e62] flex-wrap">
                               <span>🎯 {e.audience || '对象未填'}</span>
@@ -1293,6 +1527,23 @@ export default function Calendar() {
                           className="flex items-center gap-2 flex-shrink-0 flex-wrap"
                           onClick={(ev) => ev.stopPropagation()}
                         >
+                          {/* 延期 / 改期按钮 */}
+                          {!isDone && (
+                            <button
+                              type="button"
+                              onClick={(ev) => openPostponeModal(e, ev)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-all shadow-2xs ${
+                                isPostponed
+                                  ? 'bg-[#ea580c] text-white border-[#ea580c] hover:bg-[#c2410c]'
+                                  : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                              }`}
+                              title="办理活动延期改期或标记为已延期"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>{isPostponed ? '已延期 (调整)' : '延期 / 改期'}</span>
+                            </button>
+                          )}
+
                           {/* 一键完成切换按钮 */}
                           <button
                             type="button"
@@ -1355,6 +1606,8 @@ export default function Calendar() {
                             className={`text-xs px-2.5 py-1 rounded-full font-bold ${
                               e.status === 'completed'
                                 ? 'bg-emerald-100 text-emerald-900'
+                                : e.status === 'postponed'
+                                ? 'bg-orange-100 text-orange-900'
                                 : e.status === 'confirmed'
                                 ? 'bg-[#edf5ef] text-[#27563c]'
                                 : e.status === 'pending'
@@ -1393,6 +1646,8 @@ export default function Calendar() {
                     className={`text-xs px-3 py-1 rounded-full font-bold border shadow-2xs ${
                       current.status === 'completed'
                         ? 'bg-[#27563c] text-white border-[#27563c]'
+                        : current.status === 'postponed'
+                        ? 'bg-[#ea580c] text-white border-[#ea580c]'
                         : current.status === 'confirmed'
                         ? 'bg-[#edf5ef] text-[#27563c] border-[#c9e3d2]'
                         : current.status === 'pending'
@@ -1402,7 +1657,11 @@ export default function Calendar() {
                         : 'bg-stone-100 text-stone-700 border-stone-200'
                     }`}
                   >
-                    {current.status === 'completed' ? '✓ ' : '● '}
+                    {current.status === 'completed'
+                      ? '✓ '
+                      : current.status === 'postponed'
+                      ? '⏳ '
+                      : '● '}
                     {labels[current.status] || current.status}
                   </span>
                   <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-stone-100 text-stone-700 flex items-center gap-1">
@@ -1415,8 +1674,23 @@ export default function Calendar() {
                   </span>
                 </div>
 
-                {/* 核心快捷操作区：完成切换、微信分享、注意事项、导出、关闭 */}
+                {/* 核心快捷操作区：延期改期、完成切换、微信分享、注意事项、导出、关闭 */}
                 <div className="flex items-center gap-2 flex-wrap">
+                  {current.status !== 'completed' && (
+                    <button
+                      onClick={(ev) => openPostponeModal(current, ev)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border shadow-2xs transition-all ${
+                        current.status === 'postponed'
+                          ? 'bg-[#ea580c] text-white border-[#ea580c] hover:bg-[#c2410c]'
+                          : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                      }`}
+                      title="办理活动延期改期或标记为已延期"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>{current.status === 'postponed' ? '⏳ 已延期 (设置新日期)' : '⏳ 延期 / 改期'}</span>
+                    </button>
+                  )}
+
                   <button
                     onClick={() => void toggleEventCompleted(current)}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border shadow-2xs transition-all ${
@@ -1472,6 +1746,28 @@ export default function Calendar() {
                   {current.name}
                 </h2>
 
+                {/* 延期改期记录提醒条 */}
+                {(current.status === 'postponed' || extractPostponeInfo(current.note)) && (
+                  <div className="p-3 rounded-xl bg-orange-50/90 border border-orange-200 flex flex-wrap items-center justify-between gap-2 text-xs text-orange-950">
+                    <div className="flex items-center gap-2 font-semibold">
+                      <span className="px-2 py-0.5 rounded bg-orange-600 text-white font-bold text-[11px]">
+                        {current.status === 'postponed' ? '⏳ 已延期（新日期待定）' : '📌 延期改期记录'}
+                      </span>
+                      <span>
+                        {extractPostponeInfo(current.note)?.rawLine ||
+                          `原定 ${current.date} 活动已办理延期`}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(ev) => openPostponeModal(current, ev)}
+                      className="text-xs font-bold text-orange-800 hover:text-orange-950 underline flex-shrink-0"
+                    >
+                      调整新排期 / 原因
+                    </button>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="px-3 py-1.5 rounded-lg bg-[#edf5ef] border border-[#c9e3d2] text-[#27563c] font-bold flex items-center gap-1.5">
                     <Timer className="w-3.5 h-3.5 text-[#27563c]" />
@@ -1503,22 +1799,36 @@ export default function Calendar() {
                   <span>快捷切换本场活动状态：</span>
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap">
-                  {(['pending', 'confirmed', 'completed'] as const).map((st) => (
+                  {(['pending', 'confirmed', 'postponed', 'completed'] as const).map((st) => (
                     <button
                       key={st}
                       type="button"
-                      onClick={() => void updateStatusDirect(current, st)}
+                      onClick={() => {
+                        if (st === 'postponed') {
+                          openPostponeModal(current);
+                        } else {
+                          void updateStatusDirect(current, st);
+                        }
+                      }}
                       className={`text-xs font-bold px-3 py-1.5 rounded-xl border transition-all ${
                         current.status === st
                           ? st === 'completed'
                             ? 'bg-[#27563c] text-white border-[#27563c] shadow-2xs'
+                            : st === 'postponed'
+                            ? 'bg-[#ea580c] text-white border-[#ea580c] shadow-2xs'
                             : st === 'confirmed'
                             ? 'bg-emerald-700 text-white border-emerald-700 shadow-2xs'
                             : 'bg-amber-600 text-white border-amber-600 shadow-2xs'
                           : 'bg-white text-stone-700 border-stone-200 hover:border-[#27563c]'
                       }`}
                     >
-                      {st === 'completed' ? '✓ 已完成' : st === 'confirmed' ? '● 已确定' : '⏳ 待确认'}
+                      {st === 'completed'
+                        ? '✓ 已完成'
+                        : st === 'postponed'
+                        ? '⏳ 延期/改期'
+                        : st === 'confirmed'
+                        ? '● 已确定'
+                        : '⏳ 待确认'}
                     </button>
                   ))}
                 </div>
@@ -2345,6 +2655,266 @@ export default function Calendar() {
                 >
                   {saving ? '保存中…' : '保存活动'}
                 </button>
+              </div>
+            </article>
+          </div>
+        )}
+
+        {/* 活动延期与改期快捷面板弹窗 */}
+        {postponeTarget && (
+          <div
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[60] flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-200"
+            onClick={() => !postponeSaving && setPostponeTarget(null)}
+          >
+            <article
+              className="bg-white rounded-3xl border border-[#e3ded2] w-full max-w-lg max-h-[92vh] overflow-y-auto p-5 sm:p-6 space-y-5 shadow-2xl relative"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                disabled={postponeSaving}
+                onClick={() => setPostponeTarget(null)}
+                className="absolute right-4 top-4 w-8 h-8 rounded-full text-stone-400 hover:text-stone-700 hover:bg-stone-100 text-xl flex items-center justify-center transition"
+                title="关闭"
+              >
+                ×
+              </button>
+
+              <div className="space-y-1.5 border-b border-[#f1eee5] pb-3.5 pr-8">
+                <div className="flex items-center gap-1.5 text-xs font-extrabold text-orange-700">
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>活动延期与改期调度</span>
+                </div>
+                <h3 className="text-lg sm:text-xl font-extrabold text-[#1e2c22] leading-snug">
+                  {postponeTarget.name}
+                </h3>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-stone-600 pt-0.5">
+                  <span className="px-2 py-0.5 rounded-md bg-stone-100 font-mono font-bold text-stone-800">
+                    原定排期：{ extractPostponeInfo(postponeTarget.note)?.originalDate || postponeTarget.date }{' '}
+                    {postponeTarget.startTime || '09:00'}
+                  </span>
+                  <span>👥 {postponeTarget.people} 人</span>
+                  {postponeTarget.place && <span>📍 {postponeTarget.place}</span>}
+                </div>
+              </div>
+
+              {/* 模式选择：选定新日期改期 vs 暂定延期（日期待定） */}
+              <div className="space-y-2">
+                <span className="text-xs font-bold text-[#1e2c22] block">1. 选择延期处理方式</span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setPostponeMode('reschedule')}
+                    className={`p-3 rounded-2xl border text-left transition-all ${
+                      postponeMode === 'reschedule'
+                        ? 'bg-[#edf7f0] border-[#27563c] ring-2 ring-[#27563c]/15'
+                        : 'bg-[#faf9f5] border-stone-200 hover:border-stone-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-extrabold text-[#1e2c22]">📅 选定新日期改期</span>
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#27563c] text-white">
+                        推荐
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-stone-600 mt-1 leading-relaxed">
+                      直接移动到新日期格子，并在卡片与备注自动标注原定日期与原因
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setPostponeMode('tbd')}
+                    className={`p-3 rounded-2xl border text-left transition-all ${
+                      postponeMode === 'tbd'
+                        ? 'bg-orange-50 border-orange-500 ring-2 ring-orange-500/15'
+                        : 'bg-[#faf9f5] border-stone-200 hover:border-stone-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-extrabold text-orange-950">⏳ 暂定延期（日期待定）</span>
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-orange-100 text-orange-900">
+                        待定
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-stone-600 mt-1 leading-relaxed">
+                      新日期尚未敲定，保留在当前格并醒目设为「已延期」状态
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {/* 当选择“选定新日期改期”时展示快捷顺延与新日期时间设置 */}
+              {postponeMode === 'reschedule' && (
+                <div className="p-4 rounded-2xl bg-[#f8f7f2] border border-[#e3ded2] space-y-3.5">
+                  <div className="space-y-1.5">
+                    <span className="text-xs font-bold text-[#1e2c22] block">
+                      快捷顺延新日期（基于当前日期 {postponeTarget.date}）：
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        { label: '顺延 1 天 (+1天)', date: addDaysToDate(postponeTarget.date, 1) },
+                        { label: '顺延 2 天 (+2天)', date: addDaysToDate(postponeTarget.date, 2) },
+                        { label: '顺延至周六', date: getNextSaturdayDate(postponeTarget.date) },
+                        { label: '顺延 1 周 (+7天)', date: addDaysToDate(postponeTarget.date, 7) },
+                        { label: '顺延 2 周 (+14天)', date: addDaysToDate(postponeTarget.date, 14) },
+                      ].map((item) => (
+                        <button
+                          key={item.label}
+                          type="button"
+                          onClick={() => setPostponeNewDate(item.date)}
+                          className={`text-[11px] px-2.5 py-1 rounded-lg border font-semibold transition ${
+                            postponeNewDate === item.date
+                              ? 'bg-[#27563c] text-white border-[#27563c] shadow-3xs'
+                              : 'bg-white text-stone-700 border-stone-200 hover:border-[#27563c]'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="text-xs font-bold text-[#1e2c22] space-y-1 block">
+                      <span>改期后的新日期</span>
+                      <input
+                        type="date"
+                        value={postponeNewDate}
+                        onChange={(e) => setPostponeNewDate(e.target.value)}
+                        className="w-full text-xs p-2.5 rounded-xl border border-[#c9e3d2] bg-white font-mono font-bold text-stone-900"
+                      />
+                    </label>
+
+                    <label className="text-xs font-bold text-[#1e2c22] space-y-1 block">
+                      <span>改期后的开始时间</span>
+                      <input
+                        type="time"
+                        value={postponeNewTime}
+                        onChange={(e) => setPostponeNewTime(e.target.value)}
+                        className="w-full text-xs p-2.5 rounded-xl border border-[#c9e3d2] bg-white font-mono font-bold text-stone-900"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+                    <span className="font-semibold text-stone-600">移至新日期后的排期状态：</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setPostponeNewStatus('confirmed')}
+                        className={`px-2.5 py-1 rounded-lg border font-bold transition ${
+                          postponeNewStatus === 'confirmed'
+                            ? 'bg-emerald-700 text-white border-emerald-700'
+                            : 'bg-white text-stone-600 border-stone-200'
+                        }`}
+                      >
+                        ● 已确定
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPostponeNewStatus('pending')}
+                        className={`px-2.5 py-1 rounded-lg border font-bold transition ${
+                          postponeNewStatus === 'pending'
+                            ? 'bg-amber-600 text-white border-amber-600'
+                            : 'bg-white text-stone-600 border-stone-200'
+                        }`}
+                      >
+                        ⏳ 待确认
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 延期原因选择与填写 */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-[#1e2c22]">2. 延期原因标注（选填，将展示在日历卡片上）</span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {POSTPONE_REASON_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() =>
+                        setPostponeReason(postponeReason === preset ? '' : preset)
+                      }
+                      className={`text-[11px] px-2.5 py-1 rounded-lg border font-semibold transition ${
+                        postponeReason === preset
+                          ? 'bg-amber-600 text-white border-amber-600'
+                          : 'bg-[#faf9f5] text-stone-700 border-stone-200 hover:border-amber-500'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+
+                <input
+                  type="text"
+                  placeholder="可点选上方原因或自由输入（如：周五有雨顺延至下周三）"
+                  value={postponeReason}
+                  onChange={(e) => setPostponeReason(e.target.value)}
+                  className="w-full text-xs p-2.5 rounded-xl border border-stone-200 bg-[#faf9f5] focus:bg-white focus:outline-none focus:border-[#27563c]"
+                />
+              </div>
+
+              {/* 卡片标签实时预览 */}
+              <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200/80 text-xs space-y-1">
+                <div className="text-[11px] font-semibold text-amber-900">日历卡片将自动展示如下标注：</div>
+                <div className="font-bold text-amber-950">
+                  {postponeMode === 'reschedule'
+                    ? `📌 原定 ${(
+                        extractPostponeInfo(postponeTarget.note)?.originalDate || postponeTarget.date
+                      ).slice(5)} 改期 → 新排期 ${postponeNewDate}${
+                        postponeReason.trim() ? ` · ${postponeReason.trim()}` : ''
+                      }`
+                    : `⏳ 已延期${
+                        postponeReason.trim() ? ` · ${postponeReason.trim()}` : '（新日期待定）'
+                      }`}
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-[#f1eee5] flex items-center justify-between gap-2 flex-wrap">
+                {postponeTarget.status === 'postponed' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void updateStatusDirect(postponeTarget, 'confirmed');
+                      setPostponeTarget(null);
+                    }}
+                    className="text-xs font-semibold px-3 py-2 rounded-xl border border-emerald-300 bg-emerald-50 text-[#27563c] hover:bg-emerald-100 transition"
+                  >
+                    恢复为「已确定」
+                  </button>
+                ) : (
+                  <span />
+                )}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={postponeSaving}
+                    onClick={() => setPostponeTarget(null)}
+                    className="text-xs px-4 py-2 rounded-xl border border-stone-200 hover:bg-stone-50 text-stone-700"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={postponeSaving}
+                    onClick={() => void submitPostpone()}
+                    className="text-xs font-bold px-5 py-2 rounded-xl bg-[#27563c] hover:bg-[#1e4530] text-white shadow-sm transition"
+                  >
+                    {postponeSaving
+                      ? '正在保存…'
+                      : postponeMode === 'reschedule'
+                      ? `确认改期至 ${postponeNewDate}`
+                      : '确认标记为已延期'}
+                  </button>
+                </div>
               </div>
             </article>
           </div>

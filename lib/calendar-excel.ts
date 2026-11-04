@@ -21,6 +21,7 @@ const STATUS_LABELS: Record<string, string> = {
   confirmed: '已确定',
   pending: '待确认',
   booking: '预约中',
+  postponed: '已延期',
   completed: '已完成',
   cancelled: '已取消',
 };
