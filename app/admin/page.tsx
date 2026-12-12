@@ -50,11 +50,8 @@ type AuthStatus = {
     email: string;
     role: string;
     department?: string;
-    isLocalAdmin?: boolean;
   } | null;
-  passwordInitialized: boolean;
-  adminUsername: string | null;
-  passwordUpdatedAt: string | null;
+  clientId: string | null;
 };
 
 type OverviewData = {
@@ -149,9 +146,7 @@ export default function AdminDashboardPage() {
         authenticated: false,
         isAdmin: false,
         user: null,
-        passwordInitialized: false,
-        adminUsername: null,
-        passwordUpdatedAt: null,
+        clientId: null,
       });
     } finally {
       setAuthLoading(false);
@@ -200,7 +195,7 @@ export default function AdminDashboardPage() {
   if (!authStatus?.isAdmin) {
     return (
       <AdminLogin
-        passwordInitialized={Boolean(authStatus?.passwordInitialized)}
+        clientId={authStatus?.clientId ?? null}
         authenticatedNonAdmin={
           authStatus?.authenticated && authStatus.user
             ? { displayName: authStatus.user.displayName, email: authStatus.user.email }
@@ -571,11 +566,7 @@ export default function AdminDashboardPage() {
           {activeTab === 'permissions' && <TeamPermissionsPanel />}
 
           {activeTab === 'system' && (
-            <SystemOpsPanel
-              currentAdminUsername={authStatus.adminUsername}
-              passwordUpdatedAt={authStatus.passwordUpdatedAt}
-              onPasswordUpdated={() => void loadAuthStatus()}
-            />
+            <SystemOpsPanel adminEmail={authStatus.user?.email} />
           )}
         </main>
       </div>

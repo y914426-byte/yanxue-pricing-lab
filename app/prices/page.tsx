@@ -3,7 +3,6 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { PriceLibrary } from '@/components/price-library';
 import { GoogleSignIn } from '@/components/google-sign-in';
-import { QQSignIn } from '@/components/qq-sign-in';
 import { Button } from '@/components/ui/button';
 import { GlobalNav } from '@/components/global-nav';
 import { demo, type Plan } from '@/lib/pricing';
@@ -87,7 +86,6 @@ export default function PriceManagement() {
                         onSuccess={() => void refresh()}
                       />
                     )}
-                    <QQSignIn onSuccess={() => void refresh()} />
                   </div>
                 )}
               </div>

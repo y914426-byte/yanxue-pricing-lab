@@ -3,12 +3,11 @@
 import React, { useEffect, useState } from 'react';
 import {
   Download,
-  KeyRound,
   Activity,
   CheckCircle2,
   AlertCircle,
   RefreshCw,
-  Shield,
+  ShieldCheck,
 } from 'lucide-react';
 
 interface SystemCheckItem {
@@ -19,27 +18,13 @@ interface SystemCheckItem {
 }
 
 interface SystemOpsPanelProps {
-  currentAdminUsername: string | null;
-  passwordUpdatedAt: string | null;
-  onPasswordUpdated: () => void;
+  adminEmail?: string;
 }
 
-export function SystemOpsPanel({
-  currentAdminUsername,
-  passwordUpdatedAt,
-  onPasswordUpdated,
-}: SystemOpsPanelProps) {
+export function SystemOpsPanel({ adminEmail }: SystemOpsPanelProps) {
   const [checks, setChecks] = useState<SystemCheckItem[]>([]);
   const [checkLoading, setCheckLoading] = useState(true);
   const [checkError, setCheckError] = useState('');
-
-  // 修改独立管理员密码表单
-  const [username, setUsername] = useState(currentAdminUsername || 'admin');
-  const [displayName, setDisplayName] = useState('后台管理员');
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const loadChecks = async () => {
     setCheckLoading(true);
@@ -64,46 +49,12 @@ export function SystemOpsPanel({
     void loadChecks();
   }, []);
 
-  const handleUpdatePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFeedback(null);
-    if (password !== confirmPassword) {
-      setFeedback({ type: 'error', text: '两次输入的密码不一致' });
-      return;
-    }
-    setBusy(true);
-    try {
-      const res = await fetch('/api/admin/auth/setup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: username.trim(),
-          displayName: displayName.trim(),
-          password,
-        }),
-      });
-      const data = (await res.json()) as { error?: string };
-      if (!res.ok) {
-        setFeedback({ type: 'error', text: data.error || '更新失败' });
-        return;
-      }
-      setPassword('');
-      setConfirmPassword('');
-      setFeedback({ type: 'success', text: '独立后台管理员账号与密码已更新！' });
-      onPasswordUpdated();
-    } catch {
-      setFeedback({ type: 'error', text: '请求失败，请稍后重试' });
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       <div>
         <h2 className="text-lg font-extrabold text-stone-900">数据备份、安全与系统体检</h2>
         <p className="text-xs text-stone-500 mt-0.5">
-          一键导出全站核心业务数据备份，随时修改后台独立登录账号密码，并实时监测云端数据库与服务状态。
+          一键导出全站核心业务数据备份，查看后台访问安全策略，并实时监测云端数据库与服务状态。
         </p>
       </div>
 
@@ -127,92 +78,23 @@ export function SystemOpsPanel({
           </a>
         </section>
 
-        {/* 独立后台账号密码管理 */}
+        {/* 后台访问安全策略 */}
         <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm font-bold text-stone-900">
-              <KeyRound className="w-4 h-4 text-amber-600" />
-              <span>独立后台登录账号密码</span>
-            </div>
-            {passwordUpdatedAt && (
-              <span className="text-[11px] text-stone-400">
-                上次更新：{new Date(passwordUpdatedAt).toLocaleDateString('zh-CN')}
-              </span>
+          <div className="flex items-center gap-2 text-sm font-bold text-stone-900">
+            <ShieldCheck className="w-4 h-4 text-emerald-700" />
+            <span>后台访问安全策略</span>
+          </div>
+          <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 text-xs text-emerald-950 space-y-1.5">
+            <div className="font-bold">已开启 Google 管理员单账号锁定</div>
+            <p className="text-emerald-800 leading-relaxed">
+              当前仅允许主管理员本人的 Google 账号（经过 Google JWKS 签名校验）进入后台管理系统；QQ 登录与独立密码登录均已全面停用，普通协作者与访客无法访问任何后台接口。
+            </p>
+            {adminEmail && (
+              <div className="pt-1 text-[11px] font-mono text-emerald-900">
+                当前登录管理员：{adminEmail}
+              </div>
             )}
           </div>
-
-          {feedback && (
-            <div
-              className={`p-3 rounded-xl text-xs font-semibold flex items-center gap-2 border ${
-                feedback.type === 'success'
-                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                  : 'bg-red-50 text-red-700 border-red-200'
-              }`}
-            >
-              {feedback.type === 'success' ? (
-                <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
-              ) : (
-                <AlertCircle className="w-4 h-4 flex-shrink-0" />
-              )}
-              <span>{feedback.text}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleUpdatePassword} className="space-y-3 text-xs">
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block font-bold text-stone-700 mb-1">管理员账号</label>
-                <input
-                  type="text"
-                  required
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-stone-200"
-                />
-              </div>
-              <div>
-                <label className="block font-bold text-stone-700 mb-1">显示称呼</label>
-                <input
-                  type="text"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-stone-200"
-                />
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block font-bold text-stone-700 mb-1">新密码（至少 6 位）</label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-stone-200"
-                />
-              </div>
-              <div>
-                <label className="block font-bold text-stone-700 mb-1">确认新密码</label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-stone-200"
-                />
-              </div>
-            </div>
-            <button
-              type="submit"
-              disabled={busy}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-stone-900 hover:bg-stone-800 text-white font-bold disabled:opacity-50"
-            >
-              <Shield className="w-3.5 h-3.5" />
-              {busy ? '保存中…' : '保存账号密码设置'}
-            </button>
-          </form>
         </section>
       </div>
 

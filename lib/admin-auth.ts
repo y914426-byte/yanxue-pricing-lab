@@ -7,7 +7,7 @@ import {
   readCookie,
   type GoogleUser,
 } from '@/lib/google-auth';
-import { checkCalendarUserRole } from '@/lib/calendar-auth';
+import { isRootAdminEmail } from '@/lib/calendar-auth';
 import { DEFAULT_SITE_CONFIG, normalizeSiteConfig, type SiteConfig } from '@/lib/site-config';
 
 export const ADMIN_LOCAL_EMAIL = 'admin@yanxue.local';
@@ -152,19 +152,16 @@ export async function createAdminSession(
   return authCookie(request, 'session', token, 604800);
 }
 
+export function isAdminGoogleUser(user: GoogleUser | null): boolean {
+  return Boolean(user && user.userId.startsWith('google:') && isRootAdminEmail(user.email));
+}
+
 export async function requireAdminUser(
   request: Request
 ): Promise<{ user: GoogleUser; db: D1Database } | null> {
   const db = getDb();
   const user = await getGoogleUser(request, () => db);
-  if (!user) return null;
-
-  if (user.userId.startsWith('admin:') || user.email.toLowerCase() === ADMIN_LOCAL_EMAIL) {
-    return { user, db };
-  }
-
-  const role = await checkCalendarUserRole(db, user.email);
-  if (!role.isAdmin) return null;
+  if (!isAdminGoogleUser(user) || !user) return null;
 
   return { user, db };
 }

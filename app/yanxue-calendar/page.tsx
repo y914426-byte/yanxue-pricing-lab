@@ -2,7 +2,6 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { GoogleSignIn } from '@/components/google-sign-in';
-import { QQSignIn } from '@/components/qq-sign-in';
 import { GlobalNav } from '@/components/global-nav';
 import { downloadEventICS } from '@/lib/calendar-ics';
 import {
@@ -876,14 +875,6 @@ export default function Calendar() {
                     }}
                   />
                 )}
-                <QQSignIn
-                  onSuccess={() => {
-                    void (async () => {
-                      await loadAccount();
-                      await load();
-                    })();
-                  }}
-                />
               </div>
             )}
 

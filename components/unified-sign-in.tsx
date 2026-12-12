@@ -1,7 +1,6 @@
 'use client';
 
 import { GoogleSignIn } from '@/components/google-sign-in';
-import { QQSignIn } from '@/components/qq-sign-in';
 
 interface UnifiedSignInProps {
   clientId?: string | null;
@@ -15,7 +14,6 @@ export function UnifiedSignIn({ clientId, onSuccess, direction = 'row' }: Unifie
       {clientId ? (
         <GoogleSignIn clientId={clientId} onSuccess={onSuccess} />
       ) : null}
-      <QQSignIn onSuccess={onSuccess} />
     </div>
   );
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { QQSignIn } from '@/components/qq-sign-in';
+import { GoogleSignIn } from '@/components/google-sign-in';
 import { 
   User, 
   LogOut, 
@@ -56,6 +56,8 @@ type UserAccount = {
 
 export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: GlobalNavProps) {
   const [account, setAccount] = useState<UserAccount | null>(null);
+  const [googleClientId, setGoogleClientId] = useState<string | null>(null);
+  const [showGoogleModal, setShowGoogleModal] = useState(false);
   const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [showPermModal, setShowPermModal] = useState(false);
@@ -105,6 +107,9 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
     try {
       const res = await fetch('/api/account', { cache: 'no-store' });
       const data = (await res.json()) as any;
+      if (typeof data?.clientId === 'string' && data.clientId) {
+        setGoogleClientId(data.clientId);
+      }
       if (res.ok && data?.user) {
         setAccount(data.user);
       } else {
@@ -287,7 +292,7 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
             </a>
           )}
 
-          {/* 全局账号状态与 QQ 登录中心 */}
+          {/* 全局账号状态与 Google 登录中心 */}
           {account ? (
             <div className="relative">
               <button
@@ -345,7 +350,7 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
                     <div className="flex justify-between items-center">
                       <span className="text-[#7e7e7d]">账号通道：</span>
                       <span className="font-bold text-[#121212]">
-                        {account.isQQ ? '🐧 QQ 企鹅认证' : '🌐 Google 账户'}
+                        🌐 Google 账户
                       </span>
                     </div>
                     <div className="flex justify-between items-center">
@@ -396,11 +401,14 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
               )}
             </div>
           ) : (
-            <QQSignIn
-              theme="compact"
-              text="QQ 登录"
-              onSuccess={fetchAccount}
-            />
+            <button
+              type="button"
+              onClick={() => setShowGoogleModal(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white hover:bg-[#f6f4ef] text-[#121212] border border-[#e5d5c3] font-semibold text-xs transition-all whitespace-nowrap"
+              title="使用 Google 账号登录"
+            >
+              <span>Google 登录</span>
+            </button>
           )}
 
           {/* 手机端独有：全部业务模块九宫格抽屉切换开关 */}
@@ -505,6 +513,48 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
         onClose={() => setShowPermModal(false)}
         onUpdated={fetchAccount}
       />
+
+      {showGoogleModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-xs"
+          onClick={() => setShowGoogleModal(false)}
+        >
+          <div
+            className="w-full max-w-sm bg-white rounded-2xl border border-[#e5d5c3] p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-[#121212]">Google 账号登录</h3>
+              <button
+                type="button"
+                onClick={() => setShowGoogleModal(false)}
+                className="p-1 rounded-lg text-[#7e7e7d] hover:text-[#121212] hover:bg-[#f2f0ed]"
+                aria-label="关闭登录弹窗"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[#7e7e7d]">
+              请使用您的 Google 账号登录江南农耕研学工作台。
+            </p>
+            {googleClientId ? (
+              <div className="flex justify-center py-2">
+                <GoogleSignIn
+                  clientId={googleClientId}
+                  onSuccess={() => {
+                    setShowGoogleModal(false);
+                    void fetchAccount();
+                  }}
+                />
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                暂未配置 Google 登录（GOOGLE_CLIENT_ID）。
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </header>
   );
 }

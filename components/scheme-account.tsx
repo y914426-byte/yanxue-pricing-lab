@@ -1,7 +1,6 @@
 'use client';
 import { useCallback, useEffect, useState } from 'react';
 import { GoogleSignIn } from '@/components/google-sign-in';
-import { QQSignIn } from '@/components/qq-sign-in';
 import { Button } from '@/components/ui/button';
 
 export function SchemeAccount({
@@ -66,7 +65,7 @@ export function SchemeAccount({
             </p>
           ) : (
             <p className="text-xs text-stone-500 mt-0.5">
-              无需登录即可上传预览教案；保存和查看我的方案支持 Google 或 QQ 账号登录。
+              无需登录即可上传预览教案；保存和查看我的方案支持 Google 账号登录。
             </p>
           )}
         </div>
@@ -88,7 +87,6 @@ export function SchemeAccount({
                 onSuccess={() => void refresh()}
               />
             )}
-            <QQSignIn onSuccess={() => void refresh()} />
           </div>
         )}
       </div>
