@@ -1,0 +1,250 @@
+import { getDb } from '@/db';
+import { authReply, getGoogleUser, sameOrigin } from '@/lib/google-auth';
+import { checkCalendarUserRole } from '@/lib/calendar-auth';
+import { isAdminGoogleUser } from '@/lib/admin-auth';
+import {
+  ensureKnowledgeSchema,
+  mapKnowledgeRow,
+  type KnowledgeScope,
+} from '@/lib/ai-planner';
+
+export const dynamic = 'force-dynamic';
+
+function parseScope(val: unknown): KnowledgeScope | null {
+  if (val === 'park_resource' || val === 'internal_case' || val === 'external_reference') {
+    return val;
+  }
+  return null;
+}
+
+async function requireEditorOrAdmin(request: Request) {
+  const db = getDb();
+  const user = await getGoogleUser(request, () => db);
+  if (!user) return null;
+  if (isAdminGoogleUser(user)) return { user, db, isAdmin: true };
+  const role = await checkCalendarUserRole(db, user.email);
+  if (!role.canEdit && !role.isAdmin) return null;
+  return { user, db, isAdmin: role.isAdmin };
+}
+
+export async function GET(request: Request) {
+  try {
+    const db = getDb();
+    await ensureKnowledgeSchema(db);
+
+    const url = new URL(request.url);
+    const scopeParam = parseScope(url.searchParams.get('scope'));
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+
+    const rowsRes = await db
+      .prepare('SELECT * FROM knowledge_entries ORDER BY updated_at DESC LIMIT 300')
+      .all<Parameters<typeof mapKnowledgeRow>[0]>();
+    const allItems = (rowsRes.results || []).map(mapKnowledgeRow);
+
+    const counts = {
+      park_resource: allItems.filter((x) => x.scope === 'park_resource').length,
+      internal_case: allItems.filter((x) => x.scope === 'internal_case').length,
+      external_reference: allItems.filter((x) => x.scope === 'external_reference').length,
+      total: allItems.length,
+    };
+
+    const filtered = allItems.filter((item) => {
+      if (scopeParam && item.scope !== scopeParam) return false;
+      if (q) {
+        const hay = `${item.title} ${item.category} ${item.tags} ${item.content} ${item.sourceName}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const user = await getGoogleUser(request, () => db);
+    let canEdit = false;
+    if (user) {
+      if (isAdminGoogleUser(user)) canEdit = true;
+      else {
+        const role = await checkCalendarUserRole(db, user.email);
+        canEdit = role.canEdit || role.isAdmin;
+      }
+    }
+
+    return authReply({ items: filtered, counts, canEdit });
+  } catch (err) {
+    return authReply(
+      { error: err instanceof Error ? err.message : '读取知识库失败' },
+      500
+    );
+  }
+}
+
+export async function POST(request: Request) {
+  if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
+  try {
+    const auth = await requireEditorOrAdmin(request);
+    if (!auth) return authReply({ error: '请先使用管理员或编辑人员 Google 账号登录后再操作知识库' }, 403);
+
+    const { db, user } = auth;
+    await ensureKnowledgeSchema(db);
+
+    const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body) return authReply({ error: '请求参数无效' }, 400);
+
+    // 快捷动作：一键将现有研学方案库同步沉淀至内部案例库
+    if (body.action === 'sync_internal_schemes') {
+      const schemesRes = await db
+        .prepare('SELECT id, title, file_name, raw_text FROM scheme_documents ORDER BY updated_at DESC LIMIT 50')
+        .all<{ id: string; title: string; file_name: string; raw_text: string }>();
+      const existingRes = await db
+        .prepare("SELECT id FROM knowledge_entries WHERE id LIKE 'scheme-sync-%'")
+        .all<{ id: string }>();
+      const existingIds = new Set((existingRes.results || []).map((r) => r.id));
+
+      const now = new Date().toISOString();
+      const toInsert = (schemesRes.results || []).filter(
+        (s) => !existingIds.has(`scheme-sync-${s.id}`)
+      );
+
+      if (toInsert.length > 0) {
+        await db.batch(
+          toInsert.map((s) =>
+            db
+              .prepare(
+                `INSERT INTO knowledge_entries
+                 (id, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, is_active, created_by, created_at, updated_at)
+                 VALUES (?, 'internal_case', ?, '历史研学方案沉淀', '内部方案,历史案例', '', '', '', ?, ?, 1, ?, ?, ?)`
+              )
+              .bind(
+                `scheme-sync-${s.id}`,
+                s.title,
+                s.raw_text.slice(0, 6000),
+                `研学方案库：${s.file_name}`,
+                user.email,
+                now,
+                now
+              )
+          )
+        );
+      }
+
+      return authReply({
+        ok: true,
+        importedCount: toInsert.length,
+        totalScanned: (schemesRes.results || []).length,
+      });
+    }
+
+    const scope = parseScope(body.scope);
+    const title = String(body.title || '').trim().slice(0, 120);
+    const content = String(body.content || '').trim().slice(0, 20000);
+    if (!scope || !title || !content) {
+      return authReply({ error: '请选择知识分区并填写标题与详细内容' }, 400);
+    }
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    await db
+      .prepare(
+        `INSERT INTO knowledge_entries
+         (id, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, is_active, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+      )
+      .bind(
+        id,
+        scope,
+        title,
+        String(body.category || '通用').trim().slice(0, 40) || '通用',
+        String(body.tags || '').trim().slice(0, 200),
+        String(body.capacity || '').trim().slice(0, 80),
+        String(body.durationHint || '').trim().slice(0, 80),
+        String(body.seasonHint || '').trim().slice(0, 80),
+        content,
+        String(body.sourceName || '').trim().slice(0, 100),
+        user.email,
+        now,
+        now
+      )
+      .run();
+
+    return authReply({ ok: true, id });
+  } catch (err) {
+    return authReply(
+      { error: err instanceof Error ? err.message : '保存知识条目失败' },
+      500
+    );
+  }
+}
+
+export async function PATCH(request: Request) {
+  if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
+  try {
+    const auth = await requireEditorOrAdmin(request);
+    if (!auth) return authReply({ error: '仅管理员或授权编辑者可修改知识库' }, 403);
+
+    const { db } = auth;
+    await ensureKnowledgeSchema(db);
+
+    const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+    const id = typeof body?.id === 'string' ? body.id.trim() : '';
+    if (!id || !body) return authReply({ error: '缺少条目 ID' }, 400);
+
+    const existing = await db
+      .prepare('SELECT * FROM knowledge_entries WHERE id = ?')
+      .bind(id)
+      .first<Parameters<typeof mapKnowledgeRow>[0]>();
+    if (!existing) return authReply({ error: '未找到对应知识条目' }, 404);
+
+    const now = new Date().toISOString();
+    const scope = parseScope(body.scope) ?? (existing.scope as KnowledgeScope);
+    const isActive =
+      typeof body.isActive === 'boolean' ? (body.isActive ? 1 : 0) : existing.is_active;
+
+    await db
+      .prepare(
+        `UPDATE knowledge_entries
+         SET scope = ?, title = ?, category = ?, tags = ?, capacity = ?, duration_hint = ?, season_hint = ?, content = ?, source_name = ?, is_active = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .bind(
+        scope,
+        typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 120) : existing.title,
+        typeof body.category === 'string' ? body.category.trim().slice(0, 40) : existing.category,
+        typeof body.tags === 'string' ? body.tags.trim().slice(0, 200) : existing.tags,
+        typeof body.capacity === 'string' ? body.capacity.trim().slice(0, 80) : existing.capacity,
+        typeof body.durationHint === 'string' ? body.durationHint.trim().slice(0, 80) : existing.duration_hint,
+        typeof body.seasonHint === 'string' ? body.seasonHint.trim().slice(0, 80) : existing.season_hint,
+        typeof body.content === 'string' && body.content.trim() ? body.content.trim().slice(0, 20000) : existing.content,
+        typeof body.sourceName === 'string' ? body.sourceName.trim().slice(0, 100) : existing.source_name,
+        isActive,
+        now,
+        id
+      )
+      .run();
+
+    return authReply({ ok: true });
+  } catch (err) {
+    return authReply(
+      { error: err instanceof Error ? err.message : '更新知识条目失败' },
+      500
+    );
+  }
+}
+
+export async function DELETE(request: Request) {
+  if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
+  try {
+    const auth = await requireEditorOrAdmin(request);
+    if (!auth) return authReply({ error: '仅管理员或授权编辑者可删除知识条目' }, 403);
+
+    const url = new URL(request.url);
+    const id = (url.searchParams.get('id') || '').trim();
+    if (!id) return authReply({ error: '缺少条目 ID' }, 400);
+
+    await auth.db.prepare('DELETE FROM knowledge_entries WHERE id = ?').bind(id).run();
+    return authReply({ ok: true });
+  } catch (err) {
+    return authReply(
+      { error: err instanceof Error ? err.message : '删除知识条目失败' },
+      500
+    );
+  }
+}

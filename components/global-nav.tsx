@@ -51,7 +51,8 @@ export type NavTab =
   | 'schemes' 
   | 'import' 
   | 'learning' 
-  | 'prices';
+  | 'prices'
+  | 'ai-planner';
 
 interface GlobalNavProps {
   active?: NavTab;

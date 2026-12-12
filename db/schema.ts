@@ -321,3 +321,40 @@ export const adminCredentials = sqliteTable('admin_credentials', {
   email: text('email').notNull().default('admin@yanxue.local'),
   updatedAt: text('updated_at').notNull(),
 });
+
+export const knowledgeEntries = sqliteTable(
+  'knowledge_entries',
+  {
+    id: text('id').primaryKey(),
+    scope: text('scope').notNull(),
+    title: text('title').notNull(),
+    category: text('category').notNull().default('通用'),
+    tags: text('tags').notNull().default(''),
+    capacity: text('capacity').notNull().default(''),
+    durationHint: text('duration_hint').notNull().default(''),
+    seasonHint: text('season_hint').notNull().default(''),
+    content: text('content').notNull(),
+    sourceName: text('source_name').notNull().default(''),
+    isActive: integer('is_active').notNull().default(1),
+    createdBy: text('created_by').notNull().default(''),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => [index('idx_knowledge_entries_scope_active').on(t.scope, t.isActive, t.updatedAt)]
+);
+
+export const aiGeneratedPlans = sqliteTable(
+  'ai_generated_plans',
+  {
+    id: text('id').primaryKey(),
+    title: text('title').notNull(),
+    demandJson: text('demand_json').notNull(),
+    planJson: text('plan_json').notNull(),
+    generationMode: text('generation_mode').notNull().default('smart_engine'),
+    usedKnowledgeIds: text('used_knowledge_ids').notNull().default('[]'),
+    createdBy: text('created_by').notNull().default(''),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => [index('idx_ai_generated_plans_created').on(t.createdAt)]
+);

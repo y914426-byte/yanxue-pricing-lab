@@ -1,0 +1,235 @@
+import { env } from 'cloudflare:workers';
+import { getDb } from '@/db';
+import { authReply, getGoogleUser, sameOrigin } from '@/lib/google-auth';
+import { checkCalendarUserRole } from '@/lib/calendar-auth';
+import { isAdminGoogleUser } from '@/lib/admin-auth';
+import {
+  ensureKnowledgeSchema,
+  generateLandingStudyPlan,
+  type PlannerDemandInput,
+} from '@/lib/ai-planner';
+import type { OfficialStudyPlan } from '@/lib/official-doc-export';
+
+export const dynamic = 'force-dynamic';
+
+type DbPlanRow = {
+  id: string;
+  title: string;
+  demand_json: string;
+  plan_json: string;
+  generation_mode: string;
+  used_knowledge_ids: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+};
+
+async function getUserEditPermission(db: D1Database, request: Request) {
+  const user = await getGoogleUser(request, () => db);
+  if (!user) return { user: null, canEdit: false };
+  if (isAdminGoogleUser(user)) return { user, canEdit: true };
+  const role = await checkCalendarUserRole(db, user.email);
+  return { user, canEdit: role.canEdit || role.isAdmin };
+}
+
+export async function GET(request: Request) {
+  try {
+    const db = getDb();
+    await ensureKnowledgeSchema(db);
+    const { user, canEdit } = await getUserEditPermission(db, request);
+
+    const envObj = env as unknown as Record<string, unknown>;
+    const hasOpenAI =
+      typeof envObj.OPENAI_API_KEY === 'string' && envObj.OPENAI_API_KEY.trim().length > 0;
+
+    let plans: {
+      id: string;
+      title: string;
+      demand: PlannerDemandInput | null;
+      plan: OfficialStudyPlan | null;
+      generationMode: string;
+      createdBy: string;
+      createdAt: string;
+    }[] = [];
+
+    if (user) {
+      const res = await db
+        .prepare('SELECT * FROM ai_generated_plans ORDER BY created_at DESC LIMIT 50')
+        .all<DbPlanRow>();
+      plans = (res.results || []).map((r) => {
+        let demand: PlannerDemandInput | null = null;
+        let plan: OfficialStudyPlan | null = null;
+        try {
+          demand = JSON.parse(r.demand_json) as PlannerDemandInput;
+        } catch {}
+        try {
+          plan = JSON.parse(r.plan_json) as OfficialStudyPlan;
+        } catch {}
+        return {
+          id: r.id,
+          title: r.title,
+          demand,
+          plan,
+          generationMode: r.generation_mode,
+          createdBy: r.created_by,
+          createdAt: r.created_at,
+        };
+      });
+    }
+
+    return authReply({
+      aiReady: hasOpenAI,
+      canEdit,
+      plans,
+    });
+  } catch (err) {
+    return authReply(
+      { error: err instanceof Error ? err.message : '读取 AI 策划记录失败' },
+      500
+    );
+  }
+}
+
+export async function POST(request: Request) {
+  if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
+  try {
+    const db = getDb();
+    await ensureKnowledgeSchema(db);
+    const { user, canEdit } = await getUserEditPermission(db, request);
+
+    const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body) return authReply({ error: '请求格式无效' }, 400);
+
+    // 动作1：将已生成的方案一键沉淀到内部案例库
+    if (body.action === 'save_to_knowledge') {
+      if (!user || !canEdit) {
+        return authReply({ error: '请先使用管理员或编辑人员账号登录后再沉淀内部案例' }, 403);
+      }
+      const plan = body.plan as OfficialStudyPlan | undefined;
+      if (!plan || !plan.docTitle) {
+        return authReply({ error: '缺少有效的方案数据' }, 400);
+      }
+
+      const summaryText = [
+        `方案标题：${plan.docTitle}`,
+        `对象与规模：${plan.meta?.audience || ''} · ${plan.meta?.peopleCount || 0}人 · ${plan.meta?.totalDuration || ''}`,
+        `落地园区：${plan.meta?.parkLocation || ''}`,
+        '时间轴安排：',
+        ...(plan.schedule || []).map(
+          (s) => `- ${s.timeRange}（${s.duration}）${s.activityName} @ ${s.location}：${s.goalAndContent}`
+        ),
+        '物资清单：',
+        ...(plan.materials || []).map((m) => `- ${m.name} × ${m.qty}（${m.note}）`),
+      ].join('\n');
+
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      await db
+        .prepare(
+          `INSERT INTO knowledge_entries
+           (id, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, is_active, created_by, created_at, updated_at)
+           VALUES (?, 'internal_case', ?, 'AI沉淀案例', 'AI沉淀,可落地线路', ?, ?, ?, ?, 'AI 策划方案沉淀', 1, ?, ?, ?)`
+        )
+        .bind(
+          id,
+          plan.docTitle.slice(0, 120),
+          `${plan.meta?.peopleCount || 40} 人`,
+          plan.meta?.totalDuration || '',
+          plan.meta?.seasonOrDate || '',
+          summaryText.slice(0, 18000),
+          user.email,
+          now,
+          now
+        )
+        .run();
+
+      return authReply({ ok: true, knowledgeId: id });
+    }
+
+    // 动作2：根据突发需求生成可落地的研学方案
+    const prompt = String(body.prompt || '').trim();
+    if (!prompt) {
+      return authReply({ error: '请描述您的研学主题或突发需求' }, 400);
+    }
+
+    const demand: PlannerDemandInput = {
+      prompt: prompt.slice(0, 2000),
+      audience: String(body.audience || '小学中高年级 / 亲子家庭').trim().slice(0, 80),
+      peopleCount: Math.max(1, Math.min(2000, Number(body.peopleCount) || 40)),
+      durationHours: Math.max(1, Math.min(72, Number(body.durationHours) || 3.5)),
+      startTime: String(body.startTime || '09:00').trim().slice(0, 10),
+      seasonOrDate: String(body.seasonOrDate || '近期').trim().slice(0, 60),
+      specialConstraints: String(body.specialConstraints || '').trim().slice(0, 300),
+      useExternalReference: body.useExternalReference !== false,
+    };
+
+    const envObj = env as unknown as Record<string, unknown>;
+    const { plan, usedKnowledgeIds } = await generateLandingStudyPlan(db, demand, {
+      apiKey: typeof envObj.OPENAI_API_KEY === 'string' ? envObj.OPENAI_API_KEY : undefined,
+      model: typeof envObj.AI_ANALYSIS_MODEL === 'string' ? envObj.AI_ANALYSIS_MODEL : undefined,
+      baseUrl: typeof envObj.OPENAI_API_BASE === 'string' ? envObj.OPENAI_API_BASE : undefined,
+    });
+
+    const planId = crypto.randomUUID();
+    plan.id = planId;
+    const now = new Date().toISOString();
+    let saved = false;
+
+    if (user && canEdit) {
+      await db
+        .prepare(
+          `INSERT INTO ai_generated_plans
+           (id, title, demand_json, plan_json, generation_mode, used_knowledge_ids, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          planId,
+          plan.docTitle.slice(0, 120),
+          JSON.stringify(demand),
+          JSON.stringify(plan),
+          plan.generationMode || 'smart_engine',
+          JSON.stringify(usedKnowledgeIds),
+          user.email,
+          now,
+          now
+        )
+        .run();
+      saved = true;
+    }
+
+    return authReply({
+      ok: true,
+      saved,
+      plan,
+      demand,
+    });
+  } catch (err) {
+    return authReply(
+      { error: err instanceof Error ? err.message : 'AI 生成研学方案失败' },
+      500
+    );
+  }
+}
+
+export async function DELETE(request: Request) {
+  if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
+  try {
+    const db = getDb();
+    const { user, canEdit } = await getUserEditPermission(db, request);
+    if (!user || !canEdit) {
+      return authReply({ error: '仅管理员或授权编辑者可删除历史方案' }, 403);
+    }
+
+    const url = new URL(request.url);
+    const id = (url.searchParams.get('id') || '').trim();
+    if (!id) return authReply({ error: '缺少方案 ID' }, 400);
+
+    await db.prepare('DELETE FROM ai_generated_plans WHERE id = ?').bind(id).run();
+    return authReply({ ok: true });
+  } catch (err) {
+    return authReply(
+      { error: err instanceof Error ? err.message : '删除历史方案失败' },
+      500
+    );
+  }
+}

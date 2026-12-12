@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useState } from 'react';
-import Link from 'next/link';
 import { ShieldCheck, ArrowLeft, AlertCircle, LogOut } from 'lucide-react';
 import { GoogleSignIn } from '@/components/google-sign-in';
 
@@ -37,13 +36,14 @@ export function AdminLogin({
               <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
               Google 管理员专属鉴权
             </span>
-            <Link
+            <a
               href="/"
-              className="inline-flex items-center gap-1 text-xs text-white/75 hover:text-white transition-colors"
+              className="inline-flex items-center gap-1 text-xs hover:underline transition-colors"
+              style={{ color: 'rgba(255,255,255,0.85)' }}
             >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              返回前台
-            </Link>
+              <ArrowLeft className="w-3.5 h-3.5" style={{ color: 'rgba(255,255,255,0.85)' }} />
+              <span style={{ color: 'rgba(255,255,255,0.85)' }}>返回前台</span>
+            </a>
           </div>
           <h1 className="text-xl font-extrabold tracking-tight">江南农耕研学 · 后台管理系统</h1>
           <p className="text-xs text-white/75 mt-1.5 leading-relaxed">

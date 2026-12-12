@@ -87,6 +87,7 @@ export const DEFAULT_NAV_MODULES: NavModuleItem[] = [
   { id: 'nav-import', key: 'import', label: '方案导入', href: '/scheme-import', desc: '快速录入与结构化建档', icon: 'file-text', enabled: true, builtin: true },
   { id: 'nav-learning', key: 'learning', label: '成本知识库', href: '/learning', desc: '定价逻辑与实操指南', icon: 'book-marked', enabled: true, builtin: true },
   { id: 'nav-prices', key: 'prices', label: '价格数据库', href: '/prices', desc: '采买单价与参考基准', icon: 'database', enabled: true, builtin: true },
+  { id: 'nav-ai-planner', key: 'ai-planner', label: 'AI 线路策划', href: '/ai-planner', desc: '内外知识库与公文方案生成', icon: 'sparkles', enabled: true, builtin: true },
 ];
 
 export const DEFAULT_WORKSPACE_CARDS: WorkspaceCardItem[] = [

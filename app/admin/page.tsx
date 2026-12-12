@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import Link from 'next/link';
 import {
   LayoutDashboard,
   Globe,
@@ -22,6 +21,7 @@ import {
   ArrowRight,
   Download,
   Layers,
+  Sparkles,
 } from 'lucide-react';
 import { AdminLogin } from '@/components/admin/admin-login';
 import { SiteConfigPanel } from '@/components/admin/site-config-panel';
@@ -29,12 +29,14 @@ import { ModuleManagerPanel } from '@/components/admin/module-manager-panel';
 import { DataManagerPanel, type DataModuleKey } from '@/components/admin/data-manager-panel';
 import { TeamPermissionsPanel } from '@/components/admin/team-permissions-panel';
 import { SystemOpsPanel } from '@/components/admin/system-ops-panel';
+import { AiPlannerWorkspace } from '@/components/ai/ai-planner-workspace';
 import type { SiteConfig } from '@/lib/site-config';
 
 type AdminTab =
   | 'overview'
   | 'site'
   | 'modules'
+  | 'ai-planner'
   | 'events'
   | 'materials'
   | 'schemes'
@@ -100,6 +102,7 @@ const SIDEBAR_GROUPS: {
       { key: 'overview', label: '数据概览', icon: LayoutDashboard },
       { key: 'site', label: '前台内容配置', icon: Globe },
       { key: 'modules', label: '前台模块管理', icon: Layers },
+      { key: 'ai-planner', label: 'AI 知识库与策划', icon: Sparkles },
     ],
   },
   {
@@ -281,13 +284,14 @@ export default function AdminDashboardPage() {
           </div>
         </div>
         <div className="grid grid-cols-2 gap-1.5">
-          <Link
+          <a
             href="/"
-            className="flex items-center justify-center gap-1 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-semibold text-white"
+            className="flex items-center justify-center gap-1 py-2 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-semibold transition-colors"
+            style={{ color: '#ffffff' }}
           >
-            <ExternalLink className="w-3.5 h-3.5" />
-            返回前台
-          </Link>
+            <ExternalLink className="w-3.5 h-3.5" style={{ color: '#ffffff' }} />
+            <span style={{ color: '#ffffff' }}>返回前台</span>
+          </a>
           <button
             type="button"
             onClick={() => void handleLogout()}
@@ -349,13 +353,14 @@ export default function AdminDashboardPage() {
               <Download className="w-3.5 h-3.5" />
               导出备份
             </a>
-            <Link
+            <a
               href="/"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#183325] hover:bg-[#234935] text-white text-xs font-semibold"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#183325] hover:bg-[#234935] text-xs font-semibold transition-colors"
+              style={{ color: '#ffffff' }}
             >
-              <ExternalLink className="w-3.5 h-3.5" />
-              访问前台网站
-            </Link>
+              <ExternalLink className="w-3.5 h-3.5" style={{ color: '#ffffff' }} />
+              <span style={{ color: '#ffffff' }}>访问前台网站</span>
+            </a>
           </div>
         </header>
 
@@ -572,6 +577,8 @@ export default function AdminDashboardPage() {
               }}
             />
           )}
+
+          {activeTab === 'ai-planner' && <AiPlannerWorkspace compactHeader />}
 
           {DATA_TABS.has(activeTab) && <DataManagerPanel module={activeTab as DataModuleKey} />}
 
