@@ -79,15 +79,15 @@ export const DEFAULT_HOME_SECTIONS: HomeSectionsConfig = {
 
 export const DEFAULT_NAV_MODULES: NavModuleItem[] = [
   { id: 'nav-overview', key: 'overview', label: '运营总览', href: '/', desc: '数据速览与近期动态', icon: 'sparkles', enabled: true, builtin: true },
-  { id: 'nav-pricing', key: 'pricing', label: '研学定价台', href: '/pricing', desc: '保本核算与毛利测算', icon: 'calculator', enabled: true, builtin: true },
   { id: 'nav-calendar', key: 'calendar', label: '活动日历', href: '/yanxue-calendar', desc: '团期排期与日程状态', icon: 'calendar', enabled: true, builtin: true },
-  { id: 'nav-reviews', key: 'reviews', label: '活动复盘库', href: '/reviews', desc: '执行复盘、经验沉淀与照片', icon: 'clipboard-check', enabled: true, builtin: true },
+  { id: 'nav-ai-planner', key: 'ai-planner', label: 'AI 研学策划', href: '/ai-planner', desc: '内外知识库与公文方案生成', icon: 'sparkles', enabled: true, builtin: true },
   { id: 'nav-materials', key: 'materials', label: '物资中心', href: '/yanxue-calendar/materials', desc: '备货清单与清点核对', icon: 'package-check', enabled: true, builtin: true },
+  { id: 'nav-reviews', key: 'reviews', label: '活动复盘库', href: '/reviews', desc: '执行复盘、经验沉淀与照片', icon: 'clipboard-check', enabled: true, builtin: true },
+  { id: 'nav-pricing', key: 'pricing', label: '研学定价台', href: '/pricing', desc: '保本核算与毛利测算', icon: 'calculator', enabled: true, builtin: true },
   { id: 'nav-schemes', key: 'schemes', label: '研学方案库', href: '/schemes', desc: '精品农耕教案与课程', icon: 'book-open', enabled: true, builtin: true },
   { id: 'nav-import', key: 'import', label: '方案导入', href: '/scheme-import', desc: '快速录入与结构化建档', icon: 'file-text', enabled: true, builtin: true },
   { id: 'nav-learning', key: 'learning', label: '成本知识库', href: '/learning', desc: '定价逻辑与实操指南', icon: 'book-marked', enabled: true, builtin: true },
   { id: 'nav-prices', key: 'prices', label: '价格数据库', href: '/prices', desc: '采买单价与参考基准', icon: 'database', enabled: true, builtin: true },
-  { id: 'nav-ai-planner', key: 'ai-planner', label: 'AI 线路策划', href: '/ai-planner', desc: '内外知识库与公文方案生成', icon: 'sparkles', enabled: true, builtin: true },
 ];
 
 export const DEFAULT_WORKSPACE_CARDS: WorkspaceCardItem[] = [

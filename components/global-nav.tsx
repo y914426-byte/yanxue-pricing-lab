@@ -1,17 +1,13 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { GoogleSignIn } from '@/components/google-sign-in';
-import { 
-  User, 
-  LogOut, 
-  ShieldCheck, 
-  ChevronDown, 
-  Sparkles, 
-  UserPlus, 
+import {
+  LogOut,
+  ShieldCheck,
+  ChevronDown,
+  Sparkles,
   Settings,
-  ChevronLeft,
-  ChevronRight,
   Calculator,
   Calendar as CalendarIcon,
   PackageCheck,
@@ -23,10 +19,10 @@ import {
   LayoutGrid,
   Compass,
   Layers,
-  X
+  X,
 } from 'lucide-react';
 import { PermissionManagementModal } from '@/components/permission-management-modal';
-import { DEFAULT_SITE_CONFIG, type SiteConfig } from '@/lib/site-config';
+import { DEFAULT_NAV_MODULES, DEFAULT_SITE_CONFIG, type NavModuleItem, type SiteConfig } from '@/lib/site-config';
 
 const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
   sparkles: Sparkles,
@@ -42,15 +38,15 @@ const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
   layers: Layers,
 };
 
-export type NavTab = 
-  | 'overview' 
-  | 'pricing' 
-  | 'calendar' 
+export type NavTab =
+  | 'overview'
+  | 'pricing'
+  | 'calendar'
   | 'reviews'
-  | 'materials' 
-  | 'schemes' 
-  | 'import' 
-  | 'learning' 
+  | 'materials'
+  | 'schemes'
+  | 'import'
+  | 'learning'
   | 'prices'
   | 'ai-planner';
 
@@ -71,58 +67,80 @@ type UserAccount = {
   canEdit?: boolean;
 };
 
+const EXEC_GROUP_KEYS = new Set(['calendar', 'materials', 'reviews']);
+const PLAN_GROUP_KEYS = new Set(['pricing', 'schemes', 'import', 'prices', 'learning']);
+const BUILTIN_KEYS = new Set([
+  'overview',
+  'ai-planner',
+  'calendar',
+  'materials',
+  'reviews',
+  'pricing',
+  'schemes',
+  'import',
+  'prices',
+  'learning',
+]);
+
 export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: GlobalNavProps) {
   const [account, setAccount] = useState<UserAccount | null>(null);
   const [googleClientId, setGoogleClientId] = useState<string | null>(null);
   const [showGoogleModal, setShowGoogleModal] = useState(false);
   const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
+  const [openDropdown, setOpenDropdown] = useState<'exec' | 'plan' | 'more' | null>(null);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [showPermModal, setShowPermModal] = useState(false);
   const [showMobileDrawer, setShowMobileDrawer] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const desktopNavRef = useRef<HTMLElement>(null);
+  const navWrapperRef = useRef<HTMLDivElement>(null);
+  const userMenuRef = useRef<HTMLDivElement>(null);
   const mobileNavRef = useRef<HTMLDivElement>(null);
-  const [canScrollLeft, setCanScrollLeft] = useState(false);
-  const [canScrollRight, setCanScrollRight] = useState(false);
 
-  const navItems = (siteConfig.navModules || DEFAULT_SITE_CONFIG.navModules)
-    .filter((m) => m.enabled !== false)
-    .map((m) => ({
-      id: m.id,
-      key: m.key,
-      label: m.label,
-      href: m.href,
-      icon: ICON_MAP[m.icon] || Sparkles,
-      desc: m.desc,
-    }));
+  // 合并后台配置与内置模块：确保兼容旧版配置中缺失 ai-planner 的情况，且尊重后台显隐开关
+  const resolvedModules = useMemo(() => {
+    const raw = siteConfig.navModules || DEFAULT_NAV_MODULES;
+    const hasAiPlanner = raw.some((m) => m.key === 'ai-planner' || m.href === '/ai-planner');
+    const merged: NavModuleItem[] = hasAiPlanner
+      ? [...raw]
+      : [
+          ...raw.slice(0, 2),
+          DEFAULT_NAV_MODULES.find((m) => m.key === 'ai-planner')!,
+          ...raw.slice(2),
+        ];
 
-  const checkScroll = () => {
-    if (desktopNavRef.current) {
-      const { scrollLeft, scrollWidth, clientWidth } = desktopNavRef.current;
-      setCanScrollLeft(scrollLeft > 6);
-      setCanScrollRight(scrollLeft + clientWidth < scrollWidth - 6);
+    return merged
+      .filter((m) => m.enabled !== false)
+      .map((m) => ({
+        ...m,
+        Icon: ICON_MAP[m.icon] || Sparkles,
+      }));
+  }, [siteConfig.navModules]);
+
+  const overviewItem = resolvedModules.find((m) => m.key === 'overview');
+  const aiPlannerItem = resolvedModules.find((m) => m.key === 'ai-planner' || m.href === '/ai-planner');
+  const execItems = resolvedModules.filter((m) => EXEC_GROUP_KEYS.has(m.key));
+  const planItems = resolvedModules.filter((m) => PLAN_GROUP_KEYS.has(m.key));
+  const customItems = resolvedModules.filter((m) => !BUILTIN_KEYS.has(m.key));
+
+  // 移动端胶囊导航：把 AI 研学策划固定排在第 3 位
+  const mobileOrderedItems = useMemo(() => {
+    const list = [...resolvedModules];
+    const aiIdx = list.findIndex((m) => m.key === 'ai-planner' || m.href === '/ai-planner');
+    if (aiIdx > -1 && list.length >= 3) {
+      const [ai] = list.splice(aiIdx, 1);
+      list.splice(2, 0, ai);
     }
-  };
-
-  const scrollByAmount = (offset: number) => {
-    if (desktopNavRef.current) {
-      desktopNavRef.current.scrollBy({ left: offset, behavior: 'smooth' });
-      setTimeout(checkScroll, 200);
-    }
-  };
-
-  const handleWheel = (e: React.WheelEvent) => {
-    if (desktopNavRef.current && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-      desktopNavRef.current.scrollLeft += e.deltaY;
-      checkScroll();
-    }
-  };
+    return list;
+  }, [resolvedModules]);
 
   const fetchAccount = async () => {
     try {
       const res = await fetch('/api/account', { cache: 'no-store' });
-      const data = (await res.json()) as any;
+      const data = (await res.json()) as {
+        clientId?: string;
+        user?: UserAccount;
+      };
       if (typeof data?.clientId === 'string' && data.clientId) {
         setGoogleClientId(data.clientId);
       }
@@ -151,30 +169,37 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
       .catch(() => {});
   }, []);
 
+  // 点击外部或按 Escape 自动收起下拉菜单
   useEffect(() => {
-    checkScroll();
-    window.addEventListener('resize', checkScroll);
-    return () => window.removeEventListener('resize', checkScroll);
-  }, []);
-
-  // 桌面端标签自动平滑滚动居中
-  useEffect(() => {
-    if (desktopNavRef.current) {
-      const activeEl = desktopNavRef.current.querySelector('.global-nav-link.active') as HTMLElement;
-      if (activeEl) {
-        activeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (openDropdown && navWrapperRef.current && !navWrapperRef.current.contains(target)) {
+        setOpenDropdown(null);
       }
-      checkScroll();
-    }
-  }, [active]);
+      if (showUserMenu && userMenuRef.current && !userMenuRef.current.contains(target)) {
+        setShowUserMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenDropdown(null);
+        setShowUserMenu(false);
+        setShowMobileDrawer(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openDropdown, showUserMenu]);
 
-  // 移动端横向滑动标签自动平滑滚动居中
+  // 移动端横向滑动标签自动居中
   useEffect(() => {
     if (mobileNavRef.current) {
-      const activeEl = mobileNavRef.current.querySelector('[data-active="true"]') as HTMLElement;
-      if (activeEl) {
-        activeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
-      }
+      const activeEl = mobileNavRef.current.querySelector('[data-active="true"]') as HTMLElement | null;
+      activeEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
     }
   }, [active]);
 
@@ -185,15 +210,16 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
       setAccount(null);
       setShowUserMenu(false);
       window.location.reload();
-    } catch (e) {
+    } catch {
       alert('退出登录失败，请重试');
     } finally {
       setBusy(false);
     }
   };
 
-  // 如果在日历页面，避免与页面自身的“新建活动”冲突
   const showDefaultCta = !hideCta && active !== 'calendar';
+  const isExecActive = EXEC_GROUP_KEYS.has(active);
+  const isPlanActive = PLAN_GROUP_KEYS.has(active);
 
   return (
     <header className="global-topbar relative z-40">
@@ -210,83 +236,202 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
           {siteConfig.announcementText}
         </div>
       )}
-      {/* 顶部主行：Brand + PC滑轨 + 右侧快捷操作区 */}
+
+      {/* 顶部主行：品牌 + 4组精简导航 + 右侧操作区 */}
       <div className="global-topbar-inner">
-        {/* 品牌 Brand (移动端紧凑排版，杜绝换行溢出) */}
-        <a className="global-brand group flex-shrink-0" href="/" title={`返回${siteConfig.brandName}首页`}>
+        {/* 品牌 */}
+        <a
+          className="global-brand group flex-shrink-0"
+          href="/"
+          title={`返回${siteConfig.brandName}首页`}
+        >
           <span className="global-brand-mark relative overflow-hidden group-hover:scale-105 transition-transform w-8 h-8 sm:w-9 sm:h-9 text-xs sm:text-base">
             {siteConfig.brandMark || '耕'}
           </span>
           <div className="global-brand-text">
-            <strong className="text-[14px] sm:text-[15px] whitespace-nowrap">{siteConfig.brandName}</strong>
+            <strong className="text-[14px] sm:text-[15px] whitespace-nowrap">
+              {siteConfig.brandName}
+            </strong>
             <small className="hidden sm:block">数字化运营工作台 · OPERATIONS HUB</small>
           </div>
         </a>
 
-        {/* 桌面端专用中间平滑横向滑动导航栏 (手机端隐藏，移至第二行全宽展示) */}
-        <div className="global-nav-container hidden md:flex">
-          {canScrollLeft && (
-            <button
-              type="button"
-              onClick={() => scrollByAmount(-180)}
-              className="nav-scroll-btn mr-1 shadow-xs"
-              title="向左滑动"
-              aria-label="向左滑动导航"
+        {/* 桌面端精简 4 项分组导航（绝不截断、无需横向滚动） */}
+        <nav
+          ref={navWrapperRef}
+          className="hidden md:flex items-center gap-1.5 flex-1 min-w-0 mx-3"
+          aria-label="全局主导航"
+        >
+          {/* 1. 运营总览 */}
+          {overviewItem && (
+            <a
+              href={overviewItem.href}
+              className={`global-nav-link ${active === 'overview' ? 'active' : ''}`}
             >
-              <ChevronLeft className="w-3.5 h-3.5" />
-            </button>
+              {overviewItem.label}
+            </a>
           )}
 
-          <nav 
-            ref={desktopNavRef} 
-            onScroll={checkScroll} 
-            onWheel={handleWheel}
-            className="global-nav" 
-            aria-label="全局导航"
-          >
-            {navItems.map((item) => {
-              const isActive = active === item.key;
-              return (
-                <a
-                  key={item.id || item.key}
-                  href={item.href}
-                  className={`global-nav-link ${isActive ? 'active' : ''}`}
-                >
-                  {item.label}
-                </a>
-              );
-            })}
-          </nav>
+          {/* 2. 排期执行（活动日历 / 物资中心 / 活动复盘库） */}
+          {execItems.length > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setOpenDropdown((prev) => (prev === 'exec' ? null : 'exec'))}
+                aria-expanded={openDropdown === 'exec'}
+                className={`global-nav-link inline-flex items-center gap-1 ${
+                  isExecActive ? 'active' : ''
+                }`}
+              >
+                <span>排期执行</span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-[#7e7e7d] transition-transform ${
+                    openDropdown === 'exec' ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
 
-          {canScrollRight && (
-            <button
-              type="button"
-              onClick={() => scrollByAmount(180)}
-              className="nav-scroll-btn ml-1 shadow-xs"
-              title="向右滑动"
-              aria-label="向右滑动导航"
-            >
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
+              {openDropdown === 'exec' && (
+                <div className="absolute left-0 mt-2 w-60 rounded-[12px] bg-white border border-[#e5d5c3] p-1.5 shadow-xl z-50 space-y-0.5">
+                  {execItems.map((item) => {
+                    const Icon = item.Icon;
+                    const isItemActive = active === item.key;
+                    return (
+                      <a
+                        key={item.id || item.key}
+                        href={item.href}
+                        onClick={() => setOpenDropdown(null)}
+                        className={`flex items-start gap-2.5 px-3 py-2 rounded-[8px] transition-colors ${
+                          isItemActive
+                            ? 'bg-[#f2f0ed] text-[#121212]'
+                            : 'text-[#343433] hover:bg-[#fbfaf9]'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 text-[#27563c] flex-shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[#121212]">{item.label}</div>
+                          {item.desc && (
+                            <div className="text-[11px] text-[#7e7e7d] truncate">{item.desc}</div>
+                          )}
+                        </div>
+                      </a>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           )}
-        </div>
+
+          {/* 3. AI 研学策划（固定在第 3 位：含内外知识库、小红书导入与公文导出） */}
+          {aiPlannerItem && (
+            <a
+              href={aiPlannerItem.href}
+              className={`global-nav-link inline-flex items-center gap-1.5 ${
+                active === 'ai-planner' ? 'active' : ''
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#27563c]" />
+              <span>{aiPlannerItem.label}</span>
+            </a>
+          )}
+
+          {/* 4. 方案与定价（研学定价台 / 研学方案库 / 方案导入 / 价格数据库 / 成本知识库） */}
+          {planItems.length > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setOpenDropdown((prev) => (prev === 'plan' ? null : 'plan'))}
+                aria-expanded={openDropdown === 'plan'}
+                className={`global-nav-link inline-flex items-center gap-1 ${
+                  isPlanActive ? 'active' : ''
+                }`}
+              >
+                <span>方案与定价</span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-[#7e7e7d] transition-transform ${
+                    openDropdown === 'plan' ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {openDropdown === 'plan' && (
+                <div className="absolute left-0 mt-2 w-64 rounded-[12px] bg-white border border-[#e5d5c3] p-1.5 shadow-xl z-50 space-y-0.5">
+                  {planItems.map((item) => {
+                    const Icon = item.Icon;
+                    const isItemActive = active === item.key;
+                    return (
+                      <a
+                        key={item.id || item.key}
+                        href={item.href}
+                        onClick={() => setOpenDropdown(null)}
+                        className={`flex items-start gap-2.5 px-3 py-2 rounded-[8px] transition-colors ${
+                          isItemActive
+                            ? 'bg-[#f2f0ed] text-[#121212]'
+                            : 'text-[#343433] hover:bg-[#fbfaf9]'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 text-[#d48f00] flex-shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[#121212]">{item.label}</div>
+                          {item.desc && (
+                            <div className="text-[11px] text-[#7e7e7d] truncate">{item.desc}</div>
+                          )}
+                        </div>
+                      </a>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 5. 后台自定义扩展模块（仅当管理员手动新增自定义模块时出现） */}
+          {customItems.length > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setOpenDropdown((prev) => (prev === 'more' ? null : 'more'))}
+                aria-expanded={openDropdown === 'more'}
+                className="global-nav-link inline-flex items-center gap-1"
+              >
+                <span>扩展模块</span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-[#7e7e7d] transition-transform ${
+                    openDropdown === 'more' ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {openDropdown === 'more' && (
+                <div className="absolute left-0 mt-2 w-56 rounded-[12px] bg-white border border-[#e5d5c3] p-1.5 shadow-xl z-50 space-y-0.5">
+                  {customItems.map((item) => {
+                    const Icon = item.Icon;
+                    return (
+                      <a
+                        key={item.id || item.key}
+                        href={item.href}
+                        onClick={() => setOpenDropdown(null)}
+                        className="flex items-start gap-2.5 px-3 py-2 rounded-[8px] text-[#343433] hover:bg-[#fbfaf9] transition-colors"
+                      >
+                        <Icon className="w-4 h-4 text-[#7e7e7d] flex-shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[#121212]">{item.label}</div>
+                          {item.desc && (
+                            <div className="text-[11px] text-[#7e7e7d] truncate">{item.desc}</div>
+                          )}
+                        </div>
+                      </a>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </nav>
 
         {/* 顶栏右侧快捷操作区 */}
         <div className="global-topbar-actions flex items-center gap-1.5 sm:gap-2 flex-shrink-0">
           {extraRight}
-
-          {/* 权限配置入口：仅管理员可见 */}
-          {account?.isAdmin && (
-            <button
-              type="button"
-              onClick={() => setShowPermModal(true)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-[#f6f4ef] hover:bg-[#ede9e2] text-[#121212] border border-[#e5d5c3] font-semibold text-xs transition-all hover:scale-[1.02]"
-              title="配置团队成员权限"
-            >
-              <ShieldCheck className="w-3.5 h-3.5 text-[#d48f00]" />
-              <span className="hidden sm:inline">团队权限</span>
-            </button>
-          )}
 
           {/* 后台管理入口：一键直达 /admin */}
           <a
@@ -299,7 +444,7 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
             <span className="sm:hidden">后台</span>
           </a>
 
-          {/* 排期按钮：手机端紧凑文字 [＋ 排期]，电脑端完整 [＋ 排期新活动] */}
+          {/* 排期按钮 */}
           {showDefaultCta && (
             <a
               className="global-btn-cta btn-dark-pill text-xs px-2.5 sm:px-4 py-1.5 sm:py-2 whitespace-nowrap"
@@ -308,14 +453,18 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
               style={{ backgroundColor: '#121212', color: '#ffffff' }}
             >
               <span style={{ color: '#ffffff' }}>＋</span>
-              <span className="hidden sm:inline" style={{ color: '#ffffff' }}>排期新活动</span>
-              <span className="sm:hidden" style={{ color: '#ffffff' }}>排期</span>
+              <span className="hidden sm:inline" style={{ color: '#ffffff' }}>
+                排期新活动
+              </span>
+              <span className="sm:hidden" style={{ color: '#ffffff' }}>
+                排期
+              </span>
             </a>
           )}
 
           {/* 全局账号状态与 Google 登录中心 */}
           {account ? (
-            <div className="relative">
+            <div className="relative" ref={userMenuRef}>
               <button
                 type="button"
                 onClick={() => setShowUserMenu(!showUserMenu)}
@@ -339,7 +488,6 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
                 <ChevronDown className="w-3 h-3 text-[#7e7e7d]" />
               </button>
 
-              {/* 用户信息下拉菜单 */}
               {showUserMenu && (
                 <div
                   className="absolute right-0 mt-2 w-72 bg-[#ffffff] rounded-[10px] border border-[#e5d5c3] p-4 space-y-3 animate-in fade-in z-50 text-xs shadow-xl"
@@ -370,9 +518,7 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
                   <div className="space-y-1.5 text-[11px] text-[#474645] bg-[#f2f0ed] p-2.5 rounded-[10px] border border-[#e5d5c3]/60">
                     <div className="flex justify-between items-center">
                       <span className="text-[#7e7e7d]">账号通道：</span>
-                      <span className="font-bold text-[#121212]">
-                        🌐 Google 账户
-                      </span>
+                      <span className="font-bold text-[#121212]">🌐 Google 账户</span>
                     </div>
                     <div className="flex justify-between items-center">
                       <span className="text-[#7e7e7d]">所属部门：</span>
@@ -382,13 +528,20 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
                     </div>
                     <div className="flex justify-between items-center">
                       <span className="text-[#7e7e7d]">系统权限：</span>
-                      <span className={`font-bold ${account.isAdmin ? 'text-[#d48f00]' : 'text-[#008f55]'}`}>
-                        {account.isAdmin ? '★ 系统主管理员' : account.canEdit ? '✓ 团队编辑人员' : '只读查看人员'}
+                      <span
+                        className={`font-bold ${
+                          account.isAdmin ? 'text-[#d48f00]' : 'text-[#008f55]'
+                        }`}
+                      >
+                        {account.isAdmin
+                          ? '★ 系统主管理员'
+                          : account.canEdit
+                          ? '✓ 团队编辑人员'
+                          : '只读查看人员'}
                       </span>
                     </div>
                   </div>
 
-                  {/* 管理员专属功能按钮 */}
                   {account.isAdmin && (
                     <button
                       type="button"
@@ -432,12 +585,12 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
             </button>
           )}
 
-          {/* 手机端独有：全部业务模块九宫格抽屉切换开关 */}
+          {/* 手机端全部功能抽屉开关 */}
           <button
             type="button"
             onClick={() => setShowMobileDrawer(!showMobileDrawer)}
             className="md:hidden inline-flex items-center justify-center w-8 h-8 rounded-full bg-[#f6f4ef] hover:bg-[#ede9e2] border border-[#e5d5c3] text-[#121212] transition-colors ml-0.5"
-            title={showMobileDrawer ? '收起功能菜单' : '查看全部8大业务功能'}
+            title={showMobileDrawer ? '收起功能菜单' : '查看全部业务功能'}
             aria-label="切换移动端功能菜单"
           >
             {showMobileDrawer ? (
@@ -449,14 +602,14 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
         </div>
       </div>
 
-      {/* 手机端第二行：专属全宽横向平滑滑动胶囊导航栏 (解决内容展示少且乱的问题) */}
+      {/* 手机端第二行：横向胶囊导航（第3位固定为 AI 研学策划） */}
       <div className="md:hidden border-t border-[#f2f0ed] bg-[#fbfaf9] relative overflow-hidden">
-        <div 
+        <div
           ref={mobileNavRef}
           className="flex items-center gap-1.5 px-3 py-2 overflow-x-auto no-scrollbar scroll-smooth"
           style={{ WebkitOverflowScrolling: 'touch' }}
         >
-          {navItems.map((item) => {
+          {mobileOrderedItems.map((item) => {
             const isActive = active === item.key;
             return (
               <a
@@ -477,54 +630,67 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
         </div>
       </div>
 
-      {/* 手机端点击九宫格图标弹出的全部业务模块抽屉面板 */}
+      {/* 手机端功能分组抽屉 */}
       {showMobileDrawer && (
-        <div 
+        <div
           className="md:hidden fixed inset-x-0 top-[96px] bottom-0 bg-[#121212]/35 backdrop-blur-xs z-50 animate-in fade-in"
           onClick={() => setShowMobileDrawer(false)}
         >
-          <div 
-            className="bg-[#fbfaf9] border-b border-[#e5d5c3] p-4 max-h-[80vh] overflow-y-auto space-y-3 shadow-2xl rounded-b-2xl"
+          <div
+            className="bg-[#fbfaf9] border-b border-[#e5d5c3] p-4 max-h-[80vh] overflow-y-auto space-y-4 shadow-2xl rounded-b-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between pb-2 border-b border-[#f2f0ed]">
-              <span className="text-xs font-bold text-[#7e7e7d] tracking-wider uppercase">
-                全部业务模块 ({navItems.length} 项直达)
-              </span>
-              <span className="text-[11px] text-[#00c978] font-semibold flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-[#00c978] animate-pulse inline-block" />
-                随时切换
-              </span>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const isActive = active === item.key;
-                return (
-                  <a
-                    key={item.id || item.key}
-                    href={item.href}
-                    onClick={() => setShowMobileDrawer(false)}
-                    className={`p-3 rounded-xl border flex flex-col justify-between transition-all ${
-                      isActive
-                        ? 'bg-white border-[#121212] shadow-sm'
-                        : 'bg-[#ffffff] border-[#e5d5c3] hover:border-[#121212]'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <div className={`w-7 h-7 rounded-lg flex items-center justify-center ${
-                        isActive ? 'bg-[#121212] text-white' : 'bg-[#f2f0ed] text-[#121212]'
-                      }`}>
-                        <Icon className="w-4 h-4" />
-                      </div>
-                      <span className="text-xs font-bold text-[#121212]">{item.label}</span>
-                    </div>
-                    <p className="text-[10px] text-[#7e7e7d] mt-2 line-clamp-1">{item.desc}</p>
-                  </a>
-                );
-              })}
-            </div>
+            {[
+              {
+                title: '核心工作台',
+                list: [overviewItem, aiPlannerItem].filter(Boolean) as typeof resolvedModules,
+              },
+              { title: '排期执行', list: execItems },
+              { title: '方案与定价', list: planItems },
+              ...(customItems.length > 0 ? [{ title: '扩展模块', list: customItems }] : []),
+            ]
+              .filter((grp) => grp.list.length > 0)
+              .map((grp) => (
+                <div key={grp.title} className="space-y-2">
+                  <div className="text-[11px] font-bold text-[#7e7e7d] uppercase tracking-wider">
+                    {grp.title}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {grp.list.map((item) => {
+                      const Icon = item.Icon;
+                      const isActive = active === item.key;
+                      return (
+                        <a
+                          key={item.id || item.key}
+                          href={item.href}
+                          onClick={() => setShowMobileDrawer(false)}
+                          className={`p-3 rounded-xl border flex flex-col justify-between transition-all ${
+                            isActive
+                              ? 'bg-white border-[#121212] shadow-sm'
+                              : 'bg-[#ffffff] border-[#e5d5c3] hover:border-[#121212]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2">
+                            <div
+                              className={`w-7 h-7 rounded-lg flex items-center justify-center ${
+                                isActive
+                                  ? 'bg-[#121212] text-white'
+                                  : 'bg-[#f2f0ed] text-[#121212]'
+                              }`}
+                            >
+                              <Icon className="w-4 h-4" />
+                            </div>
+                            <span className="text-xs font-bold text-[#121212]">{item.label}</span>
+                          </div>
+                          <p className="text-[10px] text-[#7e7e7d] mt-1.5 line-clamp-1">
+                            {item.desc}
+                          </p>
+                        </a>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
           </div>
         </div>
       )}
@@ -556,7 +722,7 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
               </button>
             </div>
             <p className="text-xs text-[#7e7e7d]">
-              请使用您的 Google 账号登录江南农耕研学工作台。
+              请使用您的 Google 账号登录{siteConfig.brandName}工作台。
             </p>
             {googleClientId ? (
               <div className="flex justify-center py-2">
