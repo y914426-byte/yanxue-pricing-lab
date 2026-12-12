@@ -146,8 +146,120 @@ async function handle(request: Request) {
     const body = (await request.json()) as Record<string, any>;
     const now = new Date().toISOString();
 
-    // POST: 新增物资 或 批量导入预设
+    // POST: 新增物资 或 批量导入
     if (method === 'POST') {
+      // Excel 批量导入（支持 upsert 按名称+库区合并更新，分片 batch 执行确保 D1 稳定）
+      if (body.action === 'bulk_import' && Array.isArray(body.items)) {
+        const rawItems = body.items.slice(0, 2000);
+        const mode = body.mode === 'append' ? 'append' : 'upsert';
+
+        const existingMap = new Map<string, string>();
+        if (mode === 'upsert') {
+          const existingRes = await db
+            .prepare('SELECT id, name, zone FROM learning_warehouse_materials')
+            .all<{ id: string; name: string; zone: string }>();
+          for (const row of existingRes.results || []) {
+            const key = `${row.name.trim().toLowerCase()}||${row.zone.trim().toLowerCase()}`;
+            if (!existingMap.has(key)) existingMap.set(key, row.id);
+          }
+        }
+
+        const statements: D1PreparedStatement[] = [];
+        let importedCount = 0;
+        let updatedCount = 0;
+        let skippedCount = 0;
+
+        for (const raw of rawItems) {
+          const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+          const name = String(r.name ?? '').trim().slice(0, 120);
+          if (!name) {
+            skippedCount += 1;
+            continue;
+          }
+          const zone = String(r.zone ?? '').trim().slice(0, 80);
+          const category = (String(r.category ?? '常规物资').trim() || '常规物资').slice(0, 60);
+          const quantity = Math.max(0, Number(r.quantity ?? 0) || 0);
+          const unit = (String(r.unit ?? '件').trim() || '件').slice(0, 20);
+          const safeQuantity = Math.max(0, Number(r.safeQuantity ?? 0) || 0);
+          const specification = String(r.specification ?? '').trim().slice(0, 160);
+          const unitPrice = Math.max(0, Number(r.unitPrice ?? 0) || 0);
+          const supplier = String(r.supplier ?? '').trim().slice(0, 80);
+          const status = (String(r.status ?? 'normal').trim() || 'normal').slice(0, 30);
+          const note = String(r.note ?? '').trim().slice(0, 400);
+
+          const mapKey = `${name.toLowerCase()}||${zone.toLowerCase()}`;
+          const existingId = mode === 'upsert' ? existingMap.get(mapKey) : undefined;
+
+          if (existingId) {
+            updatedCount += 1;
+            statements.push(
+              db
+                .prepare(
+                  `UPDATE learning_warehouse_materials
+                   SET category = ?, quantity = ?, unit = ?, safe_quantity = ?,
+                       specification = ?, unit_price = ?, supplier = ?, status = ?,
+                       note = ?, updated_by_email = ?, updated_at = ?
+                   WHERE id = ?`
+                )
+                .bind(
+                  category,
+                  quantity,
+                  unit,
+                  safeQuantity,
+                  specification,
+                  unitPrice,
+                  supplier,
+                  status,
+                  note,
+                  user.email,
+                  now,
+                  existingId
+                )
+            );
+          } else {
+            importedCount += 1;
+            const newId = crypto.randomUUID();
+            if (mode === 'upsert') existingMap.set(mapKey, newId);
+            statements.push(
+              db
+                .prepare(
+                  `INSERT INTO learning_warehouse_materials
+                  (id, name, zone, category, quantity, unit, safe_quantity, specification, unit_price, supplier, status, note, updated_by_email, created_at, updated_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                )
+                .bind(
+                  newId,
+                  name,
+                  zone,
+                  category,
+                  quantity,
+                  unit,
+                  safeQuantity,
+                  specification,
+                  unitPrice,
+                  supplier,
+                  status,
+                  note,
+                  user.email,
+                  now,
+                  now
+                )
+            );
+          }
+        }
+
+        for (let i = 0; i < statements.length; i += 50) {
+          await db.batch(statements.slice(i, i + 50));
+        }
+
+        return authReply({
+          ok: true,
+          importedCount,
+          updatedCount,
+          skippedCount,
+        });
+      }
+
       // 批量初始化导入
       if (Array.isArray(body.batch) && body.batch.length > 0) {
         const statements = body.batch.map((raw: any) => {

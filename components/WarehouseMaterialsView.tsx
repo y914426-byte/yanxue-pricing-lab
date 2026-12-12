@@ -20,8 +20,15 @@ import {
   Check,
   X,
   RefreshCw,
-  Info
+  Info,
+  Upload,
+  FileSpreadsheet,
 } from 'lucide-react';
+import {
+  isStudyActivityMaterial,
+  parseWarehouseExcelFile,
+  type ParsedWorkbookSheet,
+} from '@/lib/warehouse-excel-import';
 
 export type WarehouseMaterial = {
   id: string;
@@ -249,6 +256,18 @@ export function WarehouseMaterialsView({ canEdit, onMaterialsLoaded }: Warehouse
     note: '',
   });
   const [formSubmitting, setFormSubmitting] = useState(false);
+
+  // Excel 批量导入弹窗状态
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [importFileName, setImportFileName] = useState('');
+  const [importSheets, setImportSheets] = useState<ParsedWorkbookSheet[]>([]);
+  const [selectedSheetNames, setSelectedSheetNames] = useState<string[]>([]);
+  const [importMergeUpsert, setImportMergeUpsert] = useState(true);
+  const [importSkipZero, setImportSkipZero] = useState(true);
+  const [importStudyOnly, setImportStudyOnly] = useState(false);
+  const [importParsing, setImportParsing] = useState(false);
+  const [importSubmitting, setImportSubmitting] = useState(false);
+  const [importError, setImportError] = useState('');
 
   // 加载仓库物资数据
   const fetchMaterials = async (showLoading = true) => {
@@ -569,6 +588,106 @@ export function WarehouseMaterialsView({ canEdit, onMaterialsLoaded }: Warehouse
     }
   };
 
+  // 打开 Excel 批量导入弹窗
+  const openImportModal = () => {
+    setImportFileName('');
+    setImportSheets([]);
+    setSelectedSheetNames([]);
+    setImportError('');
+    setImportSkipZero(true);
+    setImportMergeUpsert(true);
+    setImportStudyOnly(false);
+    setShowImportModal(true);
+  };
+
+  // 选择并解析 Excel (.xls / .xlsx / .csv)
+  const handleSelectExcelFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportParsing(true);
+    setImportError('');
+    setImportFileName(file.name);
+    try {
+      const sheets = await parseWarehouseExcelFile(file);
+      if (sheets.length === 0) {
+        setImportSheets([]);
+        setSelectedSheetNames([]);
+        setImportError('未能从该表格中识别出有效的物资名称列，请确认表头包含「名称 / 物资名称」字段。');
+        return;
+      }
+      setImportSheets(sheets);
+      setSelectedSheetNames(sheets.map((s) => s.sheetName));
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : '解析 Excel 表格失败，请检查文件格式');
+    } finally {
+      setImportParsing(false);
+    }
+  };
+
+  // 过滤后待导入条目
+  const filteredImportItems = useMemo(() => {
+    const selectedSet = new Set(selectedSheetNames);
+    const items = importSheets
+      .filter((s) => selectedSet.has(s.sheetName))
+      .flatMap((s) => s.items);
+
+    return items.filter((item) => {
+      if (importSkipZero && item.quantity <= 0) return false;
+      if (importStudyOnly && !isStudyActivityMaterial(item)) return false;
+      return true;
+    });
+  }, [importSheets, selectedSheetNames, importSkipZero, importStudyOnly]);
+
+  // 提交批量导入
+  const handleConfirmExcelImport = async () => {
+    if (filteredImportItems.length === 0) return;
+    setImportSubmitting(true);
+    setImportError('');
+    try {
+      const res = await fetch('/api/learning-warehouse', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'bulk_import',
+          mode: importMergeUpsert ? 'upsert' : 'append',
+          items: filteredImportItems.map((item) => ({
+            name: item.name,
+            zone: item.zone,
+            category: item.category,
+            quantity: item.quantity,
+            unit: item.unit,
+            safeQuantity: item.safeQuantity,
+            specification: item.specification,
+            unitPrice: item.unitPrice,
+            supplier: item.supplier,
+            status: item.status,
+            note: item.note,
+          })),
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        importedCount?: number;
+        updatedCount?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        setImportError(data.error || '批量导入失败');
+        return;
+      }
+      setShowImportModal(false);
+      setActionSuccess(
+        `Excel 导入成功！新增 ${data.importedCount ?? 0} 条物资，更新 ${data.updatedCount ?? 0} 条已有物资。`
+      );
+      await fetchMaterials(false);
+    } catch {
+      setImportError('导入请求失败，请检查网络后重试');
+    } finally {
+      setImportSubmitting(false);
+    }
+  };
+
   // 导出 CSV / 表格清单
   const handleExportCsv = () => {
     if (materials.length === 0) {
@@ -703,6 +822,18 @@ export function WarehouseMaterialsView({ canEdit, onMaterialsLoaded }: Warehouse
               <Download className="w-3.5 h-3.5 text-[#27563c]" />
               <span>导出表格</span>
             </button>
+
+            {canEdit && (
+              <button
+                type="button"
+                onClick={openImportModal}
+                className="text-xs px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold flex items-center gap-1.5 transition-colors shadow-xs"
+                title="支持导入 .xls / .xlsx 台账模板批量录入物资"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                <span>导入 Excel</span>
+              </button>
+            )}
 
             {canEdit && materials.length === 0 && (
               <button
@@ -1251,6 +1382,199 @@ export function WarehouseMaterialsView({ canEdit, onMaterialsLoaded }: Warehouse
                   {formSubmitting ? '正在保存…' : editingItem ? '更新物资' : '确认入库'}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== Excel 批量导入物资弹窗 ==================== */}
+      {showImportModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+          <div className="w-full max-w-4xl bg-white rounded-2xl border border-[#e3ded2] shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="px-5 py-4 border-b border-[#e3ded2] flex items-center justify-between bg-[#f8f7f2]">
+              <div className="flex items-center gap-2.5">
+                <FileSpreadsheet className="w-5 h-5 text-[#27563c]" />
+                <div>
+                  <h3 className="text-sm font-extrabold text-[#1e2c22]">
+                    Excel 批量导入物资台账
+                  </h3>
+                  <p className="text-[11px] text-[#5d6e62]">
+                    原生兼容《账外资产管理台账》双表头多 Sheet 模板（.xls / .xlsx / .csv），自动识别存放地点、用途与实际库存
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowImportModal(false)}
+                className="p-1 rounded-lg text-[#5d6e62] hover:bg-stone-200/60"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto text-xs flex-1">
+              {/* 文件选择框 */}
+              <label className="flex flex-col items-center justify-center border-2 border-dashed border-emerald-200 hover:border-[#27563c] rounded-xl bg-emerald-50/30 p-5 cursor-pointer transition-colors">
+                <Upload className="w-6 h-6 text-[#27563c] mb-1.5" />
+                <span className="font-bold text-[#1e2c22]">
+                  {importParsing
+                    ? '正在解析 Excel 表格数据…'
+                    : importFileName
+                    ? `已选择文件：${importFileName}（点击重新选择）`
+                    : '点击选择物资台账 Excel 文件（支持 .xls / .xlsx / .csv）'}
+                </span>
+                <span className="text-[11px] text-[#5d6e62] mt-1">
+                  自动读取「名称、存放地点、用途、单位、规格、责任人、上期结存/新增/库存数量」
+                </span>
+                <input
+                  type="file"
+                  accept=".xls,.xlsx,.csv"
+                  onChange={(e) => void handleSelectExcelFile(e)}
+                  className="hidden"
+                />
+              </label>
+
+              {importError && (
+                <div className="p-3 rounded-xl border border-red-200 bg-red-50 text-red-700 font-medium">
+                  {importError}
+                </div>
+              )}
+
+              {importSheets.length > 0 && (
+                <>
+                  {/* Sheet 多选区 */}
+                  <div className="space-y-2">
+                    <div className="font-bold text-[#1e2c22]">
+                      1. 选择要导入的工作表（Sheet）：
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {importSheets.map((sheet) => {
+                        const checked = selectedSheetNames.includes(sheet.sheetName);
+                        return (
+                          <button
+                            key={sheet.sheetName}
+                            type="button"
+                            onClick={() =>
+                              setSelectedSheetNames((prev) =>
+                                checked
+                                  ? prev.filter((n) => n !== sheet.sheetName)
+                                  : [...prev, sheet.sheetName]
+                              )
+                            }
+                            className={`px-3 py-1.5 rounded-xl border font-bold inline-flex items-center gap-1.5 transition-colors ${
+                              checked
+                                ? 'bg-[#27563c] text-white border-[#27563c]'
+                                : 'bg-white text-[#5d6e62] border-[#e3ded2]'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>
+                              {sheet.sheetName}（{sheet.items.length} 条）
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 导入选项 */}
+                  <div className="flex flex-wrap gap-4 p-3 rounded-xl bg-[#f8f7f2] border border-[#e3ded2]">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-[#1e2c22]">
+                      <input
+                        type="checkbox"
+                        checked={importMergeUpsert}
+                        onChange={(e) => setImportMergeUpsert(e.target.checked)}
+                        className="accent-[#27563c]"
+                      />
+                      <span>按「物资名称 + 存放地点」合并更新已有记录</span>
+                    </label>
+
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-[#1e2c22]">
+                      <input
+                        type="checkbox"
+                        checked={importSkipZero}
+                        onChange={(e) => setImportSkipZero(e.target.checked)}
+                        className="accent-[#27563c]"
+                      />
+                      <span>跳过库存为 0 的物资</span>
+                    </label>
+
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-[#1e2c22]">
+                      <input
+                        type="checkbox"
+                        checked={importStudyOnly}
+                        onChange={(e) => setImportStudyOnly(e.target.checked)}
+                        className="accent-[#27563c]"
+                      />
+                      <span>仅导入研学 / 活动 / 农耕 / 道具类物资</span>
+                    </label>
+                  </div>
+
+                  {/* 预览表 */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between font-bold text-[#1e2c22]">
+                      <span>
+                        2. 数据预览（共匹配 {filteredImportItems.length} 条待入库物资，展示前 30 条）
+                      </span>
+                      <span className="text-[11px] font-normal text-[#5d6e62]">
+                        覆盖{' '}
+                        {new Set(filteredImportItems.map((i) => i.zone)).size} 个存放库区
+                      </span>
+                    </div>
+
+                    <div className="border border-[#e3ded2] rounded-xl overflow-hidden max-h-64 overflow-y-auto">
+                      <table className="w-full text-left border-collapse text-[11px]">
+                        <thead className="bg-[#f8f7f2] text-[#5d6e62] sticky top-0 border-b border-[#e3ded2]">
+                          <tr>
+                            <th className="py-2 px-2.5">物资名称</th>
+                            <th className="py-2 px-2.5">存放地点 / 库区</th>
+                            <th className="py-2 px-2.5">用途分类</th>
+                            <th className="py-2 px-2.5">库存数量</th>
+                            <th className="py-2 px-2.5">规格 / 责任人</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#e3ded2]/60">
+                          {filteredImportItems.slice(0, 30).map((item, i) => (
+                            <tr key={i} className="hover:bg-stone-50">
+                              <td className="py-1.5 px-2.5 font-bold text-[#1e2c22]">
+                                {item.name}
+                              </td>
+                              <td className="py-1.5 px-2.5 text-[#27563c]">{item.zone}</td>
+                              <td className="py-1.5 px-2.5">{item.category}</td>
+                              <td className="py-1.5 px-2.5 font-bold">
+                                {item.quantity} {item.unit}
+                              </td>
+                              <td className="py-1.5 px-2.5 text-[#5d6e62] truncate max-w-[200px]">
+                                {[item.specification, item.supplier].filter(Boolean).join(' · ')}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="p-4 border-t border-[#e3ded2] flex items-center justify-end gap-2 bg-[#fbfaf7]">
+              <button
+                type="button"
+                onClick={() => setShowImportModal(false)}
+                className="text-xs px-4 py-2 rounded-xl border border-[#e3ded2] bg-white text-[#5d6e62] hover:bg-stone-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={importSubmitting || filteredImportItems.length === 0}
+                onClick={() => void handleConfirmExcelImport()}
+                className="text-xs font-bold px-5 py-2 rounded-xl bg-[#27563c] hover:bg-[#1f4530] text-white disabled:opacity-50"
+              >
+                {importSubmitting
+                  ? '正在批量导入…'
+                  : `确认导入 ${filteredImportItems.length} 条物资`}
+              </button>
             </div>
           </div>
         </div>

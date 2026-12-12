@@ -21,6 +21,7 @@ type OpenAIRequest = {
   model: string;
   systemPrompt: string;
   userText: string;
+  imageDataUrls?: string[];
   responseSchema: JsonSchema;
   responseName?: string;
   maxOutputTokens?: number;
@@ -106,7 +107,15 @@ export async function callOpenAIJson(request: OpenAIRequest): Promise<unknown> {
           },
           {
             role: 'user',
-            content: [{ type: 'input_text', text: request.userText }],
+            content: [
+              { type: 'input_text', text: request.userText },
+              ...(request.imageDataUrls || [])
+                .filter((url) => typeof url === 'string' && url.trim().length > 0)
+                .map((url) => ({
+                  type: 'input_image',
+                  image_url: url,
+                })),
+            ],
           },
         ],
         text: {

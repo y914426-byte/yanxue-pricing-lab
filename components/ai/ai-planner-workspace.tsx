@@ -28,7 +28,11 @@ import {
   Link2,
   ExternalLink,
   X,
+  Map as MapIcon,
+  Compass,
+  Check,
 } from 'lucide-react';
+import { compressImageToWebpDataUrl } from '@/lib/image-compress';
 import {
   downloadOfficialWordDoc,
   printOfficialDoc,
@@ -53,6 +57,31 @@ type SavedPlanRecord = {
   createdBy: string;
   createdAt: string;
 };
+
+type ParkMapZoneItem = {
+  title: string;
+  category: string;
+  indoorOutdoor: '室内' | '户外' | '半室内';
+  capacity: string;
+  durationHint: string;
+  seasonHint: string;
+  adjacentZones: string;
+  tags: string;
+  content: string;
+  selected?: boolean;
+};
+
+type ParkMapData = {
+  mapName: string;
+  imageDataUrl: string;
+  overallLayoutSummary: string;
+  walkingRoutes: string[];
+  zones: ParkMapZoneItem[];
+  updatedAt?: string;
+  updatedBy?: string;
+};
+
+type SocialPlatform = 'xiaohongshu' | 'douyin';
 
 const SCOPE_META: Record<
   KnowledgeScope,
@@ -114,18 +143,34 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [isNewEntry, setIsNewEntry] = useState(false);
   const [savingEntry, setSavingEntry] = useState(false);
 
-  // 小红书一键导入弹窗
-  const [showXhsModal, setShowXhsModal] = useState(false);
-  const [xhsInput, setXhsInput] = useState('');
-  const [xhsParsing, setXhsParsing] = useState(false);
-  const [xhsNotice, setXhsNotice] = useState<{ type: 'info' | 'warn' | 'error'; text: string } | null>(null);
-  const [xhsDraft, setXhsDraft] = useState<{
+  // 社媒一键导入弹窗（支持小红书 / 抖音）
+  const [showSocialModal, setShowSocialModal] = useState(false);
+  const [socialPlatform, setSocialPlatform] = useState<SocialPlatform>('xiaohongshu');
+  const [socialInput, setSocialInput] = useState('');
+  const [socialParsing, setSocialParsing] = useState(false);
+  const [socialNotice, setSocialNotice] = useState<{ type: 'info' | 'warn' | 'error'; text: string } | null>(null);
+  const [socialDraft, setSocialDraft] = useState<{
     title: string;
+    category: string;
     tags: string;
     content: string;
     sourceName: string;
     sourceUrl?: string;
   } | null>(null);
+
+  // 园区地图识别与分区管理状态
+  const [parkMap, setParkMap] = useState<ParkMapData | null>(null);
+  const [showParkMapModal, setShowParkMapModal] = useState(false);
+  const [mapDraft, setMapDraft] = useState<ParkMapData>({
+    mapName: '苏州江南农耕文化园平面图',
+    imageDataUrl: '',
+    overallLayoutSummary: '',
+    walkingRoutes: [],
+    zones: [],
+  });
+  const [mapRecognizing, setMapRecognizing] = useState(false);
+  const [mapSaving, setMapSaving] = useState(false);
+  const [mapNotice, setMapNotice] = useState<{ type: 'info' | 'warn' | 'error'; text: string } | null>(null);
 
   // AI 突发需求表单
   const [demand, setDemand] = useState<PlannerDemandInput>({
@@ -188,10 +233,25 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     }
   }, []);
 
+  const loadParkMap = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ai-knowledge/park-map', { cache: 'no-store' });
+      const data = (await res.json()) as { parkMap?: ParkMapData | null };
+      if (res.ok && data.parkMap) {
+        setParkMap(data.parkMap);
+      } else if (res.ok) {
+        setParkMap(null);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     void loadKnowledge();
     void loadPlannerHistory();
-  }, [loadKnowledge, loadPlannerHistory]);
+    void loadParkMap();
+  }, [loadKnowledge, loadPlannerHistory, loadParkMap]);
 
   const handleGeneratePlan = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -356,23 +416,37 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     if (res.ok) void loadKnowledge();
   };
 
-  const openXhsModal = () => {
-    setXhsInput('');
-    setXhsNotice(null);
-    setXhsDraft(null);
-    setShowXhsModal(true);
+  const openSocialModal = (defaultPlatform: SocialPlatform = 'xiaohongshu') => {
+    setSocialPlatform(defaultPlatform);
+    setSocialInput('');
+    setSocialNotice(null);
+    setSocialDraft(null);
+    setShowSocialModal(true);
   };
 
-  const handleParseXhs = async (e: React.FormEvent) => {
+  const handleSocialInputChange = (val: string) => {
+    setSocialInput(val);
+    if (/douyin\.com|iesdouyin\.com|打开抖音/i.test(val)) {
+      setSocialPlatform('douyin');
+    } else if (/xiaohongshu\.com|xhslink\.com|小红书/i.test(val)) {
+      setSocialPlatform('xiaohongshu');
+    }
+  };
+
+  const handleParseSocial = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!xhsInput.trim()) return;
-    setXhsParsing(true);
-    setXhsNotice(null);
+    if (!socialInput.trim()) return;
+    setSocialParsing(true);
+    setSocialNotice(null);
+    const endpoint =
+      socialPlatform === 'douyin'
+        ? '/api/ai-knowledge/import-douyin'
+        : '/api/ai-knowledge/import-xhs';
     try {
-      const res = await fetch('/api/ai-knowledge/import-xhs', {
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ input: xhsInput }),
+        body: JSON.stringify({ input: socialInput }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
@@ -380,6 +454,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         notice?: string;
         draft?: {
           title: string;
+          category?: string;
           tags: string;
           content: string;
           sourceName: string;
@@ -388,24 +463,33 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         error?: string;
       };
       if (!res.ok || !data.draft) {
-        setXhsNotice({ type: 'error', text: data.error || '解析失败，请检查链接格式' });
+        setSocialNotice({ type: 'error', text: data.error || '解析失败，请检查链接格式' });
         return;
       }
-      setXhsDraft(data.draft);
-      setXhsNotice({
+      setSocialDraft({
+        title: data.draft.title,
+        category:
+          data.draft.category ||
+          (socialPlatform === 'douyin' ? '抖音研学灵感' : '小红书研学灵感'),
+        tags: data.draft.tags,
+        content: data.draft.content,
+        sourceName: data.draft.sourceName,
+        sourceUrl: data.draft.sourceUrl,
+      });
+      setSocialNotice({
         type: data.fetched ? 'info' : 'warn',
         text: data.notice || '解析完成，确认内容后存入外部学习库。',
       });
     } catch {
-      setXhsNotice({ type: 'error', text: '网络请求失败，请稍后重试' });
+      setSocialNotice({ type: 'error', text: '网络请求失败，请稍后重试' });
     } finally {
-      setXhsParsing(false);
+      setSocialParsing(false);
     }
   };
 
-  const handleSaveXhsDraft = async (e: React.FormEvent) => {
+  const handleSaveSocialDraft = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!xhsDraft) return;
+    if (!socialDraft) return;
     setSavingEntry(true);
     setFeedback(null);
     try {
@@ -414,26 +498,177 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           scope: 'external_reference',
-          category: '小红书研学灵感',
-          title: xhsDraft.title,
-          tags: xhsDraft.tags,
-          content: xhsDraft.content,
-          sourceName: xhsDraft.sourceName,
+          category: socialDraft.category,
+          title: socialDraft.title,
+          tags: socialDraft.tags,
+          content: socialDraft.content,
+          sourceName: socialDraft.sourceName,
         }),
       });
       const data = (await res.json()) as { error?: string };
       if (!res.ok) {
-        setXhsNotice({ type: 'error', text: data.error || '保存失败' });
+        setSocialNotice({ type: 'error', text: data.error || '保存失败' });
         return;
       }
-      setShowXhsModal(false);
+      setShowSocialModal(false);
       setActiveScope('external_reference');
-      setFeedback({ type: 'success', text: `已将小红书笔记「${xhsDraft.title}」存入外部学习库！` });
+      setFeedback({
+        type: 'success',
+        text: `已将${socialPlatform === 'douyin' ? '抖音视频' : '小红书笔记'}「${socialDraft.title}」存入外部学习库！`,
+      });
       void loadKnowledge();
     } catch {
-      setXhsNotice({ type: 'error', text: '保存请求失败，请重试' });
+      setSocialNotice({ type: 'error', text: '保存请求失败，请重试' });
     } finally {
       setSavingEntry(false);
+    }
+  };
+
+  const openParkMapModal = () => {
+    setMapNotice(null);
+    if (parkMap) {
+      setMapDraft({
+        ...parkMap,
+        zones: parkMap.zones.map((z) => ({ ...z, selected: true })),
+      });
+    } else {
+      setMapDraft({
+        mapName: '苏州江南农耕文化园平面图',
+        imageDataUrl: '',
+        overallLayoutSummary: '',
+        walkingRoutes: [],
+        zones: [],
+      });
+    }
+    setShowParkMapModal(true);
+  };
+
+  const handleSelectParkMapFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setMapNotice(null);
+    try {
+      let dataUrl = await compressImageToWebpDataUrl(file, 1400, 0.85);
+      if (dataUrl.length > 1_100_000) {
+        dataUrl = await compressImageToWebpDataUrl(file, 1080, 0.76);
+      }
+      setMapDraft((prev) => ({
+        ...prev,
+        mapName: file.name.replace(/\.[^.]+$/, '') || prev.mapName,
+        imageDataUrl: dataUrl,
+      }));
+      setMapNotice({
+        type: 'info',
+        text: '园区地图已压缩加载完成，点击下方「AI 识别功能分区」即可自动提取分区与空间动线。',
+      });
+    } catch (err) {
+      setMapNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : '读取园区地图图片失败',
+      });
+    }
+  };
+
+  const handleRecognizeParkMap = async () => {
+    if (!mapDraft.imageDataUrl) {
+      setMapNotice({ type: 'error', text: '请先上传一张园区平面图/导览图' });
+      return;
+    }
+    setMapRecognizing(true);
+    setMapNotice(null);
+    try {
+      const res = await fetch('/api/ai-knowledge/park-map', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'recognize',
+          mapName: mapDraft.mapName,
+          imageDataUrl: mapDraft.imageDataUrl,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        recognized?: boolean;
+        warning?: string;
+        parkMap?: ParkMapData;
+        error?: string;
+      };
+      if (!res.ok || !data.parkMap) {
+        setMapNotice({ type: 'error', text: data.error || '识别园区地图失败' });
+        return;
+      }
+      setParkMap(data.parkMap);
+      setMapDraft({
+        ...data.parkMap,
+        zones: (data.parkMap.zones || []).map((z) => ({ ...z, selected: true })),
+      });
+      if (data.recognized) {
+        setMapNotice({
+          type: 'info',
+          text: `AI 已识别出 ${data.parkMap.zones.length} 个园区功能分区！请核对或补充细节后，点击「保存并同步至园区设施库」。`,
+        });
+      } else {
+        setMapNotice({
+          type: 'warn',
+          text:
+            data.warning ||
+            '已保存地图图片。您可在下方点击「+ 手动添加分区」补充功能分区信息，保存后同样能增强 AI 策划动线可靠性。',
+        });
+      }
+    } catch {
+      setMapNotice({ type: 'error', text: '请求识别园区地图失败，请重试' });
+    } finally {
+      setMapRecognizing(false);
+    }
+  };
+
+  const handleSaveParkMapAndSync = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMapSaving(true);
+    setMapNotice(null);
+    try {
+      const selectedTitles = mapDraft.zones
+        .filter((z) => z.selected !== false && z.title.trim())
+        .map((z) => z.title.trim());
+
+      const res = await fetch('/api/ai-knowledge/park-map', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'save',
+          mapName: mapDraft.mapName,
+          imageDataUrl: mapDraft.imageDataUrl,
+          overallLayoutSummary: mapDraft.overallLayoutSummary,
+          walkingRoutes: mapDraft.walkingRoutes,
+          zones: mapDraft.zones.filter((z) => z.title.trim()),
+          autoImportZones: selectedTitles.length > 0,
+          selectedTitles,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        parkMap?: ParkMapData;
+        importedCount?: number;
+        updatedCount?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.parkMap) {
+        setMapNotice({ type: 'error', text: data.error || '保存园区地图失败' });
+        return;
+      }
+      setParkMap(data.parkMap);
+      setShowParkMapModal(false);
+      setActiveScope('park_resource');
+      setFeedback({
+        type: 'success',
+        text: `园区地图已保存！已同步 ${data.importedCount ?? 0} 个新分区、更新 ${data.updatedCount ?? 0} 个已有分区到「园区实景设施」，AI 策划将自动参照空间动线执行！`,
+      });
+      void loadKnowledge();
+    } catch {
+      setMapNotice({ type: 'error', text: '保存请求失败，请重试' });
+    } finally {
+      setMapSaving(false);
     }
   };
 
@@ -483,7 +718,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
               知识储备：园区设施 {counts.park_resource} · 内部案例 {counts.internal_case} · 外部参考 {counts.external_reference}
             </div>
             <div className="text-[#7e7e7d]">
-              AI 引擎：{aiReady ? '已连接大模型 + 知识检索增强' : '智能知识检索合成引擎（支持随时接入大模型）'}
+              AI 引擎：{aiReady ? '已连接大模型 + 知识检索增强' : '智能知识检索合成引擎'}
+              {parkMap ? ` · 🗺️ 已挂载园区地图（${parkMap.zones.length}个分区）` : ''}
             </div>
           </div>
         </div>
@@ -983,12 +1219,24 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                 <div className="flex flex-wrap items-center gap-2 bg-stone-50 p-1.5 rounded-xl border border-stone-200/80">
                   <button
                     type="button"
-                    onClick={openXhsModal}
+                    onClick={openParkMapModal}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold transition-colors"
+                    title="上传园区平面图并 AI 自动识别功能分区与空间动线"
+                  >
+                    <MapIcon className="w-3.5 h-3.5" />
+                    <span>园区地图识别</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openSocialModal(activeScope === 'external_reference' ? 'douyin' : 'xiaohongshu')
+                    }
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#ff2442] hover:bg-[#e01e3a] text-white text-xs font-bold transition-colors"
-                    title="粘贴小红书链接一键导入到外部学习库"
+                    title="支持粘贴小红书或抖音分享链接，一键导入到外部学习库"
                   >
                     <Link2 className="w-3.5 h-3.5" />
-                    <span>小红书导入</span>
+                    <span>小红书 / 抖音导入</span>
                   </button>
 
                   <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-100 text-stone-700 text-xs font-bold cursor-pointer transition-colors">
@@ -1050,6 +1298,45 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
             </div>
           </div>
 
+          {/* 已挂载园区地图空间拓扑提示卡（仅在园区实景设施页签展示） */}
+          {activeScope === 'park_resource' && parkMap && (
+            <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5 min-w-0">
+                {parkMap.imageDataUrl && (
+                  <img
+                    src={parkMap.imageDataUrl}
+                    alt={parkMap.mapName}
+                    className="w-20 h-14 object-cover rounded-xl border border-emerald-200 bg-white flex-shrink-0 cursor-pointer"
+                    onClick={openParkMapModal}
+                  />
+                )}
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1 text-xs font-extrabold text-emerald-950">
+                      <Compass className="w-3.5 h-3.5 text-emerald-700" />
+                      已生效园区地图：{parkMap.mapName}
+                    </span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-white text-emerald-800 border border-emerald-200 font-bold">
+                      {parkMap.zones.length} 个功能分区 · {parkMap.walkingRoutes.length} 条推荐动线
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-emerald-800/90 line-clamp-2">
+                    {parkMap.overallLayoutSummary || 'AI 生成方案时将自动参照园区功能分区与相邻动线，杜绝折返与虚构场地。'}
+                  </p>
+                </div>
+              </div>
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={openParkMapModal}
+                  className="px-3 py-1.5 rounded-xl bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-900 text-xs font-bold flex-shrink-0"
+                >
+                  管理地图 / 识别分区
+                </button>
+              )}
+            </div>
+          )}
+
           {/* 知识列表 */}
           <div className="space-y-3">
             {knowledgeLoading ? (
@@ -1060,17 +1347,24 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
               </div>
             ) : scopedItems.length === 0 ? (
               <div className="bg-white rounded-2xl border border-dashed border-stone-300 py-14 text-center text-xs text-stone-400">
-                当前「{scopeInfo.shortLabel}」暂无条目，可使用上方工作栏「小红书导入 / 导入文档 / 手工录入」添加。
+                当前「{scopeInfo.shortLabel}」暂无条目，可使用上方工作栏「园区地图识别 / 小红书抖音导入 / 导入文档 / 手工录入」添加。
               </div>
             ) : (
               scopedItems.map((entry) => {
                 const xhsUrlMatch = `${entry.sourceName} ${entry.content}`.match(
                   /https?:\/\/[^\s"'<>]*(?:xiaohongshu\.com|xhslink\.com)[^\s"'<>]*/i
                 );
+                const douyinUrlMatch = `${entry.sourceName} ${entry.content}`.match(
+                  /https?:\/\/[^\s"'<>]*(?:douyin\.com|iesdouyin\.com)[^\s"'<>]*/i
+                );
                 const isXhs =
                   entry.sourceName.includes('小红书') ||
                   entry.category.includes('小红书') ||
                   Boolean(xhsUrlMatch);
+                const isDouyin =
+                  entry.sourceName.includes('抖音') ||
+                  entry.category.includes('抖音') ||
+                  Boolean(douyinUrlMatch);
 
                 return (
                 <div
@@ -1088,6 +1382,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         {isXhs && (
                           <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-[#ff2442]/10 text-[#ff2442] border border-[#ff2442]/20">
                             📕 小红书
+                          </span>
+                        )}
+                        {isDouyin && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-stone-900 text-white border border-stone-800">
+                            🎵 抖音
                           </span>
                         )}
                         <span
@@ -1113,6 +1412,15 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                             className="inline-flex items-center gap-1 text-[#ff2442] hover:underline font-semibold"
                           >
                             查看原笔记 <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : douyinUrlMatch ? (
+                          <a
+                            href={douyinUrlMatch[0]}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-stone-800 hover:underline font-semibold"
+                          >
+                            查看原视频 <ExternalLink className="w-3 h-3" />
                           </a>
                         ) : (
                           entry.sourceName && <span>来源：{entry.sourceName}</span>
@@ -1246,23 +1554,64 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         </div>
       )}
 
-      {/* ==================== 小红书一键导入弹窗（外部学习库专属） ==================== */}
-      {showXhsModal && (
+      {/* ==================== 社媒链接一键导入弹窗（小红书 / 抖音 -> 外部学习库） ==================== */}
+      {showSocialModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-xs">
           <div className="w-full max-w-lg bg-white rounded-2xl border border-stone-200 shadow-2xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-stone-100 flex items-center justify-between bg-[#fff5f6]">
+            <div
+              className={`px-5 py-4 border-b border-stone-100 flex items-center justify-between ${
+                socialPlatform === 'douyin' ? 'bg-stone-900 text-white' : 'bg-[#fff5f6]'
+              }`}
+            >
               <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded-md bg-[#ff2442] text-white text-[11px] font-bold">
-                  小红书
-                </span>
-                <h3 className="text-sm font-extrabold text-stone-900">
-                  一键导入小红书研学灵感（外部学习库）
+                <div className="inline-flex rounded-lg bg-black/10 p-0.5 border border-black/10">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSocialPlatform('xiaohongshu');
+                      setSocialNotice(null);
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
+                      socialPlatform === 'xiaohongshu'
+                        ? 'bg-[#ff2442] text-white'
+                        : socialPlatform === 'douyin'
+                        ? 'text-stone-300 hover:text-white'
+                        : 'text-stone-600'
+                    }`}
+                  >
+                    📕 小红书
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSocialPlatform('douyin');
+                      setSocialNotice(null);
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
+                      socialPlatform === 'douyin'
+                        ? 'bg-stone-700 text-white'
+                        : 'text-stone-600 hover:text-stone-900'
+                    }`}
+                  >
+                    🎵 抖音
+                  </button>
+                </div>
+                <h3
+                  className={`text-sm font-extrabold ${
+                    socialPlatform === 'douyin' ? 'text-white' : 'text-stone-900'
+                  }`}
+                >
+                  链接学习 · 外部灵感库
                 </h3>
               </div>
               <button
                 type="button"
-                onClick={() => setShowXhsModal(false)}
-                className="p-1 rounded-lg text-stone-400 hover:text-stone-700"
+                onClick={() => setShowSocialModal(false)}
+                className={`p-1 rounded-lg ${
+                  socialPlatform === 'douyin'
+                    ? 'text-stone-300 hover:text-white'
+                    : 'text-stone-400 hover:text-stone-700'
+                }`}
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1270,46 +1619,54 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
             <div className="p-5 space-y-4 text-xs max-h-[80vh] overflow-y-auto">
               {/* 步骤 1：粘贴链接或口令 */}
-              <form onSubmit={handleParseXhs} className="space-y-2.5">
+              <form onSubmit={handleParseSocial} className="space-y-2.5">
                 <label className="block font-bold text-stone-700">
-                  第 1 步：粘贴小红书链接或 App 分享整段文案
+                  第 1 步：粘贴{socialPlatform === 'douyin' ? '抖音' : '小红书'}链接或 App 分享口令（自动识别平台）
                 </label>
                 <div className="flex gap-2">
                   <input
                     type="text"
                     required
-                    value={xhsInput}
-                    onChange={(e) => setXhsInput(e.target.value)}
-                    placeholder="如：https://www.xiaohongshu.com/explore/... 或 http://xhslink.com/..."
-                    className="flex-1 px-3 py-2 rounded-xl border border-stone-200 focus:outline-none focus:border-[#ff2442]"
+                    value={socialInput}
+                    onChange={(e) => handleSocialInputChange(e.target.value)}
+                    placeholder={
+                      socialPlatform === 'douyin'
+                        ? '如：https://v.douyin.com/... 或整段抖音分享口令'
+                        : '如：https://www.xiaohongshu.com/explore/... 或 http://xhslink.com/...'
+                    }
+                    className="flex-1 px-3 py-2 rounded-xl border border-stone-200 focus:outline-none focus:border-[#183325]"
                   />
                   <button
                     type="submit"
-                    disabled={xhsParsing}
-                    className="px-4 py-2 rounded-xl bg-[#ff2442] hover:bg-[#e01e3a] text-white font-bold whitespace-nowrap disabled:opacity-50"
+                    disabled={socialParsing}
+                    className={`px-4 py-2 rounded-xl text-white font-bold whitespace-nowrap disabled:opacity-50 ${
+                      socialPlatform === 'douyin'
+                        ? 'bg-stone-900 hover:bg-black'
+                        : 'bg-[#ff2442] hover:bg-[#e01e3a]'
+                    }`}
                   >
-                    {xhsParsing ? '解析中…' : '一键解析'}
+                    {socialParsing ? '解析中…' : '一键解析'}
                   </button>
                 </div>
               </form>
 
-              {xhsNotice && (
+              {socialNotice && (
                 <div
                   className={`p-3 rounded-xl border text-xs font-medium ${
-                    xhsNotice.type === 'error'
+                    socialNotice.type === 'error'
                       ? 'bg-red-50 text-red-700 border-red-200'
-                      : xhsNotice.type === 'warn'
+                      : socialNotice.type === 'warn'
                       ? 'bg-amber-50 text-amber-900 border-amber-200'
                       : 'bg-emerald-50 text-emerald-800 border-emerald-200'
                   }`}
                 >
-                  {xhsNotice.text}
+                  {socialNotice.text}
                 </div>
               )}
 
               {/* 步骤 2：确认并存入外部学习库 */}
-              {xhsDraft && (
-                <form onSubmit={handleSaveXhsDraft} className="space-y-3 pt-2 border-t border-stone-100">
+              {socialDraft && (
+                <form onSubmit={handleSaveSocialDraft} className="space-y-3 pt-2 border-t border-stone-100">
                   <div className="flex items-center justify-between">
                     <span className="font-bold text-stone-700">第 2 步：核对内容并存入外部学习库</span>
                     <span className="px-2 py-0.5 rounded-full bg-sky-50 text-sky-800 border border-sky-200 text-[10px] font-bold">
@@ -1318,12 +1675,12 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   </div>
 
                   <div>
-                    <label className="block font-bold text-stone-600 mb-1">笔记标题 *</label>
+                    <label className="block font-bold text-stone-600 mb-1">灵感标题 *</label>
                     <input
                       type="text"
                       required
-                      value={xhsDraft.title}
-                      onChange={(e) => setXhsDraft({ ...xhsDraft, title: e.target.value })}
+                      value={socialDraft.title}
+                      onChange={(e) => setSocialDraft({ ...socialDraft, title: e.target.value })}
                       className="w-full px-3 py-2 rounded-xl border border-stone-200"
                     />
                   </div>
@@ -1332,8 +1689,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     <label className="block font-bold text-stone-600 mb-1">标签</label>
                     <input
                       type="text"
-                      value={xhsDraft.tags}
-                      onChange={(e) => setXhsDraft({ ...xhsDraft, tags: e.target.value })}
+                      value={socialDraft.tags}
+                      onChange={(e) => setSocialDraft({ ...socialDraft, tags: e.target.value })}
                       className="w-full px-3 py-2 rounded-xl border border-stone-200"
                     />
                   </div>
@@ -1343,9 +1700,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     <textarea
                       rows={6}
                       required
-                      value={xhsDraft.content}
-                      onChange={(e) => setXhsDraft({ ...xhsDraft, content: e.target.value })}
-                      placeholder="可在此补充或编辑小红书里的活动玩法细节…"
+                      value={socialDraft.content}
+                      onChange={(e) => setSocialDraft({ ...socialDraft, content: e.target.value })}
+                      placeholder="可在此补充或编辑视频/笔记里的活动玩法细节、物料清单等…"
                       className="w-full px-3 py-2 rounded-xl border border-stone-200"
                     />
                   </div>
@@ -1353,7 +1710,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   <div className="flex justify-end gap-2 pt-2">
                     <button
                       type="button"
-                      onClick={() => setShowXhsModal(false)}
+                      onClick={() => setShowSocialModal(false)}
                       className="px-4 py-2 rounded-xl border border-stone-200 text-stone-600 font-semibold"
                     >
                       取消
@@ -1369,6 +1726,325 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                 </form>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== 园区地图导入与 AI 分区识别弹窗 ==================== */}
+      {showParkMapModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+          <div className="w-full max-w-4xl bg-white rounded-2xl border border-stone-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="px-5 py-4 border-b border-stone-100 flex items-center justify-between bg-emerald-50/60">
+              <div className="flex items-center gap-2">
+                <MapIcon className="w-5 h-5 text-emerald-700" />
+                <div>
+                  <h3 className="text-sm font-extrabold text-stone-900">
+                    园区地图导入与 AI 功能分区识别
+                  </h3>
+                  <p className="text-[11px] text-stone-500">
+                    上传园区导览图/平面图后自动识别各功能分区与相邻动线，让 AI 策划方案不折返、不编造场地
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowParkMapModal(false)}
+                className="p-1 rounded-lg text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleSaveParkMapAndSync}
+              className="p-5 space-y-4 overflow-y-auto text-xs flex-1"
+            >
+              {/* 上传与识别操作条 */}
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                <div className="md:col-span-5 space-y-2.5">
+                  <div className="border-2 border-dashed border-emerald-200 rounded-xl bg-stone-50 p-3 text-center space-y-2">
+                    {mapDraft.imageDataUrl ? (
+                      <img
+                        src={mapDraft.imageDataUrl}
+                        alt={mapDraft.mapName}
+                        className="w-full max-h-52 object-contain rounded-lg bg-white border border-stone-200"
+                      />
+                    ) : (
+                      <div className="py-10 text-stone-400">
+                        <MapIcon className="w-8 h-8 mx-auto mb-1.5 text-emerald-600/60" />
+                        <p className="font-semibold">尚未上传园区平面图</p>
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                      <label className="px-3 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-100 font-bold text-stone-700 cursor-pointer">
+                        {mapDraft.imageDataUrl ? '更换平面图' : '选择地图图片'}
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => void handleSelectParkMapFile(e)}
+                          className="hidden"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={mapRecognizing || !mapDraft.imageDataUrl}
+                        onClick={() => void handleRecognizeParkMap()}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold disabled:opacity-50 inline-flex items-center gap-1"
+                      >
+                        <Sparkles className={`w-3.5 h-3.5 ${mapRecognizing ? 'animate-spin' : ''}`} />
+                        <span>{mapRecognizing ? 'AI 正在识图分区…' : 'AI 识别功能分区'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="md:col-span-7 space-y-3">
+                  <div>
+                    <label className="block font-bold text-stone-700 mb-1">地图名称</label>
+                    <input
+                      type="text"
+                      value={mapDraft.mapName}
+                      onChange={(e) => setMapDraft({ ...mapDraft, mapName: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl border border-stone-200"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-stone-700 mb-1">
+                      园区整体空间格局说明（供 AI 把控方位与主出入口）
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={mapDraft.overallLayoutSummary}
+                      onChange={(e) =>
+                        setMapDraft({ ...mapDraft, overallLayoutSummary: e.target.value })
+                      }
+                      placeholder="例如：西门为主入口，进门北侧是开营大草坪，中轴为水稻体验田与稻田餐厅，东侧依次连接农具工坊与小森林营地…"
+                      className="w-full px-3 py-2 rounded-xl border border-stone-200"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-stone-700 mb-1">
+                      推荐串联步行路线（每行一条，AI 策划优先按此路线顺路排期）
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={mapDraft.walkingRoutes.join('\n')}
+                      onChange={(e) =>
+                        setMapDraft({
+                          ...mapDraft,
+                          walkingRoutes: e.target.value
+                            .split('\n')
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        })
+                      }
+                      placeholder="西门入口 -> 开营草坪 -> 核心水稻田 -> 农具工坊 -> 稻田餐厅"
+                      className="w-full px-3 py-2 rounded-xl border border-stone-200"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {mapNotice && (
+                <div
+                  className={`p-3 rounded-xl border font-medium ${
+                    mapNotice.type === 'error'
+                      ? 'bg-red-50 text-red-700 border-red-200'
+                      : mapNotice.type === 'warn'
+                      ? 'bg-amber-50 text-amber-900 border-amber-200'
+                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  }`}
+                >
+                  {mapNotice.text}
+                </div>
+              )}
+
+              {/* 已识别的功能分区清单 */}
+              <div className="space-y-2.5 pt-2 border-t border-stone-100">
+                <div className="flex items-center justify-between">
+                  <h4 className="font-extrabold text-stone-900">
+                    识别出的功能分区 ({mapDraft.zones.length})
+                    <span className="font-normal text-stone-400 ml-2">
+                      勾选后保存将自动同步至「园区实景与设施库」
+                    </span>
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMapDraft((prev) => ({
+                        ...prev,
+                        zones: [
+                          ...prev.zones,
+                          {
+                            title: `新功能分区 ${prev.zones.length + 1}`,
+                            category: '园区功能分区',
+                            indoorOutdoor: '户外',
+                            capacity: '60 人',
+                            durationHint: '45-60 分钟',
+                            seasonHint: '全年可用',
+                            adjacentZones: '',
+                            tags: '研学点位',
+                            content: '',
+                            selected: true,
+                          },
+                        ],
+                      }))
+                    }
+                    className="px-2.5 py-1 rounded-lg border border-stone-200 hover:bg-stone-50 font-bold text-stone-700 inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>手动添加分区</span>
+                  </button>
+                </div>
+
+                {mapDraft.zones.length === 0 ? (
+                  <div className="p-6 rounded-xl border border-dashed border-stone-300 text-center text-stone-400">
+                    上传地图后点击「AI 识别功能分区」，或点击右上角「手动添加分区」。
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {mapDraft.zones.map((z, idx) => (
+                      <div
+                        key={idx}
+                        className="p-3 rounded-xl border border-stone-200 bg-stone-50/50 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMapDraft((prev) => ({
+                                ...prev,
+                                zones: prev.zones.map((item, i) =>
+                                  i === idx ? { ...item, selected: item.selected === false } : item
+                                ),
+                              }))
+                            }
+                            className={`w-5 h-5 rounded flex items-center justify-center border ${
+                              z.selected !== false
+                                ? 'bg-emerald-700 border-emerald-700 text-white'
+                                : 'bg-white border-stone-300 text-transparent'
+                            }`}
+                            title="是否同步入库"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <input
+                            type="text"
+                            value={z.title}
+                            onChange={(e) =>
+                              setMapDraft((prev) => ({
+                                ...prev,
+                                zones: prev.zones.map((item, i) =>
+                                  i === idx ? { ...item, title: e.target.value } : item
+                                ),
+                              }))
+                            }
+                            placeholder="分区名称"
+                            className="flex-1 min-w-[140px] px-2.5 py-1 rounded-lg border border-stone-200 bg-white font-bold"
+                          />
+                          <select
+                            value={z.indoorOutdoor}
+                            onChange={(e) =>
+                              setMapDraft((prev) => ({
+                                ...prev,
+                                zones: prev.zones.map((item, i) =>
+                                  i === idx
+                                    ? {
+                                        ...item,
+                                        indoorOutdoor: e.target.value as ParkMapZoneItem['indoorOutdoor'],
+                                      }
+                                    : item
+                                ),
+                              }))
+                            }
+                            className="px-2 py-1 rounded-lg border border-stone-200 bg-white font-semibold"
+                          >
+                            <option value="户外">户外</option>
+                            <option value="室内">室内</option>
+                            <option value="半室内">半室内</option>
+                          </select>
+                          <input
+                            type="text"
+                            value={z.capacity}
+                            onChange={(e) =>
+                              setMapDraft((prev) => ({
+                                ...prev,
+                                zones: prev.zones.map((item, i) =>
+                                  i === idx ? { ...item, capacity: e.target.value } : item
+                                ),
+                              }))
+                            }
+                            placeholder="承载人数"
+                            className="w-28 px-2.5 py-1 rounded-lg border border-stone-200 bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMapDraft((prev) => ({
+                                ...prev,
+                                zones: prev.zones.filter((_, i) => i !== idx),
+                              }))
+                            }
+                            className="p-1 text-stone-400 hover:text-red-600"
+                            title="移除该分区"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={z.adjacentZones}
+                            onChange={(e) =>
+                              setMapDraft((prev) => ({
+                                ...prev,
+                                zones: prev.zones.map((item, i) =>
+                                  i === idx ? { ...item, adjacentZones: e.target.value } : item
+                                ),
+                              }))
+                            }
+                            placeholder="相邻分区（如：紧邻稻田餐厅、小森林营地）"
+                            className="px-2.5 py-1 rounded-lg border border-stone-200 bg-white"
+                          />
+                          <input
+                            type="text"
+                            value={z.content}
+                            onChange={(e) =>
+                              setMapDraft((prev) => ({
+                                ...prev,
+                                zones: prev.zones.map((item, i) =>
+                                  i === idx ? { ...item, content: e.target.value } : item
+                                ),
+                              }))
+                            }
+                            placeholder="空间特征与适合开展的研学活动描述"
+                            className="px-2.5 py-1 rounded-lg border border-stone-200 bg-white"
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-3 border-t border-stone-100 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowParkMapModal(false)}
+                  className="px-4 py-2 rounded-xl border border-stone-200 text-stone-600 font-semibold"
+                >
+                  关闭
+                </button>
+                <button
+                  type="submit"
+                  disabled={mapSaving}
+                  className="px-4 py-2 rounded-xl bg-[#183325] hover:bg-[#234935] text-white font-bold disabled:opacity-50"
+                >
+                  {mapSaving ? '保存同步中…' : '保存地图并同步至园区设施库'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

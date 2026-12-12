@@ -283,6 +283,17 @@ export async function retrieveKnowledgeContext(
   internalCases: KnowledgeEntry[];
   externalReferences: KnowledgeEntry[];
   warehouseSummary: string[];
+  parkMapSummary: {
+    mapName: string;
+    overallLayoutSummary: string;
+    walkingRoutes: string[];
+    zones: {
+      title: string;
+      indoorOutdoor: string;
+      adjacentZones: string;
+      capacity: string;
+    }[];
+  } | null;
 }> {
   await ensureKnowledgeSchema(db);
 
@@ -314,14 +325,69 @@ export async function retrieveKnowledgeContext(
   try {
     const matRes = await db
       .prepare(
-        'SELECT name, zone, quantity, unit FROM learning_warehouse_materials ORDER BY updated_at DESC LIMIT 30'
+        `SELECT name, zone, category, quantity, unit
+         FROM learning_warehouse_materials
+         WHERE quantity > 0
+         ORDER BY
+           CASE
+             WHEN category LIKE '%研学%' OR category LIKE '%活动%' OR category LIKE '%农耕%' OR category LIKE '%手工%' OR category LIKE '%道具%' OR category LIKE '%防护%' THEN 0
+             ELSE 1
+           END,
+           updated_at DESC
+         LIMIT 60`
       )
-      .all<{ name: string; zone: string; quantity: number; unit: string }>();
+      .all<{ name: string; zone: string; category: string; quantity: number; unit: string }>();
     warehouseSummary = (matRes.results || []).map(
-      (m) => `${m.name}（${m.zone || '主仓'}，库存 ${m.quantity}${m.unit}）`
+      (m) => `${m.name}（${m.zone || '主仓'}｜${m.category}｜现存 ${m.quantity}${m.unit}）`
     );
   } catch {
     warehouseSummary = [];
+  }
+
+  let parkMapSummary: {
+    mapName: string;
+    overallLayoutSummary: string;
+    walkingRoutes: string[];
+    zones: {
+      title: string;
+      indoorOutdoor: string;
+      adjacentZones: string;
+      capacity: string;
+    }[];
+  } | null = null;
+  try {
+    const mapRow = await db
+      .prepare("SELECT value FROM site_settings WHERE key = 'park_map_data'")
+      .first<{ value: string }>();
+    if (mapRow?.value) {
+      const parsed = JSON.parse(mapRow.value) as Record<string, unknown>;
+      const rawZones = Array.isArray(parsed.zones) ? parsed.zones : [];
+      const zones = rawZones
+        .map((z) => {
+          const item = (z && typeof z === 'object' ? z : {}) as Record<string, unknown>;
+          const title = String(item.title || '').trim();
+          if (!title) return null;
+          return {
+            title,
+            indoorOutdoor: String(item.indoorOutdoor || '户外'),
+            adjacentZones: String(item.adjacentZones || '').trim(),
+            capacity: String(item.capacity || '').trim(),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+      if (parsed.overallLayoutSummary || zones.length > 0) {
+        parkMapSummary = {
+          mapName: String(parsed.mapName || '园区平面导览图'),
+          overallLayoutSummary: String(parsed.overallLayoutSummary || '').trim(),
+          walkingRoutes: Array.isArray(parsed.walkingRoutes)
+            ? parsed.walkingRoutes.map((r) => String(r || '').trim()).filter(Boolean)
+            : [],
+          zones,
+        };
+      }
+    }
+  } catch {
+    parkMapSummary = null;
   }
 
   return {
@@ -329,6 +395,7 @@ export async function retrieveKnowledgeContext(
     internalCases,
     externalReferences,
     warehouseSummary,
+    parkMapSummary,
   };
 }
 
@@ -520,7 +587,7 @@ function buildFallbackLandingPlan(
     { level: 'h2', text: '（二）园区实景落地资源匹配' },
     {
       level: 'body',
-      text: `经核对园区内部资源知识库，本次活动全程落位在${ctx.parkResources.length > 0 ? ctx.parkResources.slice(0, 3).map((p) => `“${p.title}”`).join('、') : '园区核心体验区'}等自有场地内实施，所有环节均不依赖未建成的外部场地。${demand.specialConstraints ? `针对本次专项约束条件（${demand.specialConstraints}），已在室内工坊与备用动线中预置应对方案。` : ''}`,
+      text: `经核对园区内部资源知识库${ctx.parkMapSummary ? `与园区平面图《${ctx.parkMapSummary.mapName}》空间分区` : ''}，本次活动全程落位在${ctx.parkResources.length > 0 ? ctx.parkResources.slice(0, 3).map((p) => `“${p.title}”`).join('、') : '园区核心体验区'}等自有场地内实施，所有环节均不依赖未建成的外部场地。${ctx.parkMapSummary?.overallLayoutSummary ? `园区动线特征：${ctx.parkMapSummary.overallLayoutSummary}。` : ''}${demand.specialConstraints ? `针对本次专项约束条件（${demand.specialConstraints}），已在室内工坊与备用动线中预置应对方案。` : ''}`,
     },
     { level: 'h1', text: '二、课程实施目标与线路设计' },
     { level: 'h2', text: '（一）核心研学目标' },
@@ -606,12 +673,72 @@ function buildFallbackLandingPlan(
       '如遇中雨以上天气或雷电预警，10分钟内转场至农具工坊与稻田餐厅执行雨天备选课程。',
     ],
     landingChecks: [
-      `场地承载匹配：${people}人规模符合园区点位（${ctx.parkResources[0]?.capacity || '120人上限'}）要求。`,
+      `场地承载匹配：${people}人规模符合园区点位（${ctx.parkResources[0]?.capacity || '120人上限'}）要求${ctx.parkMapSummary ? `，并已结合《${ctx.parkMapSummary.mapName}》分区动线串联` : ''}。`,
       `总时长精确闭环：${schedule.map((s) => s.duration).join(' + ')} = ${totalMins}分钟（${demand.durationHours}小时）。`,
       `仓储物资对齐：${ctx.warehouseSummary.length > 0 ? `已对照仓库现存物资（${ctx.warehouseSummary.slice(0, 3).join('、')}等）` : '已生成按人数核算的标准配比清单'}。`,
     ],
     knowledgeSources,
     generationMode: 'smart_engine',
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function normalizeGeneratedPlan(
+  raw: Omit<OfficialStudyPlan, 'meta' | 'generationMode' | 'createdAt'>,
+  demand: PlannerDemandInput,
+  ctx: Awaited<ReturnType<typeof retrieveKnowledgeContext>>
+): OfficialStudyPlan {
+  const cleanSections = Array.isArray(raw.sections)
+    ? raw.sections.filter((s) => s && typeof s.text === 'string' && s.text.trim())
+    : [];
+  const cleanSchedule = Array.isArray(raw.schedule)
+    ? raw.schedule.filter((s) => s && typeof s.activityName === 'string' && s.activityName.trim())
+    : [];
+  const cleanMaterials = Array.isArray(raw.materials)
+    ? raw.materials.filter((m) => m && typeof m.name === 'string' && m.name.trim())
+    : [];
+  const cleanSafety = Array.isArray(raw.safetyPlan)
+    ? raw.safetyPlan.map((x) => String(x || '').trim()).filter(Boolean)
+    : [];
+  const cleanLandingChecks = Array.isArray(raw.landingChecks)
+    ? raw.landingChecks.map((x) => String(x || '').trim()).filter(Boolean)
+    : [];
+  const cleanSources = Array.isArray(raw.knowledgeSources)
+    ? raw.knowledgeSources.filter((k) => k && typeof k.title === 'string' && k.title.trim())
+    : [];
+
+  // 如果核心结构明显缺失，触发上层回退或补全
+  if (cleanSchedule.length === 0 || cleanSections.length < 2) {
+    throw new Error('AI 返回的方案结构不完整');
+  }
+
+  return {
+    docTitle: String(raw.docTitle || '研学实践活动实施方案').trim(),
+    subtitle: String(
+      raw.subtitle || `${demand.audience} · ${demand.peopleCount}人 · ${demand.durationHours}小时`
+    ).trim(),
+    meta: {
+      audience: demand.audience || '研学团队',
+      peopleCount: demand.peopleCount || 40,
+      totalDuration: `${demand.durationHours} 小时`,
+      seasonOrDate: demand.seasonOrDate || '近期',
+      parkLocation: ctx.parkResources[0]?.title || '苏州江南农耕文化园',
+    },
+    sections: cleanSections,
+    schedule: cleanSchedule,
+    materials: cleanMaterials,
+    safetyPlan:
+      cleanSafety.length > 0
+        ? cleanSafety
+        : ['活动前 5 分钟由主导师统一开展安全示范，每 20 名学员至少配备 1 名带班老师。'],
+    landingChecks: [
+      ...cleanLandingChecks,
+      ...(ctx.parkMapSummary && cleanLandingChecks.every((c) => !c.includes('园区地图'))
+        ? [`园区地图动线校核：已参考《${ctx.parkMapSummary.mapName}》空间相邻关系安排转场，避免折返。`]
+        : []),
+    ],
+    knowledgeSources: cleanSources,
+    generationMode: 'openai',
     createdAt: new Date().toISOString(),
   };
 }
@@ -640,27 +767,33 @@ export async function generateLandingStudyPlan(
   }
 
   const systemPrompt = `你是“苏州江南农耕文化园 · 研学落地总规划师”。
-你的任务是根据用户的突发研学需求，严格结合【园区实景资源】、【内部历史案例】和【外部参考（如启用）】生成一份可直接落地执行的标准研学方案。
+你的任务是根据用户的突发研学需求，严格结合【园区地图空间拓扑】、【园区实景设施】、【内部历史案例】、【仓库现有物资】和【外部参考（如启用）】生成一份可直接落地执行、动线不走回头路的研学方案。
 
 必须严格遵守以下硬性规则：
-1. 【园区物理落地边界】所有活动地点与设施只能使用下方提供的【园区实景与设施】，严禁虚构园区不存在的场馆、水域、实验室或大型机械。
+1. 【园区物理落地与空间动线边界】
+   - 所有活动地点与设施只能使用下方提供的【园区实景与设施】或【parkMapTopology 已识别分区】，严禁虚构园区不存在的场馆、水域或机械。
+   - 若提供了 parkMapTopology，请按相邻分区（adjacentZones）和推荐步行线顺序编排 schedule，严禁跨区折返跑，并在 supportNotes 中注明转场步行距离与雨天室内备选点位（优先使用标注为“室内”或“半室内”的分区）。
+   - 若参与人数（${demand.peopleCount}人）大于单个分区承载能力，必须强制拆分为 A/B（或 A/B/C）小组交叉轮转。
 2. 【内外知识分离】
-   - “园区实景与设施”是物理硬约束；
+   - “园区实景与设施”与“园区地图分区”是物理硬约束；
    - “内部案例与经验”是经过验证的成熟动线，优先复用其中的时间分配、轮转机制与防踩坑经验；
    - “外部借鉴知识库”仅作教学方法或互动创意参考，绝不能照搬外部场地，必须明确改造为在本园现有田块/工坊内可执行的环节，并在 knowledgeSources 中写明改造说明。
-3. 【时间严丝合缝】总时长必须精确等于用户要求的小时数（${demand.durationHours}小时，从${demand.startTime || '09:00'}开始），schedule 各步骤时长之和必须等于总时长。
-4. 【公文层级规范】sections 数组必须包含规范的公文层级：
+3. 【仓库物资精准调度】
+   - materials 清单应优先引用 warehouseMaterials 中真实在库的道具与耗材，并在 note 中注明对应领用库区（如“稻田餐厅仓库”“摩天轮仓库”）与按人核算数量，确保库管能直接备货。
+4. 【时间严丝合缝】总时长必须精确等于用户要求的小时数（${demand.durationHours}小时，从${demand.startTime || '09:00'}开始），schedule 各步骤时长之和必须等于总时长（${Math.round(demand.durationHours * 60)}分钟）。
+5. 【公文层级规范】sections 数组必须包含规范的公文层级：
    - 正文导语（level: "body"）
    - 一级标题（level: "h1"，以“一、”“二、”“三、”开头）
    - 二级标题（level: "h2"，以“（一）”“（二）”开头）
    - 三级标题（level: "h3"，以“1.”“2.”开头）
    - 四级标题（level: "h4"，以“（1）”“（2）”开头）
    - 正文段落（level: "body"，内容具体可落地）。
-5. 严格只输出符合 Schema 的 JSON。`;
+6. 严格只输出符合 Schema 的 JSON。`;
 
   const userText = JSON.stringify(
     {
       demand,
+      parkMapTopology: ctx.parkMapSummary,
       parkResources: ctx.parkResources.map((p) => ({
         id: p.id,
         title: p.title,
@@ -687,49 +820,34 @@ export async function generateLandingStudyPlan(
     2
   );
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 45000);
+  // 稳定性增强：最多尝试 2 次，每次独立超时 35s，确保偶发波动不轻易失败
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 38000);
+    try {
+      const raw = (await callOpenAIJson({
+        apiKey: aiConfig.apiKey,
+        baseUrl: aiConfig.baseUrl || DEFAULT_OPENAI_API_BASE,
+        model: aiConfig.model || DEFAULT_AI_ANALYSIS_MODEL,
+        systemPrompt,
+        userText,
+        responseSchema: PLAN_JSON_SCHEMA,
+        responseName: 'official_study_plan',
+        maxOutputTokens: 6000,
+        signal: controller.signal,
+      })) as Omit<OfficialStudyPlan, 'meta' | 'generationMode' | 'createdAt'>;
 
-  try {
-    const raw = (await callOpenAIJson({
-      apiKey: aiConfig.apiKey,
-      baseUrl: aiConfig.baseUrl || DEFAULT_OPENAI_API_BASE,
-      model: aiConfig.model || DEFAULT_AI_ANALYSIS_MODEL,
-      systemPrompt,
-      userText,
-      responseSchema: PLAN_JSON_SCHEMA,
-      responseName: 'official_study_plan',
-      maxOutputTokens: 6000,
-      signal: controller.signal,
-    })) as Omit<OfficialStudyPlan, 'meta' | 'generationMode' | 'createdAt'>;
-
-    const plan: OfficialStudyPlan = {
-      docTitle: String(raw.docTitle || '研学实践活动实施方案'),
-      subtitle: String(raw.subtitle || `${demand.audience} · ${demand.peopleCount}人 · ${demand.durationHours}小时`),
-      meta: {
-        audience: demand.audience || '研学团队',
-        peopleCount: demand.peopleCount || 40,
-        totalDuration: `${demand.durationHours} 小时`,
-        seasonOrDate: demand.seasonOrDate || '近期',
-        parkLocation: ctx.parkResources[0]?.title || '苏州江南农耕文化园',
-      },
-      sections: Array.isArray(raw.sections) ? raw.sections : [],
-      schedule: Array.isArray(raw.schedule) ? raw.schedule : [],
-      materials: Array.isArray(raw.materials) ? raw.materials : [],
-      safetyPlan: Array.isArray(raw.safetyPlan) ? raw.safetyPlan : [],
-      landingChecks: Array.isArray(raw.landingChecks) ? raw.landingChecks : [],
-      knowledgeSources: Array.isArray(raw.knowledgeSources) ? raw.knowledgeSources : [],
-      generationMode: 'openai',
-      createdAt: new Date().toISOString(),
-    };
-
-    return { plan, usedKnowledgeIds };
-  } catch {
-    return {
-      plan: buildFallbackLandingPlan(demand, ctx),
-      usedKnowledgeIds,
-    };
-  } finally {
-    clearTimeout(timer);
+      const plan = normalizeGeneratedPlan(raw, demand, ctx);
+      return { plan, usedKnowledgeIds };
+    } catch {
+      // 第一次失败则继续重试第 2 次；第 2 次也失败则由下方智慧引擎兜底
+    } finally {
+      clearTimeout(timer);
+    }
   }
+
+  return {
+    plan: buildFallbackLandingPlan(demand, ctx),
+    usedKnowledgeIds,
+  };
 }
