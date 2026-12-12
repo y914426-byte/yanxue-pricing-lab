@@ -306,3 +306,18 @@ export const learningWarehouseMaterials = sqliteTable('learning_warehouse_materi
   index('idx_learning_warehouse_materials_zone').on(t.zone),
   index('idx_learning_warehouse_materials_category').on(t.category),
 ]);
+
+export const siteSettings = sqliteTable('site_settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedBy: text('updated_by').notNull().default(''),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const adminCredentials = sqliteTable('admin_credentials', {
+  username: text('username').primaryKey(),
+  passwordHash: text('password_hash').notNull(),
+  displayName: text('display_name').notNull().default('后台管理员'),
+  email: text('email').notNull().default('admin@yanxue.local'),
+  updatedAt: text('updated_at').notNull(),
+});

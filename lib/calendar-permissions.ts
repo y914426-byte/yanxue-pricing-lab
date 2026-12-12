@@ -10,10 +10,11 @@ export function isRootAdminEmail(email?: string | null): boolean {
   if (!email) return false;
   const normalized = email.trim().toLowerCase();
 
-  // 默认主管理员账号（无论使用 Google 还是 QQ 登录）
+  // 默认主管理员账号（无论使用 Google、QQ 还是独立后台密码登录）
   if (
     normalized === 'y914426@gmail.com' ||
-    normalized === 'y914426@qq.com'
+    normalized === 'y914426@qq.com' ||
+    normalized === 'admin@yanxue.local'
   ) {
     return true;
   }
