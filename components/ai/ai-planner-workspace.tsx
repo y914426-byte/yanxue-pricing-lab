@@ -25,6 +25,8 @@ import {
   ShieldAlert,
   PackageCheck,
   FileText,
+  Link2,
+  ExternalLink,
   X,
 } from 'lucide-react';
 import {
@@ -111,6 +113,19 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [editingEntry, setEditingEntry] = useState<Partial<KnowledgeEntry> | null>(null);
   const [isNewEntry, setIsNewEntry] = useState(false);
   const [savingEntry, setSavingEntry] = useState(false);
+
+  // 小红书一键导入弹窗
+  const [showXhsModal, setShowXhsModal] = useState(false);
+  const [xhsInput, setXhsInput] = useState('');
+  const [xhsParsing, setXhsParsing] = useState(false);
+  const [xhsNotice, setXhsNotice] = useState<{ type: 'info' | 'warn' | 'error'; text: string } | null>(null);
+  const [xhsDraft, setXhsDraft] = useState<{
+    title: string;
+    tags: string;
+    content: string;
+    sourceName: string;
+    sourceUrl?: string;
+  } | null>(null);
 
   // AI 突发需求表单
   const [demand, setDemand] = useState<PlannerDemandInput>({
@@ -339,6 +354,87 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       body: JSON.stringify({ id: entry.id, isActive: !entry.isActive }),
     });
     if (res.ok) void loadKnowledge();
+  };
+
+  const openXhsModal = () => {
+    setXhsInput('');
+    setXhsNotice(null);
+    setXhsDraft(null);
+    setShowXhsModal(true);
+  };
+
+  const handleParseXhs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!xhsInput.trim()) return;
+    setXhsParsing(true);
+    setXhsNotice(null);
+    try {
+      const res = await fetch('/api/ai-knowledge/import-xhs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: xhsInput }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        fetched?: boolean;
+        notice?: string;
+        draft?: {
+          title: string;
+          tags: string;
+          content: string;
+          sourceName: string;
+          sourceUrl?: string;
+        };
+        error?: string;
+      };
+      if (!res.ok || !data.draft) {
+        setXhsNotice({ type: 'error', text: data.error || '解析失败，请检查链接格式' });
+        return;
+      }
+      setXhsDraft(data.draft);
+      setXhsNotice({
+        type: data.fetched ? 'info' : 'warn',
+        text: data.notice || '解析完成，确认内容后存入外部学习库。',
+      });
+    } catch {
+      setXhsNotice({ type: 'error', text: '网络请求失败，请稍后重试' });
+    } finally {
+      setXhsParsing(false);
+    }
+  };
+
+  const handleSaveXhsDraft = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!xhsDraft) return;
+    setSavingEntry(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/ai-knowledge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scope: 'external_reference',
+          category: '小红书研学灵感',
+          title: xhsDraft.title,
+          tags: xhsDraft.tags,
+          content: xhsDraft.content,
+          sourceName: xhsDraft.sourceName,
+        }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setXhsNotice({ type: 'error', text: data.error || '保存失败' });
+        return;
+      }
+      setShowXhsModal(false);
+      setActiveScope('external_reference');
+      setFeedback({ type: 'success', text: `已将小红书笔记「${xhsDraft.title}」存入外部学习库！` });
+      void loadKnowledge();
+    } catch {
+      setXhsNotice({ type: 'error', text: '保存请求失败，请重试' });
+    } finally {
+      setSavingEntry(false);
+    }
   };
 
   const handleDeleteEntry = async (entry: KnowledgeEntry) => {
@@ -819,9 +915,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
       {/* ==================== TAB 2: 内外分离知识库 ==================== */}
       {mainTab === 'knowledge' && (
-        <div className="space-y-5">
-          {/* 三大分区切换卡片 */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="space-y-4">
+          {/* 分区选择（极简三卡） */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             {(['park_resource', 'internal_case', 'external_reference'] as KnowledgeScope[]).map(
               (sc) => {
                 const m = SCOPE_META[sc];
@@ -832,105 +928,126 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     key={sc}
                     type="button"
                     onClick={() => setActiveScope(sc)}
-                    className={`text-left p-4 rounded-2xl border transition-all space-y-2 ${
+                    className={`text-left px-4 py-3.5 rounded-2xl border transition-all flex items-center justify-between gap-3 ${
                       active
                         ? 'bg-white border-[#183325] ring-1 ring-[#183325] shadow-sm'
                         : 'bg-white border-stone-200 hover:border-stone-400'
                     }`}
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2">
+                        <Icon className="w-4 h-4 text-[#183325] flex-shrink-0" />
+                        <span className="text-sm font-extrabold text-stone-900 truncate">
+                          {m.shortLabel}
+                        </span>
+                      </div>
                       <span
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${m.colorClass}`}
+                        className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border ${m.colorClass}`}
                       >
-                        <Icon className="w-3.5 h-3.5" />
                         {m.badge}
                       </span>
-                      <strong className="text-lg font-black text-stone-900 tabular-nums">
-                        {counts[sc]}
-                      </strong>
                     </div>
-                    <div className="text-sm font-extrabold text-stone-900">{m.shortLabel}</div>
-                    <p className="text-[11px] text-stone-500 leading-relaxed">{m.desc}</p>
+                    <strong className="text-2xl font-black text-stone-900 tabular-nums flex-shrink-0">
+                      {counts[sc]}
+                    </strong>
                   </button>
                 );
               }
             )}
           </div>
 
-          {/* 操作工具栏 */}
-          <div className="bg-white rounded-2xl border border-stone-200 p-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 flex-1 min-w-[200px]">
-              <input
-                type="text"
-                value={knowledgeQuery}
-                onChange={(e) => setKnowledgeQuery(e.target.value)}
-                placeholder={`搜索「${scopeInfo.shortLabel}」条目…`}
-                className="w-full max-w-sm px-3.5 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs focus:outline-none focus:border-[#183325]"
-              />
-              <button
-                type="button"
-                onClick={() => void loadKnowledge()}
-                className="p-2 rounded-xl border border-stone-200 hover:bg-stone-50 text-stone-600"
-                title="刷新"
-              >
-                <RefreshCw className={`w-4 h-4 ${knowledgeLoading ? 'animate-spin' : ''}`} />
-              </button>
-            </div>
-
-            {canEdit && (
-              <div className="flex flex-wrap items-center gap-2">
-                {activeScope === 'internal_case' && (
-                  <button
-                    type="button"
-                    disabled={syncingSchemes}
-                    onClick={() => void handleSyncInternalSchemes()}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${syncingSchemes ? 'animate-spin' : ''}`} />
-                    同步「研学方案库」到此库
-                  </button>
-                )}
-
-                <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-stone-200 bg-white hover:bg-stone-50 text-stone-700 text-xs font-bold cursor-pointer">
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>导入 Word / TXT</span>
-                  <input
-                    type="file"
-                    accept=".docx,.txt,.md"
-                    onChange={(e) => void handleUploadFileToKnowledge(e)}
-                    className="hidden"
-                  />
-                </label>
-
+          {/* 统一按钮工作栏：分区说明 + 搜索 + 全部录入/导入动作 */}
+          <div className="bg-white rounded-2xl border border-stone-200 p-3.5 sm:p-4 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              {/* 搜索框 */}
+              <div className="flex items-center gap-2 flex-1">
+                <input
+                  type="text"
+                  value={knowledgeQuery}
+                  onChange={(e) => setKnowledgeQuery(e.target.value)}
+                  placeholder={`在「${scopeInfo.shortLabel}」中搜索…`}
+                  className="w-full max-w-xs px-3 py-1.5 rounded-xl bg-stone-50 border border-stone-200 text-xs focus:outline-none focus:border-[#183325]"
+                />
                 <button
                   type="button"
-                  onClick={() => {
-                    setIsNewEntry(true);
-                    setEditingEntry({
-                      scope: activeScope,
-                      title: '',
-                      category:
-                        activeScope === 'park_resource'
-                          ? '园区实景场地'
-                          : activeScope === 'external_reference'
-                          ? '外部借鉴案例'
-                          : '内部经验案例',
-                      tags: '',
-                      capacity: '',
-                      durationHint: '',
-                      seasonHint: '',
-                      content: '',
-                      sourceName:
-                        activeScope === 'external_reference' ? '外部行业资料' : '本园内部记录',
-                    });
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#183325] hover:bg-[#234935] text-white text-xs font-bold"
+                  onClick={() => void loadKnowledge()}
+                  className="p-1.5 rounded-xl border border-stone-200 hover:bg-stone-50 text-stone-600"
+                  title="刷新"
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  新增条目
+                  <RefreshCw className={`w-4 h-4 ${knowledgeLoading ? 'animate-spin' : ''}`} />
                 </button>
               </div>
-            )}
+
+              {/* 统一操作按钮工作栏 */}
+              {canEdit && (
+                <div className="flex flex-wrap items-center gap-2 bg-stone-50 p-1.5 rounded-xl border border-stone-200/80">
+                  <button
+                    type="button"
+                    onClick={openXhsModal}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#ff2442] hover:bg-[#e01e3a] text-white text-xs font-bold transition-colors"
+                    title="粘贴小红书链接一键导入到外部学习库"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>小红书导入</span>
+                  </button>
+
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-100 text-stone-700 text-xs font-bold cursor-pointer transition-colors">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>导入文档</span>
+                    <input
+                      type="file"
+                      accept=".docx,.txt,.md"
+                      onChange={(e) => void handleUploadFileToKnowledge(e)}
+                      className="hidden"
+                    />
+                  </label>
+
+                  {activeScope === 'internal_case' && (
+                    <button
+                      type="button"
+                      disabled={syncingSchemes}
+                      onClick={() => void handleSyncInternalSchemes()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingSchemes ? 'animate-spin' : ''}`} />
+                      <span>同步方案库</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsNewEntry(true);
+                      setEditingEntry({
+                        scope: activeScope,
+                        title: '',
+                        category:
+                          activeScope === 'park_resource'
+                            ? '园区实景场地'
+                            : activeScope === 'external_reference'
+                            ? '外部借鉴案例'
+                            : '内部经验案例',
+                        tags: '',
+                        capacity: '',
+                        durationHint: '',
+                        seasonHint: '',
+                        content: '',
+                        sourceName:
+                          activeScope === 'external_reference' ? '外部行业资料' : '本园内部记录',
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#183325] hover:bg-[#234935] text-white text-xs font-bold transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>手工录入</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="text-[11px] text-stone-500 pt-2 border-t border-stone-100 flex items-center justify-between gap-2">
+              <span>{scopeInfo.desc}</span>
+            </div>
           </div>
 
           {/* 知识列表 */}
@@ -943,10 +1060,19 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
               </div>
             ) : scopedItems.length === 0 ? (
               <div className="bg-white rounded-2xl border border-dashed border-stone-300 py-14 text-center text-xs text-stone-400">
-                当前「{scopeInfo.shortLabel}」暂无条目，点击右上角「新增条目」或「导入 Word / TXT」即可积累知识。
+                当前「{scopeInfo.shortLabel}」暂无条目，可使用上方工作栏「小红书导入 / 导入文档 / 手工录入」添加。
               </div>
             ) : (
-              scopedItems.map((entry) => (
+              scopedItems.map((entry) => {
+                const xhsUrlMatch = `${entry.sourceName} ${entry.content}`.match(
+                  /https?:\/\/[^\s"'<>]*(?:xiaohongshu\.com|xhslink\.com)[^\s"'<>]*/i
+                );
+                const isXhs =
+                  entry.sourceName.includes('小红书') ||
+                  entry.category.includes('小红书') ||
+                  Boolean(xhsUrlMatch);
+
+                return (
                 <div
                   key={entry.id}
                   className={`bg-white rounded-2xl border p-4 sm:p-5 space-y-2.5 ${
@@ -959,6 +1085,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         <strong className="text-sm font-extrabold text-stone-900">
                           {entry.title}
                         </strong>
+                        {isXhs && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-[#ff2442]/10 text-[#ff2442] border border-[#ff2442]/20">
+                            📕 小红书
+                          </span>
+                        )}
                         <span
                           className={`text-[10px] px-2 py-0.5 rounded-full font-bold border ${scopeInfo.colorClass}`}
                         >
@@ -966,15 +1097,26 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         </span>
                         {!entry.isActive && (
                           <span className="text-[10px] px-2 py-0.5 rounded-full bg-stone-200 text-stone-600 font-bold">
-                            已停用（不参与AI检索）
+                            已停用
                           </span>
                         )}
                       </div>
-                      <div className="flex flex-wrap gap-3 text-[11px] text-stone-400">
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-stone-400">
                         {entry.capacity && <span>承载：{entry.capacity}</span>}
                         {entry.durationHint && <span>时长：{entry.durationHint}</span>}
                         {entry.seasonHint && <span>季节：{entry.seasonHint}</span>}
-                        {entry.sourceName && <span>来源：{entry.sourceName}</span>}
+                        {xhsUrlMatch ? (
+                          <a
+                            href={xhsUrlMatch[0]}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[#ff2442] hover:underline font-semibold"
+                          >
+                            查看原笔记 <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : (
+                          entry.sourceName && <span>来源：{entry.sourceName}</span>
+                        )}
                       </div>
                     </div>
 
@@ -1019,7 +1161,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     {entry.content}
                   </p>
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
@@ -1100,6 +1243,133 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* ==================== 小红书一键导入弹窗（外部学习库专属） ==================== */}
+      {showXhsModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-xs">
+          <div className="w-full max-w-lg bg-white rounded-2xl border border-stone-200 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-stone-100 flex items-center justify-between bg-[#fff5f6]">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded-md bg-[#ff2442] text-white text-[11px] font-bold">
+                  小红书
+                </span>
+                <h3 className="text-sm font-extrabold text-stone-900">
+                  一键导入小红书研学灵感（外部学习库）
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowXhsModal(false)}
+                className="p-1 rounded-lg text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs max-h-[80vh] overflow-y-auto">
+              {/* 步骤 1：粘贴链接或口令 */}
+              <form onSubmit={handleParseXhs} className="space-y-2.5">
+                <label className="block font-bold text-stone-700">
+                  第 1 步：粘贴小红书链接或 App 分享整段文案
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    required
+                    value={xhsInput}
+                    onChange={(e) => setXhsInput(e.target.value)}
+                    placeholder="如：https://www.xiaohongshu.com/explore/... 或 http://xhslink.com/..."
+                    className="flex-1 px-3 py-2 rounded-xl border border-stone-200 focus:outline-none focus:border-[#ff2442]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={xhsParsing}
+                    className="px-4 py-2 rounded-xl bg-[#ff2442] hover:bg-[#e01e3a] text-white font-bold whitespace-nowrap disabled:opacity-50"
+                  >
+                    {xhsParsing ? '解析中…' : '一键解析'}
+                  </button>
+                </div>
+              </form>
+
+              {xhsNotice && (
+                <div
+                  className={`p-3 rounded-xl border text-xs font-medium ${
+                    xhsNotice.type === 'error'
+                      ? 'bg-red-50 text-red-700 border-red-200'
+                      : xhsNotice.type === 'warn'
+                      ? 'bg-amber-50 text-amber-900 border-amber-200'
+                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  }`}
+                >
+                  {xhsNotice.text}
+                </div>
+              )}
+
+              {/* 步骤 2：确认并存入外部学习库 */}
+              {xhsDraft && (
+                <form onSubmit={handleSaveXhsDraft} className="space-y-3 pt-2 border-t border-stone-100">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-stone-700">第 2 步：核对内容并存入外部学习库</span>
+                    <span className="px-2 py-0.5 rounded-full bg-sky-50 text-sky-800 border border-sky-200 text-[10px] font-bold">
+                      🌐 外部隔离区
+                    </span>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-stone-600 mb-1">笔记标题 *</label>
+                    <input
+                      type="text"
+                      required
+                      value={xhsDraft.title}
+                      onChange={(e) => setXhsDraft({ ...xhsDraft, title: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl border border-stone-200"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-stone-600 mb-1">标签</label>
+                    <input
+                      type="text"
+                      value={xhsDraft.tags}
+                      onChange={(e) => setXhsDraft({ ...xhsDraft, tags: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl border border-stone-200"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-stone-600 mb-1">活动流程与灵感正文 *</label>
+                    <textarea
+                      rows={6}
+                      required
+                      value={xhsDraft.content}
+                      onChange={(e) => setXhsDraft({ ...xhsDraft, content: e.target.value })}
+                      placeholder="可在此补充或编辑小红书里的活动玩法细节…"
+                      className="w-full px-3 py-2 rounded-xl border border-stone-200"
+                    />
+                  </div>
+
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowXhsModal(false)}
+                      className="px-4 py-2 rounded-xl border border-stone-200 text-stone-600 font-semibold"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingEntry}
+                      className="px-4 py-2 rounded-xl bg-[#183325] hover:bg-[#234935] text-white font-bold disabled:opacity-50"
+                    >
+                      {savingEntry ? '正在保存…' : '存入外部学习库'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
