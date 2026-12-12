@@ -17,10 +17,38 @@ import {
   ChevronLeft,
   ChevronRight,
   RotateCcw,
-  Check
+  Check,
+  ClipboardCheck,
+  BookMarked,
+  Database,
+  Compass,
+  Layers
 } from 'lucide-react';
 import { MascotClusterLeft, MascotClusterRight } from '@/components/family-mascots';
 import { getBeijingToday, getBeijingMonth, computeEndTime } from '@/lib/beijing-time';
+import { DEFAULT_SITE_CONFIG, type SiteConfig } from '@/lib/site-config';
+
+const CARD_ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
+  sparkles: Sparkles,
+  calculator: Calculator,
+  calendar: CalendarIcon,
+  'clipboard-check': ClipboardCheck,
+  'package-check': PackageCheck,
+  'book-open': BookOpen,
+  'file-text': FileText,
+  'book-marked': BookMarked,
+  database: Database,
+  compass: Compass,
+  layers: Layers,
+};
+
+const CARD_ACCENT_STYLES: Record<string, string> = {
+  blue: 'bg-[#64c6ff]/15 text-[#0086fc]',
+  amber: 'bg-[#ffbb26]/20 text-[#d48f00]',
+  green: 'bg-[#00c978]/15 text-[#00c978]',
+  purple: 'bg-[#9f4fff]/15 text-[#9f4fff]',
+  coral: 'bg-[#ff3e00]/15 text-[#ff3e00]',
+};
 
 type Event = {
   id: string;
@@ -43,39 +71,12 @@ const statusText: Record<string, string> = {
   cancelled: '已取消',
 };
 
-// 精品江南农耕研学方案示范
-const featuredSchemes = [
-  {
-    title: '江南稻香探秘 · 水稻全生命周期与农耕手作',
-    grade: '小学 1-6 年级 / 亲子家庭',
-    duration: '1 日研学 (09:00 - 16:00)',
-    highlights: ['水稻田间生态观察', '传统石磨碾米与脱粒', '非遗五彩稻香饭手作'],
-    targetPrice: '¥ 198 / 人',
-    badge: '秋季爆款',
-  },
-  {
-    title: '二十四节气智慧 · 农事节令与非遗草木染',
-    grade: '中小学全学段 / 研学团',
-    duration: '1 日研学 (09:30 - 15:30)',
-    highlights: ['农耕二十四节气探源', '田间植物采摘识百草', '传统板蓝草木染织体验'],
-    targetPrice: '¥ 218 / 人',
-    badge: '传统文化',
-  },
-  {
-    title: '小小水利家 · 江南圩田系统与古代水车研造',
-    grade: '小学 3 年级以上 / 初中',
-    duration: '1 日研学 (09:00 - 16:30)',
-    highlights: ['太湖流域圩田水系探究', '古法龙骨水车踩水体验', '鲁班锁与微缩水车模型拼装'],
-    targetPrice: '¥ 238 / 人',
-    badge: 'STEAM 探究',
-  },
-];
-
 export default function Home() {
   const defaultBeijingMonth = getBeijingMonth();
   const today = getBeijingToday();
 
   const [events, setEvents] = useState<Event[]>([]);
+  const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
   const [canEdit, setCanEdit] = useState(false);
   const [selectedMonth, setSelectedMonth] = useState(defaultBeijingMonth);
   const [rightPanelMode, setRightPanelMode] = useState<'upcoming' | 'month'>('upcoming');
@@ -106,6 +107,12 @@ export default function Home() {
 
   useEffect(() => {
     loadCalendar();
+    fetch('/api/site-config', { cache: 'no-store' })
+      .then(async (r) => {
+        const d = (await r.json()) as { config?: SiteConfig };
+        if (r.ok && d?.config) setSiteConfig(d.config);
+      })
+      .catch(() => {});
   }, []);
 
   const isCurrentMonth = selectedMonth === defaultBeijingMonth;
@@ -201,12 +208,21 @@ export default function Home() {
     }
   };
 
+  const homeSections = siteConfig.homeSections || DEFAULT_SITE_CONFIG.homeSections;
+  const visibleWorkspaces = (siteConfig.workspaceCards || DEFAULT_SITE_CONFIG.workspaceCards).filter(
+    (c) => c.enabled !== false
+  );
+  const visibleSchemes = (siteConfig.featuredSchemes || DEFAULT_SITE_CONFIG.featuredSchemes).filter(
+    (s) => s.enabled !== false
+  );
+
   return (
     <div className="min-h-screen flex flex-col bg-[#fbfaf9] text-[#121212]">
       <GlobalNav active="overview" />
 
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 sm:px-8 py-8 space-y-10">
         {/* Banner Hero */}
+        {homeSections.showHero && (
         <section className="relative overflow-hidden rounded-[14px] bg-[#ffffff] border border-[#e5d5c3] px-6 py-12 sm:py-16 md:py-20 flex flex-col items-center justify-center text-center">
           <div className="absolute left-0 lg:left-4 top-1/2 -translate-y-1/2 w-48 sm:w-60 lg:w-72 hidden md:block pointer-events-none opacity-95">
             <MascotClusterLeft />
@@ -217,18 +233,22 @@ export default function Home() {
           </div>
 
           <div className="relative z-10 max-w-xl mx-auto space-y-5">
-            <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#f6f4ef] text-[#343433] text-xs font-semibold tracking-wider border border-[#e5d5c3]">
-              <Sparkles className="w-3.5 h-3.5 text-[#d48f00]" />
-              江南农耕文化研学 · 数字化运营平台
-            </div>
+            {siteConfig.heroBadge && (
+              <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#f6f4ef] text-[#343433] text-xs font-semibold tracking-wider border border-[#e5d5c3]">
+                <Sparkles className="w-3.5 h-3.5 text-[#d48f00]" />
+                {siteConfig.heroBadge}
+              </div>
+            )}
 
             <h1 className="text-3xl sm:text-5xl font-black tracking-tight text-[#121212] leading-[1.15]">
-              研学运营工作台
+              {siteConfig.workbenchTitle}
             </h1>
 
-            <p className="text-[#474645] text-sm sm:text-base leading-relaxed max-w-lg mx-auto">
-              覆盖方案策划、精准测算、排期日历与物资备货四大关键环节。让每一场田野农耕研学有据可依、高效协同。
-            </p>
+            {siteConfig.workbenchSubtitle && (
+              <p className="text-[#474645] text-sm sm:text-base leading-relaxed max-w-lg mx-auto">
+                {siteConfig.workbenchSubtitle}
+              </p>
+            )}
 
             <div className="pt-3 flex flex-wrap items-center justify-center gap-3">
               <a
@@ -268,8 +288,10 @@ export default function Home() {
             </div>
           </div>
         </section>
+        )}
 
         {/* 顶部月度实时运营速览（默认本月，支持切换任意月份） */}
+        {homeSections.showMonthlyBanner && (
         <section className="rounded-[12px] bg-[#ffffff] border border-[#e5d5c3] p-5 sm:p-6">
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between pb-4 mb-4 border-b border-[#f2f0ed] gap-3">
             <div className="flex items-center gap-2.5 flex-wrap">
@@ -352,8 +374,10 @@ export default function Home() {
             </div>
           </div>
         </section>
+        )}
 
         {/* 核心工作区卡片 */}
+        {homeSections.showWorkspaces && visibleWorkspaces.length > 0 && (
         <section className="space-y-4">
           <div className="flex justify-between items-end">
             <div>
@@ -364,117 +388,48 @@ export default function Home() {
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-            {/* 01 方案库 */}
-            <a
-              href="/schemes"
-              className="group p-6 rounded-[10px] bg-white border border-[#e5d5c3] hover:border-[#121212] transition-all flex flex-col justify-between"
-            >
-              <div className="space-y-4">
-                <div className="flex justify-between items-center">
-                  <div className="w-11 h-11 rounded-full bg-[#64c6ff]/15 text-[#0086fc] flex items-center justify-center">
-                    <BookOpen className="w-5 h-5" />
+            {visibleWorkspaces.map((card) => {
+              const Icon = CARD_ICON_MAP[card.icon] || Sparkles;
+              const accentClass = CARD_ACCENT_STYLES[card.accent] || CARD_ACCENT_STYLES.blue;
+              const targetHref =
+                card.href === '/yanxue-calendar'
+                  ? `/yanxue-calendar?month=${selectedMonth}`
+                  : card.href;
+              return (
+                <a
+                  key={card.id}
+                  href={targetHref}
+                  className="group p-6 rounded-[10px] bg-white border border-[#e5d5c3] hover:border-[#121212] transition-all flex flex-col justify-between"
+                >
+                  <div className="space-y-4">
+                    <div className="flex justify-between items-center">
+                      <div className={`w-11 h-11 rounded-full flex items-center justify-center ${accentClass}`}>
+                        <Icon className="w-5 h-5" />
+                      </div>
+                      <span className="text-[11px] font-bold tracking-wider text-[#7e7e7d]">{card.badge}</span>
+                    </div>
+                    <div>
+                      <h3 className="text-lg font-bold text-[#121212] group-hover:text-[#ff3e00] transition-colors">
+                        {card.title}
+                      </h3>
+                      <p className="text-xs text-[#474645] mt-2 leading-relaxed">
+                        {card.desc}
+                      </p>
+                    </div>
                   </div>
-                  <span className="text-[11px] font-bold tracking-wider text-[#7e7e7d]">WORKSPACE 01</span>
-                </div>
-                <div>
-                  <h3 className="text-lg font-bold text-[#121212] group-hover:text-[#ff3e00] transition-colors">
-                    研学方案库
-                  </h3>
-                  <p className="text-xs text-[#474645] mt-2 leading-relaxed">
-                    沉淀农耕文化精品教案，解析课程目标、行程与物料需求。
-                  </p>
-                </div>
-              </div>
-              <div className="mt-6 pt-4 border-t border-[#f2f0ed] flex items-center justify-between text-xs font-semibold text-[#121212] group-hover:text-[#ff3e00]">
-                <span>进入方案库</span>
-                <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-              </div>
-            </a>
-
-            {/* 02 定价台 */}
-            <a
-              href="/pricing"
-              className="group p-6 rounded-[10px] bg-white border border-[#e5d5c3] hover:border-[#121212] transition-all flex flex-col justify-between"
-            >
-              <div className="space-y-4">
-                <div className="flex justify-between items-center">
-                  <div className="w-11 h-11 rounded-full bg-[#ffbb26]/20 text-[#d48f00] flex items-center justify-center">
-                    <Calculator className="w-5 h-5" />
+                  <div className="mt-6 pt-4 border-t border-[#f2f0ed] flex items-center justify-between text-xs font-semibold text-[#121212] group-hover:text-[#ff3e00]">
+                    <span>{card.ctaText}</span>
+                    <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
                   </div>
-                  <span className="text-[11px] font-bold tracking-wider text-[#7e7e7d]">WORKSPACE 02</span>
-                </div>
-                <div>
-                  <h3 className="text-lg font-bold text-[#121212] group-hover:text-[#ff3e00] transition-colors">
-                    研学定价台
-                  </h3>
-                  <p className="text-xs text-[#474645] mt-2 leading-relaxed">
-                    按人/组精准核算成本，实时计算保本售价、毛利率与云端档案。
-                  </p>
-                </div>
-              </div>
-              <div className="mt-6 pt-4 border-t border-[#f2f0ed] flex items-center justify-between text-xs font-semibold text-[#121212] group-hover:text-[#ff3e00]">
-                <span>开始定价测算</span>
-                <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-              </div>
-            </a>
-
-            {/* 03 日历台 */}
-            <a
-              href={`/yanxue-calendar?month=${selectedMonth}`}
-              className="group p-6 rounded-[10px] bg-white border border-[#e5d5c3] hover:border-[#121212] transition-all flex flex-col justify-between"
-            >
-              <div className="space-y-4">
-                <div className="flex justify-between items-center">
-                  <div className="w-11 h-11 rounded-full bg-[#00c978]/15 text-[#00c978] flex items-center justify-center">
-                    <CalendarIcon className="w-5 h-5" />
-                  </div>
-                  <span className="text-[11px] font-bold tracking-wider text-[#7e7e7d]">WORKSPACE 03</span>
-                </div>
-                <div>
-                  <h3 className="text-lg font-bold text-[#121212] group-hover:text-[#ff3e00] transition-colors">
-                    活动排期日历
-                  </h3>
-                  <p className="text-xs text-[#474645] mt-2 leading-relaxed">
-                    支持同日多场次时间轴、持续时长设置与一键完成状态标记。
-                  </p>
-                </div>
-              </div>
-              <div className="mt-6 pt-4 border-t border-[#f2f0ed] flex items-center justify-between text-xs font-semibold text-[#121212] group-hover:text-[#ff3e00]">
-                <span>查看排期日历</span>
-                <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-              </div>
-            </a>
-
-            {/* 04 物资中心 */}
-            <a
-              href="/yanxue-calendar/materials"
-              className="group p-6 rounded-[10px] bg-white border border-[#e5d5c3] hover:border-[#121212] transition-all flex flex-col justify-between"
-            >
-              <div className="space-y-4">
-                <div className="flex justify-between items-center">
-                  <div className="w-11 h-11 rounded-full bg-[#9f4fff]/15 text-[#9f4fff] flex items-center justify-center">
-                    <PackageCheck className="w-5 h-5" />
-                  </div>
-                  <span className="text-[11px] font-bold tracking-wider text-[#7e7e7d]">WORKSPACE 04</span>
-                </div>
-                <div>
-                  <h3 className="text-lg font-bold text-[#121212] group-hover:text-[#ff3e00] transition-colors">
-                    物资准备中心
-                  </h3>
-                  <p className="text-xs text-[#474645] mt-2 leading-relaxed">
-                    按月汇总备货需求，直观勾选准备进度，避免活动现场物料遗漏。
-                  </p>
-                </div>
-              </div>
-              <div className="mt-6 pt-4 border-t border-[#f2f0ed] flex items-center justify-between text-xs font-semibold text-[#121212] group-hover:text-[#ff3e00]">
-                <span>管理备货物资</span>
-                <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-              </div>
-            </a>
+                </a>
+              );
+            })}
           </div>
         </section>
+        )}
 
         {/* 运营概览与近期活动（核心升级：默认本月，支持一键选择其他月份统计与查看） */}
+        {homeSections.showOverviewAndSchedule && (
         <section className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* 左侧：月度运营概览看板（用户截图红框区域） */}
           <div className="lg:col-span-1 p-6 rounded-[14px] bg-white border border-[#e5d5c3] shadow-xs flex flex-col justify-between space-y-5">
@@ -837,8 +792,10 @@ export default function Home() {
             </div>
           </div>
         </section>
+        )}
 
         {/* 精品江南农耕研学方案推荐 */}
+        {homeSections.showFeaturedSchemes && visibleSchemes.length > 0 && (
         <section className="space-y-4">
           <div className="flex justify-between items-end">
             <div>
@@ -859,9 +816,9 @@ export default function Home() {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-            {featuredSchemes.map((scheme, idx) => (
+            {visibleSchemes.map((scheme) => (
               <div
-                key={idx}
+                key={scheme.id}
                 className="p-6 rounded-[10px] bg-white border border-[#e5d5c3] flex flex-col justify-between space-y-5 hover:border-[#121212] transition-all"
               >
                 <div className="space-y-3">
@@ -889,14 +846,14 @@ export default function Home() {
 
                 <div className="pt-3 border-t border-[#f2f0ed] flex gap-2">
                   <a
-                    href={`/pricing`}
+                    href={scheme.pricingHref || '/pricing'}
                     className="btn-dark-pill flex-1 py-2.5 text-center text-xs font-semibold rounded-full transition-all hover:scale-[1.01]"
                     style={{ backgroundColor: '#121212', color: '#ffffff' }}
                   >
                     <span style={{ color: '#ffffff' }}>按此方案定价</span>
                   </a>
                   <a
-                    href={`/yanxue-calendar`}
+                    href={scheme.calendarHref || '/yanxue-calendar'}
                     className="btn-sand-pill py-2.5 px-4 text-xs font-semibold rounded-full border border-[#e5d5c3] transition-all hover:scale-[1.01]"
                     style={{ backgroundColor: '#f6f4ef', color: '#121212' }}
                   >
@@ -907,6 +864,7 @@ export default function Home() {
             ))}
           </div>
         </section>
+        )}
 
         {toastMsg && (
           <div className="fixed bottom-6 right-6 z-50 px-4 py-2.5 rounded-2xl bg-[#121212] text-white text-xs font-semibold shadow-xl flex items-center gap-2">
@@ -919,12 +877,14 @@ export default function Home() {
       <footer className="global-footer">
         <div className="global-footer-inner">
           <div>
-            <strong>江南农耕研学 · 运营工作台</strong>
+            <strong>{siteConfig.brandName} · {siteConfig.workbenchTitle}</strong>
             <span className="ml-3 text-xs text-[#7e7e7d]">
-              方案策划 · 成本测算 · 排期日历 · 备货跟踪
+              {siteConfig.contactPhone || siteConfig.contactWechat
+                ? `联系：${[siteConfig.contactPhone, siteConfig.contactWechat].filter(Boolean).join(' · ')}`
+                : '方案策划 · 成本测算 · 排期日历 · 备货跟踪'}
             </span>
           </div>
-          <span>© 2026 江南农耕文化研学项目组 · All Rights Reserved</span>
+          <span>{siteConfig.footerText}</span>
         </div>
       </footer>
     </div>

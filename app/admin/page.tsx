@@ -21,9 +21,11 @@ import {
   AlertTriangle,
   ArrowRight,
   Download,
+  Layers,
 } from 'lucide-react';
 import { AdminLogin } from '@/components/admin/admin-login';
 import { SiteConfigPanel } from '@/components/admin/site-config-panel';
+import { ModuleManagerPanel } from '@/components/admin/module-manager-panel';
 import { DataManagerPanel, type DataModuleKey } from '@/components/admin/data-manager-panel';
 import { TeamPermissionsPanel } from '@/components/admin/team-permissions-panel';
 import { SystemOpsPanel } from '@/components/admin/system-ops-panel';
@@ -32,6 +34,7 @@ import type { SiteConfig } from '@/lib/site-config';
 type AdminTab =
   | 'overview'
   | 'site'
+  | 'modules'
   | 'events'
   | 'materials'
   | 'schemes'
@@ -96,6 +99,7 @@ const SIDEBAR_GROUPS: {
     items: [
       { key: 'overview', label: '数据概览', icon: LayoutDashboard },
       { key: 'site', label: '前台内容配置', icon: Globe },
+      { key: 'modules', label: '前台模块管理', icon: Layers },
     ],
   },
   {
@@ -452,13 +456,13 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('events')}
+                  onClick={() => setActiveTab('modules')}
                   className="text-left p-4 rounded-2xl bg-white border border-stone-200 hover:border-[#183325] transition-colors space-y-1.5"
                 >
-                  <div className="text-xs font-bold text-emerald-700">核心数据维护</div>
-                  <div className="text-sm font-extrabold text-stone-900">管理活动排期与物资库存</div>
+                  <div className="text-xs font-bold text-emerald-700">模块与区块开关</div>
+                  <div className="text-sm font-extrabold text-stone-900">增删导航模块与首页展示</div>
                   <div className="text-[11px] text-stone-500">
-                    表格化检索、快速新增、编辑与删除
+                    随时增减功能卡片、课程推荐与区块显隐
                   </div>
                 </button>
                 <button
@@ -467,9 +471,9 @@ export default function AdminDashboardPage() {
                   className="text-left p-4 rounded-2xl bg-white border border-stone-200 hover:border-[#183325] transition-colors space-y-1.5"
                 >
                   <div className="text-xs font-bold text-amber-700">安全与数据保障</div>
-                  <div className="text-sm font-extrabold text-stone-900">备份全站数据与管理密码</div>
+                  <div className="text-sm font-extrabold text-stone-900">备份全站数据与体检</div>
                   <div className="text-[11px] text-stone-500">
-                    一键导出 JSON 备份、修改管理员密码
+                    一键导出 JSON 备份、监测云端服务状态
                   </div>
                 </button>
               </div>
@@ -555,6 +559,14 @@ export default function AdminDashboardPage() {
 
           {activeTab === 'site' && (
             <SiteConfigPanel
+              onSaved={(cfg) => {
+                setOverview((prev) => (prev ? { ...prev, siteConfig: cfg } : prev));
+              }}
+            />
+          )}
+
+          {activeTab === 'modules' && (
+            <ModuleManagerPanel
               onSaved={(cfg) => {
                 setOverview((prev) => (prev ? { ...prev, siteConfig: cfg } : prev));
               }}

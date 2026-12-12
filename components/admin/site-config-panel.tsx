@@ -36,7 +36,20 @@ export function SiteConfigPanel({ onSaved }: SiteConfigPanelProps) {
       const res = await fetch('/api/admin/site-config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(config),
+        body: JSON.stringify({
+          brandName: config.brandName,
+          brandMark: config.brandMark,
+          heroBadge: config.heroBadge,
+          workbenchTitle: config.workbenchTitle,
+          workbenchSubtitle: config.workbenchSubtitle,
+          announcementEnabled: config.announcementEnabled,
+          announcementText: config.announcementText,
+          announcementType: config.announcementType,
+          contactPhone: config.contactPhone,
+          contactWechat: config.contactWechat,
+          defaultLocation: config.defaultLocation,
+          footerText: config.footerText,
+        }),
       });
       const data = (await res.json()) as { config?: SiteConfig; error?: string };
       if (!res.ok) {
@@ -170,6 +183,18 @@ export function SiteConfigPanel({ onSaved }: SiteConfigPanelProps) {
             </div>
 
             <div>
+              <label className="block text-xs font-bold text-stone-700 mb-1.5">首页顶部徽标标语</label>
+              <input
+                type="text"
+                maxLength={80}
+                value={config.heroBadge}
+                onChange={(e) => setConfig({ ...config, heroBadge: e.target.value })}
+                placeholder="例如：江南农耕文化研学 · 数字化运营平台"
+                className="w-full px-3.5 py-2 rounded-xl border border-stone-200 text-sm focus:outline-none focus:border-[#183325]"
+              />
+            </div>
+
+            <div>
               <label className="block text-xs font-bold text-stone-700 mb-1.5">首页副标题 / 标语说明</label>
               <textarea
                 rows={2}
@@ -295,6 +320,11 @@ export function SiteConfigPanel({ onSaved }: SiteConfigPanelProps) {
                 <strong className="text-sm font-bold text-stone-900">{config.brandName}</strong>
               </div>
               <div>
+                {config.heroBadge && (
+                  <div className="inline-block px-2 py-0.5 rounded-full bg-white border border-stone-200 text-[10px] text-stone-600 font-semibold mb-1.5">
+                    ✨ {config.heroBadge}
+                  </div>
+                )}
                 <div className="text-base font-extrabold text-stone-900">{config.workbenchTitle}</div>
                 {config.workbenchSubtitle && (
                   <p className="text-xs text-stone-500 mt-1 leading-relaxed">

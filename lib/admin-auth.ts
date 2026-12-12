@@ -196,10 +196,19 @@ export async function saveSiteConfig(
 ): Promise<SiteConfig> {
   await ensureAdminSchema(db);
   const now = new Date().toISOString();
-  const normalized = normalizeSiteConfig(input);
+  const current = await readSiteConfig(db);
+  const patch = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  const normalized = normalizeSiteConfig({
+    ...current,
+    ...patch,
+    updatedAt: now,
+    updatedBy,
+  });
+
   const payload = {
     brandName: normalized.brandName,
     brandMark: normalized.brandMark,
+    heroBadge: normalized.heroBadge,
     workbenchTitle: normalized.workbenchTitle,
     workbenchSubtitle: normalized.workbenchSubtitle,
     announcementEnabled: normalized.announcementEnabled,
@@ -209,6 +218,10 @@ export async function saveSiteConfig(
     contactWechat: normalized.contactWechat,
     defaultLocation: normalized.defaultLocation,
     footerText: normalized.footerText,
+    homeSections: normalized.homeSections,
+    navModules: normalized.navModules,
+    workspaceCards: normalized.workspaceCards,
+    featuredSchemes: normalized.featuredSchemes,
   };
 
   await db

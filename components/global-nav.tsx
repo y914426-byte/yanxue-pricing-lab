@@ -21,10 +21,26 @@ import {
   Database,
   ClipboardCheck,
   LayoutGrid,
+  Compass,
+  Layers,
   X
 } from 'lucide-react';
 import { PermissionManagementModal } from '@/components/permission-management-modal';
 import { DEFAULT_SITE_CONFIG, type SiteConfig } from '@/lib/site-config';
+
+const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
+  sparkles: Sparkles,
+  calculator: Calculator,
+  calendar: CalendarIcon,
+  'clipboard-check': ClipboardCheck,
+  'package-check': PackageCheck,
+  'book-open': BookOpen,
+  'file-text': FileText,
+  'book-marked': BookMarked,
+  database: Database,
+  compass: Compass,
+  layers: Layers,
+};
 
 export type NavTab = 
   | 'overview' 
@@ -69,17 +85,16 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
 
-  const navItems = [
-    { key: 'overview', label: '运营总览', href: '/', icon: Sparkles, desc: '数据速览与近期动态' },
-    { key: 'pricing', label: '研学定价台', href: '/pricing', icon: Calculator, desc: '保本核算与毛利测算' },
-    { key: 'calendar', label: '活动日历', href: '/yanxue-calendar', icon: CalendarIcon, desc: '团期排期与日程状态' },
-    { key: 'reviews', label: '活动复盘库', href: '/reviews', icon: ClipboardCheck, desc: '执行复盘、经验沉淀与照片' },
-    { key: 'materials', label: '物资中心', href: '/yanxue-calendar/materials', icon: PackageCheck, desc: '备货清单与清点核对' },
-    { key: 'schemes', label: '研学方案库', href: '/schemes', icon: BookOpen, desc: '精品农耕教案与课程' },
-    { key: 'import', label: '方案导入', href: '/scheme-import', icon: FileText, desc: '快速录入与结构化建档' },
-    { key: 'learning', label: '成本知识库', href: '/learning', icon: BookMarked, desc: '定价逻辑与实操指南' },
-    { key: 'prices', label: '价格数据库', href: '/prices', icon: Database, desc: '采买单价与参考基准' },
-  ];
+  const navItems = (siteConfig.navModules || DEFAULT_SITE_CONFIG.navModules)
+    .filter((m) => m.enabled !== false)
+    .map((m) => ({
+      id: m.id,
+      key: m.key,
+      label: m.label,
+      href: m.href,
+      icon: ICON_MAP[m.icon] || Sparkles,
+      desc: m.desc,
+    }));
 
   const checkScroll = () => {
     if (desktopNavRef.current) {
@@ -125,7 +140,12 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
     fetch('/api/site-config', { cache: 'no-store' })
       .then(async (res) => {
         const data = (await res.json()) as { config?: SiteConfig };
-        if (res.ok && data?.config) setSiteConfig(data.config);
+        if (res.ok && data?.config) {
+          setSiteConfig(data.config);
+          if (data.config.updatedAt && typeof document !== 'undefined') {
+            document.title = `${data.config.brandName} · ${data.config.workbenchTitle}`;
+          }
+        }
       })
       .catch(() => {});
   }, []);
@@ -192,12 +212,12 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
       {/* 顶部主行：Brand + PC滑轨 + 右侧快捷操作区 */}
       <div className="global-topbar-inner">
         {/* 品牌 Brand (移动端紧凑排版，杜绝换行溢出) */}
-        <a className="global-brand group flex-shrink-0" href="/" title="返回江南农耕研学工作台首页">
+        <a className="global-brand group flex-shrink-0" href="/" title={`返回${siteConfig.brandName}首页`}>
           <span className="global-brand-mark relative overflow-hidden group-hover:scale-105 transition-transform w-8 h-8 sm:w-9 sm:h-9 text-xs sm:text-base">
-            耕
+            {siteConfig.brandMark || '耕'}
           </span>
           <div className="global-brand-text">
-            <strong className="text-[14px] sm:text-[15px] whitespace-nowrap">江南农耕研学</strong>
+            <strong className="text-[14px] sm:text-[15px] whitespace-nowrap">{siteConfig.brandName}</strong>
             <small className="hidden sm:block">数字化运营工作台 · OPERATIONS HUB</small>
           </div>
         </a>
@@ -227,7 +247,7 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
               const isActive = active === item.key;
               return (
                 <a
-                  key={item.key}
+                  key={item.id || item.key}
                   href={item.href}
                   className={`global-nav-link ${isActive ? 'active' : ''}`}
                 >
@@ -439,7 +459,7 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
             const isActive = active === item.key;
             return (
               <a
-                key={item.key}
+                key={item.id || item.key}
                 href={item.href}
                 data-active={isActive ? 'true' : 'false'}
                 className={`whitespace-nowrap px-3.5 py-1 rounded-full text-xs font-semibold flex-shrink-0 transition-all ${
@@ -468,7 +488,7 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
           >
             <div className="flex items-center justify-between pb-2 border-b border-[#f2f0ed]">
               <span className="text-xs font-bold text-[#7e7e7d] tracking-wider uppercase">
-                全部业务模块 (8 大功能直达)
+                全部业务模块 ({navItems.length} 项直达)
               </span>
               <span className="text-[11px] text-[#00c978] font-semibold flex items-center gap-1">
                 <span className="w-2 h-2 rounded-full bg-[#00c978] animate-pulse inline-block" />
@@ -482,7 +502,7 @@ export function GlobalNav({ active = 'overview', extraRight, hideCta = false }: 
                 const isActive = active === item.key;
                 return (
                   <a
-                    key={item.key}
+                    key={item.id || item.key}
                     href={item.href}
                     onClick={() => setShowMobileDrawer(false)}
                     className={`p-3 rounded-xl border flex flex-col justify-between transition-all ${
