@@ -27,6 +27,7 @@ import {
 import {
   isStudyActivityMaterial,
   parseWarehouseExcelFile,
+  pickDefaultImportSheetNames,
   type ParsedWorkbookSheet,
 } from '@/lib/warehouse-excel-import';
 
@@ -617,13 +618,18 @@ export function WarehouseMaterialsView({ canEdit, onMaterialsLoaded }: Warehouse
         return;
       }
       setImportSheets(sheets);
-      setSelectedSheetNames(sheets.map((s) => s.sheetName));
+      setSelectedSheetNames(pickDefaultImportSheetNames(sheets));
     } catch (err) {
       setImportError(err instanceof Error ? err.message : '解析 Excel 表格失败，请检查文件格式');
     } finally {
       setImportParsing(false);
     }
   };
+
+  const defaultImportSheetNames = useMemo(
+    () => pickDefaultImportSheetNames(importSheets),
+    [importSheets]
+  );
 
   // 过滤后待导入条目
   const filteredImportItems = useMemo(() => {
@@ -1444,12 +1450,40 @@ export function WarehouseMaterialsView({ canEdit, onMaterialsLoaded }: Warehouse
                 <>
                   {/* Sheet 多选区 */}
                   <div className="space-y-2">
-                    <div className="font-bold text-[#1e2c22]">
-                      1. 选择要导入的工作表（Sheet）：
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-bold text-[#1e2c22]">
+                        1. 选择要导入的工作表（Sheet）：
+                      </div>
+                      {importSheets.length > 1 && (
+                        <div className="flex items-center gap-2 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedSheetNames(defaultImportSheetNames)}
+                            className="px-2 py-0.5 rounded-lg border border-[#e3ded2] bg-white text-[#27563c] hover:bg-emerald-50 font-semibold"
+                          >
+                            仅选默认工作表
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedSheetNames(importSheets.map((s) => s.sheetName))
+                            }
+                            className="px-2 py-0.5 rounded-lg border border-[#e3ded2] bg-white text-[#5d6e62] hover:bg-stone-50 font-semibold"
+                          >
+                            全选全部工作表
+                          </button>
+                        </div>
+                      )}
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {importSheets.map((sheet) => {
                         const checked = selectedSheetNames.includes(sheet.sheetName);
+                        const isDefault = defaultImportSheetNames.includes(sheet.sheetName);
+                        const matchedCount = sheet.items.filter((item) => {
+                          if (importSkipZero && item.quantity <= 0) return false;
+                          if (importStudyOnly && !isStudyActivityMaterial(item)) return false;
+                          return true;
+                        }).length;
                         return (
                           <button
                             key={sheet.sheetName}
@@ -1469,12 +1503,48 @@ export function WarehouseMaterialsView({ canEdit, onMaterialsLoaded }: Warehouse
                           >
                             <Check className="w-3.5 h-3.5" />
                             <span>
-                              {sheet.sheetName}（{sheet.items.length} 条）
+                              {sheet.sheetName}（
+                              {matchedCount !== sheet.items.length
+                                ? `${matchedCount} / ${sheet.items.length} 条`
+                                : `${sheet.items.length} 条`}
+                              ）
                             </span>
+                            {importSheets.length > 1 && (sheet.isActive || isDefault) && (
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded-md font-bold ${
+                                  checked
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-emerald-50 text-[#27563c]'
+                                }`}
+                              >
+                                {sheet.isActive ? '当前表' : '推荐'}
+                              </span>
+                            )}
                           </button>
                         );
                       })}
                     </div>
+                    {importSheets.length > 1 && defaultImportSheetNames.length < importSheets.length && (
+                      <div className="text-[11px] text-[#5d6e62] bg-emerald-50/60 border border-emerald-200/80 rounded-lg px-2.5 py-1.5 flex items-start gap-1.5">
+                        <Info className="w-3.5 h-3.5 text-[#27563c] shrink-0 mt-0.5" />
+                        <span>
+                          检测到工作簿包含 {importSheets.length} 个工作表，已默认仅勾选「
+                          {defaultImportSheetNames.join('、')}
+                          」，避免误导入全公司其他部门资产；如需导入其他工作表，可点击上方标签多选。
+                        </span>
+                      </div>
+                    )}
+                    {importSheets.some(
+                      (s) => selectedSheetNames.includes(s.sheetName) && s.hiddenRowsSkipped > 0
+                    ) && (
+                      <div className="text-[11px] text-[#5d6e62]">
+                        已自动过滤工作表中的{' '}
+                        {importSheets
+                          .filter((s) => selectedSheetNames.includes(s.sheetName))
+                          .reduce((sum, s) => sum + s.hiddenRowsSkipped, 0)}{' '}
+                        条隐藏/筛选排除行。
+                      </div>
+                    )}
                   </div>
 
                   {/* 导入选项 */}

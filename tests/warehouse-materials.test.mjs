@@ -1,4 +1,9 @@
 import assert from 'node:assert/strict';
+import * as XLSX from 'xlsx';
+import {
+  parseWorkbookBuffer,
+  pickDefaultImportSheetNames,
+} from '../lib/warehouse-excel-import.ts';
 
 // 测试：研学仓库现有物资与区块管理核心业务逻辑
 
@@ -132,4 +137,71 @@ const matched2 = matchWarehouseItem(testMaterials, '传统双耳青石小石磨'
 assert.ok(matched2, '精确匹配小石磨');
 assert.equal(matched2.zone, '稻田餐厅仓库');
 
-console.log('Passed: warehouse materials stats, zone extraction, search filtering, and activity-warehouse matching.');
+// 5. Excel 批量导入多 Sheet 默认选择、隐藏行过滤与盘盈计算测试
+function buildDualHeaderWorkbookBuffer({ markFirstSheetHidden = false } = {}) {
+  const wb = XLSX.utils.book_new();
+  const headerRows = [
+    ['苏州永联旅游管理有限公司账外资产管理台账'],
+    ['序号', '资产类别', '名称', '规格', '单位', '用途', '存放地点', '责任人', '上期结存', '新增', '盘盈', '盘亏', '库存'],
+    ['', '', '', '', '', '', '', '', '数量', '数量', '数量', '数量', '数量'],
+  ];
+
+  const companySheet = XLSX.utils.aoa_to_sheet([
+    ...headerRows,
+    [1, '低值易耗品', '微波炉', '', '个', '厨具', '西门售票室', '顾小兵', 1, 0, 0, 0, 1],
+    [2, '低值易耗品', '验钞机', '', '台', '验钞', '西门售票室', '顾小兵', 2, 0, 0, 0, 2],
+    [3, '低值易耗品', '隐藏行物资', '', '个', '办公', '北门仓库', '顾小兵', 5, 0, 0, 0, 5],
+  ]);
+  companySheet['!rows'] = [undefined, undefined, undefined, undefined, undefined, { hidden: true }];
+
+  const warehouseSheet = XLSX.utils.aoa_to_sheet([
+    ...headerRows,
+    [164, '低值易耗品', '投箭', '', '根', '研学', '摩天轮仓库', '陈凯航', 27, 0, 0, 0, 27],
+    // 库存列留空，触发 上期结存(10) + 新增(5) + 盘盈(3) - 盘亏(2) = 16
+    [165, '低值易耗品', '画桶', '', '个', '研学', '摩天轮仓库', '陈凯航', 10, 5, 3, 2, null],
+    [166, '低值易耗品', '零库存道具', '', '个', '研学', '摩天轮仓库', '陈凯航', 1, 0, 0, 1, 0],
+  ]);
+
+  XLSX.utils.book_append_sheet(wb, companySheet, '苏州永联旅游管理有限公司');
+  XLSX.utils.book_append_sheet(wb, warehouseSheet, '摩天轮仓库账外物资');
+  if (markFirstSheetHidden) {
+    // SheetJS write_wb_xml 会在首表隐藏时写出 <workbookView firstSheet="1" activeTab="1"/>
+    wb.Workbook = { Sheets: [{ Hidden: 1 }, { Hidden: 0 }] };
+  }
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx', cellStyles: true });
+}
+
+// Case A: activeTab 指向第二个工作表时，仅默认选中当前活跃表，且过滤隐藏行、正确计算盘盈
+const parsedWithActive = parseWorkbookBuffer(buildDualHeaderWorkbookBuffer({ markFirstSheetHidden: true }));
+assert.equal(parsedWithActive.length, 2);
+assert.equal(parsedWithActive[0].items.length, 2, '应跳过隐藏行（第 3 条隐藏行物资）');
+assert.equal(parsedWithActive[0].hiddenRowsSkipped, 1);
+assert.equal(parsedWithActive[1].isActive, true);
+assert.equal(parsedWithActive[1].items[1].quantity, 16, '盘盈应做加法：10 + 5 + 3 - 2 = 16');
+assert.deepEqual(
+  pickDefaultImportSheetNames(parsedWithActive),
+  ['摩天轮仓库账外物资'],
+  '有 activeTab 时应仅默认选中当前工作表'
+);
+
+// Case B: 无 activeTab（如 .xls）时，自动识别专用仓库/研学工作表而不全选
+const parsedWithoutActive = parseWorkbookBuffer(buildDualHeaderWorkbookBuffer({ markFirstSheetHidden: false }));
+assert.deepEqual(
+  pickDefaultImportSheetNames(parsedWithoutActive),
+  ['摩天轮仓库账外物资'],
+  '无 activeTab 时应优先仅选中专用仓库/研学工作表'
+);
+
+// Case C: activeTab 优先于工作表名称启发式
+const genericActive = parsedWithoutActive.map((sheet, idx) => ({
+  ...sheet,
+  sheetName: idx === 0 ? '总账表' : '分表',
+  isActive: idx === 0,
+}));
+assert.deepEqual(
+  pickDefaultImportSheetNames(genericActive),
+  ['总账表'],
+  '存在 activeTab 时应优先选中当前活跃工作表'
+);
+
+console.log('Passed: warehouse materials stats, zone extraction, search filtering, activity-warehouse matching, and Excel multi-sheet import.');

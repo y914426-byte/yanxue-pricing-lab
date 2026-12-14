@@ -21,6 +21,9 @@ export type ParsedWorkbookSheet = {
   templateType: 'dual_header_asset_ledger' | 'standard_table';
   items: ParsedWarehouseImportItem[];
   skippedRows: number;
+  isActive: boolean;
+  studyItemCount: number;
+  hiddenRowsSkipped: number;
 };
 
 function cleanCellStr(v: unknown): string {
@@ -129,7 +132,18 @@ function findColIndex(headers: string[], candidates: string[]): number {
   return -1;
 }
 
-function parseSingleSheet(sheetName: string, sheet: XLSX.WorkSheet): ParsedWorkbookSheet {
+export function isStudyActivityMaterial(item: ParsedWarehouseImportItem): boolean {
+  const hay = `${item.category} ${item.name} ${item.note} ${item.zone}`.toLowerCase();
+  return /研学|活动|农耕|稻田|农具|手工|非遗|拓展|游客|营地|道具|草帽|篮|镰刀|磨|染|苗/.test(
+    hay
+  );
+}
+
+function parseSingleSheet(
+  sheetName: string,
+  sheet: XLSX.WorkSheet,
+  isActive: boolean
+): ParsedWorkbookSheet {
   const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
     header: 1,
     defval: null,
@@ -142,6 +156,9 @@ function parseSingleSheet(sheetName: string, sheet: XLSX.WorkSheet): ParsedWorkb
       templateType: 'standard_table',
       items: [],
       skippedRows: 0,
+      isActive,
+      studyItemCount: 0,
+      hiddenRowsSkipped: 0,
     };
   }
 
@@ -152,6 +169,9 @@ function parseSingleSheet(sheetName: string, sheet: XLSX.WorkSheet): ParsedWorkb
       templateType: 'standard_table',
       items: [],
       skippedRows: rows.length,
+      isActive,
+      studyItemCount: 0,
+      hiddenRowsSkipped: 0,
     };
   }
 
@@ -176,6 +196,7 @@ function parseSingleSheet(sheetName: string, sheet: XLSX.WorkSheet): ParsedWorkb
   const colStockQty = findColIndex(headers, ['库存_数量', '现有库存', '当前库存', '库存数量', '库存', '数量']);
   const colPrevQty = findColIndex(headers, ['上期结存_数量', '期初数量']);
   const colAddQty = findColIndex(headers, ['新增_数量', '本月新增_数量', '入库数量']);
+  const colGainQty = findColIndex(headers, ['盘盈_数量', '盘盈']);
   const minusQtyCols = headers
     .map((h, i) => ({ h, i }))
     .filter(
@@ -183,6 +204,7 @@ function parseSingleSheet(sheetName: string, sheet: XLSX.WorkSheet): ParsedWorkb
         i !== colStockQty &&
         i !== colPrevQty &&
         i !== colAddQty &&
+        i !== colGainQty &&
         i !== colSafeQty &&
         (h.endsWith('_数量') ||
           h.includes('出库') ||
@@ -200,13 +222,24 @@ function parseSingleSheet(sheetName: string, sheet: XLSX.WorkSheet): ParsedWorkb
       templateType: headerInfo.isDual ? 'dual_header_asset_ledger' : 'standard_table',
       items: [],
       skippedRows: rows.length,
+      isActive,
+      studyItemCount: 0,
+      hiddenRowsSkipped: 0,
     };
   }
 
+  const rowMeta = sheet['!rows'];
+  const rangeStartRow = sheet['!ref'] ? XLSX.utils.decode_range(sheet['!ref']).s.r : 0;
   const items: ParsedWarehouseImportItem[] = [];
   let skippedRows = 0;
+  let hiddenRowsSkipped = 0;
 
   for (let r = dataStartIdx; r < rows.length; r += 1) {
+    if (rowMeta?.[rangeStartRow + r]?.hidden === true) {
+      hiddenRowsSkipped += 1;
+      skippedRows += 1;
+      continue;
+    }
     const row = rows[r] || [];
     const name = cleanCellStr(row[colName]);
     if (isSummaryOrInvalidName(name)) {
@@ -245,7 +278,7 @@ function parseSingleSheet(sheetName: string, sheet: XLSX.WorkSheet): ParsedWorkb
     ].filter(Boolean);
     const note = noteParts.join(' ｜ ').slice(0, 300);
 
-    // 数量精准核算：优先读取库存数量列，若库存公式结果缺失则按 上期结存 + 新增 - 各类减少/盘亏 计算
+    // 数量精准核算：优先读取库存数量列，若库存公式结果缺失则按 上期结存 + 新增 + 盘盈 - 各类减少/盘亏 计算
     let quantity = 0;
     const directStock = colStockQty !== -1 ? safeFiniteNumber(row[colStockQty]) : null;
     if (directStock !== null) {
@@ -253,11 +286,12 @@ function parseSingleSheet(sheetName: string, sheet: XLSX.WorkSheet): ParsedWorkb
     } else {
       const prevQty = colPrevQty !== -1 ? safeFiniteNumber(row[colPrevQty]) ?? 0 : 0;
       const addQty = colAddQty !== -1 ? safeFiniteNumber(row[colAddQty]) ?? 0 : 0;
+      const gainQty = colGainQty !== -1 ? safeFiniteNumber(row[colGainQty]) ?? 0 : 0;
       let minusSum = 0;
       for (const mCol of minusQtyCols) {
         minusSum += safeFiniteNumber(row[mCol]) ?? 0;
       }
-      quantity = Math.max(0, Math.round((prevQty + addQty - minusSum) * 100) / 100);
+      quantity = Math.max(0, Math.round((prevQty + addQty + gainQty - minusSum) * 100) / 100);
     }
 
     const safeQtyRaw = colSafeQty !== -1 ? safeFiniteNumber(row[colSafeQty]) : null;
@@ -285,30 +319,55 @@ function parseSingleSheet(sheetName: string, sheet: XLSX.WorkSheet): ParsedWorkb
     });
   }
 
+  const studyItemCount = items.filter(isStudyActivityMaterial).length;
+
   return {
     sheetName,
     templateType: headerInfo.isDual ? 'dual_header_asset_ledger' : 'standard_table',
     items,
     skippedRows,
+    isActive,
+    studyItemCount,
+    hiddenRowsSkipped,
   };
 }
 
+type WorkbookMetaWithActiveTab = NonNullable<XLSX.WorkBook['Workbook']> & {
+  WBView?: Array<{ activeTab?: number }>;
+  Views?: Array<XLSX.WBView & { activeTab?: number }>;
+};
+
 export function parseWorkbookBuffer(buffer: ArrayBuffer | Uint8Array): ParsedWorkbookSheet[] {
-  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
-  return workbook.SheetNames.map((name) => {
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true, cellStyles: true });
+  const wbMeta = workbook.Workbook as WorkbookMetaWithActiveTab | undefined;
+  const activeTab = wbMeta?.WBView?.[0]?.activeTab ?? wbMeta?.Views?.[0]?.activeTab;
+  return workbook.SheetNames.map((name, idx) => {
     const sheet = workbook.Sheets[name];
-    return parseSingleSheet(name, sheet);
+    const isActive = typeof activeTab === 'number' && idx === activeTab;
+    return parseSingleSheet(name, sheet, isActive);
   }).filter((s) => s.items.length > 0);
+}
+
+export function pickDefaultImportSheetNames(sheets: ParsedWorkbookSheet[]): string[] {
+  if (sheets.length <= 1) {
+    return sheets.map((s) => s.sheetName);
+  }
+  const activeSheet = sheets.find((s) => s.isActive);
+  if (activeSheet) {
+    return [activeSheet.sheetName];
+  }
+  const focused = sheets.filter(
+    (s) =>
+      /仓库|研学|活动|农耕|物资/.test(s.sheetName) ||
+      (s.items.length > 0 && s.studyItemCount / s.items.length >= 0.4)
+  );
+  if (focused.length > 0 && focused.length < sheets.length) {
+    return focused.map((s) => s.sheetName);
+  }
+  return [sheets[0].sheetName];
 }
 
 export async function parseWarehouseExcelFile(file: File): Promise<ParsedWorkbookSheet[]> {
   const buf = await file.arrayBuffer();
   return parseWorkbookBuffer(buf);
-}
-
-export function isStudyActivityMaterial(item: ParsedWarehouseImportItem): boolean {
-  const hay = `${item.category} ${item.name} ${item.note} ${item.zone}`.toLowerCase();
-  return /研学|活动|农耕|稻田|农具|手工|非遗|拓展|游客|营地|道具|草帽|篮|镰刀|磨|染|苗/.test(
-    hay
-  );
 }
