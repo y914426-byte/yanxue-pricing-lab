@@ -4,3 +4,8 @@ declare module 'write-excel-file/universal' {
   const writeExcelFile: any;
   export default writeExcelFile;
 }
+
+declare module '*?url' {
+  const src: string;
+  export default src;
+}

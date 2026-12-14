@@ -31,6 +31,8 @@ import {
   Map as MapIcon,
   Compass,
   Check,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { compressImageToWebpDataUrl } from '@/lib/image-compress';
 import {
@@ -44,7 +46,7 @@ import type {
   KnowledgeScope,
   PlannerDemandInput,
 } from '@/lib/ai-planner';
-import { parseSchemeFile } from '@/lib/scheme-parser';
+import { parseKnowledgeDocFile } from '@/lib/knowledge-doc-parser';
 
 type MainTab = 'planner' | 'knowledge' | 'history';
 
@@ -137,6 +139,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [knowledgeLoading, setKnowledgeLoading] = useState(true);
   const [knowledgeQuery, setKnowledgeQuery] = useState('');
   const [syncingSchemes, setSyncingSchemes] = useState(false);
+  const [parsingDocFile, setParsingDocFile] = useState(false);
+  const [expandedEntryIds, setExpandedEntryIds] = useState<Record<string, boolean>>({});
 
   // 知识库编辑弹窗
   const [editingEntry, setEditingEntry] = useState<Partial<KnowledgeEntry> | null>(null);
@@ -346,20 +350,14 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     e.target.value = '';
     if (!file) return;
 
+    setParsingDocFile(true);
+    setFeedback(null);
     try {
-      let title = file.name.replace(/\.[^.]+$/, '').slice(0, 100);
-      let rawText = '';
-      if (file.name.toLowerCase().endsWith('.md')) {
-        rawText = await file.text();
-      } else {
-        const parsed = await parseSchemeFile(file);
-        title = parsed.title;
-        rawText = parsed.rawText;
-      }
+      const parsed = await parseKnowledgeDocFile(file);
       setIsNewEntry(true);
       setEditingEntry({
         scope: activeScope,
-        title,
+        title: parsed.title,
         category:
           activeScope === 'park_resource'
             ? '园区实景场地'
@@ -370,14 +368,21 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         capacity: '',
         durationHint: '',
         seasonHint: '',
-        content: rawText.slice(0, 18000),
-        sourceName: `导入文件：${file.name}`,
+        content: parsed.rawText.slice(0, 18000),
+        sourceName: parsed.pageCount
+          ? `导入文件：${file.name}（${parsed.pageCount} 页）`
+          : `导入文件：${file.name}`,
       });
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : '文件解析失败，请使用 .docx / .txt / .md',
+        text:
+          err instanceof Error
+            ? err.message
+            : '文件解析失败，请使用 .pdf / .docx / .txt / .md（最大 30MB）',
       });
+    } finally {
+      setParsingDocFile(false);
     }
   };
 
@@ -1239,12 +1244,22 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     <span>小红书 / 抖音导入</span>
                   </button>
 
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-100 text-stone-700 text-xs font-bold cursor-pointer transition-colors">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>导入文档</span>
+                  <label
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-100 text-stone-700 text-xs font-bold transition-colors ${
+                      parsingDocFile ? 'opacity-60 cursor-wait' : 'cursor-pointer'
+                    }`}
+                    title="支持 .pdf / .docx / .txt / .md，最大 30MB（浏览器本地提取文字）"
+                  >
+                    {parsingDocFile ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>{parsingDocFile ? '正在解析文档…' : '导入 PDF / Word'}</span>
                     <input
                       type="file"
-                      accept=".docx,.txt,.md"
+                      accept=".pdf,.docx,.txt,.md"
+                      disabled={parsingDocFile}
                       onChange={(e) => void handleUploadFileToKnowledge(e)}
                       className="hidden"
                     />
@@ -1465,9 +1480,51 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     )}
                   </div>
 
-                  <p className="text-xs text-stone-600 leading-relaxed whitespace-pre-line">
-                    {entry.content}
-                  </p>
+                  {(() => {
+                    const isLongContent =
+                      entry.content.length > 160 || entry.content.split('\n').length > 4;
+                    const isExpanded = Boolean(expandedEntryIds[entry.id]);
+                    const toggleExpanded = () =>
+                      setExpandedEntryIds((prev) => ({
+                        ...prev,
+                        [entry.id]: !prev[entry.id],
+                      }));
+
+                    return (
+                      <div className="space-y-1.5">
+                        <p
+                          onClick={isLongContent && !isExpanded ? toggleExpanded : undefined}
+                          title={isLongContent && !isExpanded ? '点击展开完整内容' : undefined}
+                          className={`text-xs text-stone-600 leading-relaxed whitespace-pre-line ${
+                            isLongContent && !isExpanded
+                              ? 'line-clamp-3 cursor-pointer hover:text-stone-800 transition-colors'
+                              : ''
+                          }`}
+                        >
+                          {entry.content}
+                        </p>
+                        {isLongContent && (
+                          <button
+                            type="button"
+                            onClick={toggleExpanded}
+                            className="inline-flex items-center gap-1 text-[11px] font-bold text-[#27563c] hover:text-[#183325] transition-colors"
+                          >
+                            {isExpanded ? (
+                              <>
+                                <ChevronUp className="w-3.5 h-3.5" />
+                                <span>收起全文</span>
+                              </>
+                            ) : (
+                              <>
+                                <ChevronDown className="w-3.5 h-3.5" />
+                                <span>展开全文（共 {entry.content.length} 字）</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
                 );
               })
