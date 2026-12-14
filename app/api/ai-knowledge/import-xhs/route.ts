@@ -1,11 +1,46 @@
+import { env } from 'cloudflare:workers';
 import { getDb } from '@/db';
 import { authReply, getGoogleUser, sameOrigin } from '@/lib/google-auth';
 import { checkCalendarUserRole } from '@/lib/calendar-auth';
 import { isAdminGoogleUser } from '@/lib/admin-auth';
+import { callOpenAIJson } from '@/lib/ai/openai';
+import { DEFAULT_AI_ANALYSIS_MODEL, DEFAULT_OPENAI_API_BASE } from '@/lib/scheme-analyzer';
+import {
+  extractNoteFromXhsHtml,
+  formatStructuredCourseContent,
+  isBlockedOrGenericXhsTitle,
+  isBlockedXhsUrl,
+  parseXhsShareInput,
+} from '@/lib/xhs-parser';
 
 export const dynamic = 'force-dynamic';
 
 const ALLOWED_HOST_SUFFIXES = ['xiaohongshu.com', 'xhslink.com'];
+
+const XHS_COURSE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['title', 'author', 'summary', 'activities', 'learningGoals', 'tags', 'rawCopy'],
+  properties: {
+    title: { type: 'string' },
+    author: { type: 'string' },
+    summary: { type: 'string' },
+    activities: { type: 'array', items: { type: 'string' } },
+    learningGoals: { type: 'array', items: { type: 'string' } },
+    tags: { type: 'array', items: { type: 'string' } },
+    rawCopy: { type: 'string' },
+  },
+};
+
+type StructuredCourseResult = {
+  title: string;
+  author: string;
+  summary: string;
+  activities: string[];
+  learningGoals: string[];
+  tags: string[];
+  rawCopy: string;
+};
 
 function isAllowedXhsHost(urlStr: string): boolean {
   try {
@@ -15,115 +50,6 @@ function isAllowedXhsHost(urlStr: string): boolean {
     return ALLOWED_HOST_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`));
   } catch {
     return false;
-  }
-}
-
-function extractUrlAndShareHint(rawInput: string): { url: string | null; shareHint: string } {
-  const urlMatch = rawInput.match(/https?:\/\/[^\s"'<>，。；！？]+/i);
-  const url = urlMatch ? urlMatch[0].replace(/[),.]+$/, '') : null;
-
-  // 提取小红书分享口令里的文字描述（去掉 URL 和常见复制尾巴）
-  const hint = rawInput
-    .replace(/https?:\/\/[^\s]+/gi, '')
-    .replace(/复制后打开【?小红书】?查看笔记！?/g, '')
-    .replace(/小红书App/gi, '')
-    .replace(/^[0-9\s]+/, '')
-    .replace(/[😆🎉🌟🔥💡👉]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  return { url, shareHint: hint.slice(0, 200) };
-}
-
-function decodeHtmlEntities(str: string): string {
-  return str
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, ' ');
-}
-
-function extractMetaTag(html: string, nameOrProp: string): string {
-  const re1 = new RegExp(
-    `<meta[^>]+(?:name|property)=["']${nameOrProp}["'][^>]+content=["']([^"']*)["']`,
-    'i'
-  );
-  const re2 = new RegExp(
-    `<meta[^>]+content=["']([^"']*)["'][^>]+(?:name|property)=["']${nameOrProp}["']`,
-    'i'
-  );
-  const m = html.match(re1) || html.match(re2);
-  return m?.[1] ? decodeHtmlEntities(m[1]).trim() : '';
-}
-
-function isBlockedOrGenericTitle(title: string): boolean {
-  const t = title.trim();
-  if (!t) return true;
-  const blocked = [
-    '安全验证',
-    '小红书 - 你的生活指南',
-    '小红书 - 标记我的生活',
-    '登录',
-    '访问受限',
-    '验证码',
-    '404',
-  ];
-  return blocked.some((b) => t === b || t.includes('安全验证') || t.includes('请完成验证'));
-}
-
-function extractFromInitialState(html: string): {
-  title: string;
-  desc: string;
-  author: string;
-  tags: string[];
-} | null {
-  const marker = 'window.__INITIAL_STATE__=';
-  const idx = html.indexOf(marker);
-  if (idx === -1) return null;
-
-  const after = html.slice(idx + marker.length);
-  const endIdx = after.indexOf('</script>');
-  if (endIdx === -1) return null;
-
-  const jsonCandidate = after
-    .slice(0, endIdx)
-    .trim()
-    .replace(/;$/, '')
-    .replace(/\bundefined\b/g, 'null');
-
-  try {
-    const parsed = JSON.parse(jsonCandidate) as Record<string, unknown>;
-    const noteModule = parsed?.note as Record<string, unknown> | undefined;
-    const detailMap = noteModule?.noteDetailMap as Record<string, unknown> | undefined;
-    if (!detailMap || typeof detailMap !== 'object') return null;
-
-    for (const key of Object.keys(detailMap)) {
-      const entry = detailMap[key] as Record<string, unknown> | undefined;
-      const note = entry?.note as Record<string, unknown> | undefined;
-      if (!note) continue;
-
-      const title = typeof note.title === 'string' ? note.title.trim() : '';
-      const desc = typeof note.desc === 'string' ? note.desc.trim() : '';
-      const userObj = note.user as Record<string, unknown> | undefined;
-      const author = typeof userObj?.nickname === 'string' ? userObj.nickname.trim() : '';
-      const rawTags = Array.isArray(note.tagList) ? note.tagList : [];
-      const tags = rawTags
-        .map((t) =>
-          t && typeof t === 'object' && typeof (t as Record<string, unknown>).name === 'string'
-            ? String((t as Record<string, unknown>).name).trim()
-            : ''
-        )
-        .filter(Boolean);
-
-      if (title || desc) {
-        return { title, desc, author, tags };
-      }
-    }
-    return null;
-  } catch {
-    return null;
   }
 }
 
@@ -147,6 +73,104 @@ async function readUpTo1MB(res: Response): Promise<string> {
   return out + decoder.decode();
 }
 
+function getAiConfig(): { apiKey: string; baseUrl: string; model: string } {
+  const envObj = env as unknown as Record<string, unknown>;
+  const apiKey = typeof envObj.OPENAI_API_KEY === 'string' ? envObj.OPENAI_API_KEY.trim() : '';
+  const baseUrl =
+    typeof envObj.OPENAI_API_BASE === 'string' && envObj.OPENAI_API_BASE.trim()
+      ? envObj.OPENAI_API_BASE.trim()
+      : DEFAULT_OPENAI_API_BASE;
+  const model =
+    typeof envObj.AI_ANALYSIS_MODEL === 'string' && envObj.AI_ANALYSIS_MODEL.trim()
+      ? envObj.AI_ANALYSIS_MODEL.trim()
+      : DEFAULT_AI_ANALYSIS_MODEL;
+  return { apiKey, baseUrl, model };
+}
+
+function sanitizeStructuredCourse(raw: unknown): StructuredCourseResult {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const toStrArray = (v: unknown, maxItems = 10) =>
+    Array.isArray(v)
+      ? v
+          .map((item) => (typeof item === 'string' ? item.trim() : ''))
+          .filter(Boolean)
+          .slice(0, maxItems)
+      : [];
+
+  return {
+    title: typeof r.title === 'string' ? r.title.trim().slice(0, 100) : '',
+    author: typeof r.author === 'string' ? r.author.trim().slice(0, 40) : '',
+    summary: typeof r.summary === 'string' ? r.summary.trim().slice(0, 400) : '',
+    activities: toStrArray(r.activities, 12),
+    learningGoals: toStrArray(r.learningGoals, 10),
+    tags: toStrArray(r.tags, 8),
+    rawCopy: typeof r.rawCopy === 'string' ? r.rawCopy.trim().slice(0, 12000) : '',
+  };
+}
+
+async function structureXhsContentWithAi(params: {
+  rawText?: string;
+  titleHint?: string;
+  authorHint?: string;
+  imageDataUrl?: string;
+}): Promise<StructuredCourseResult | null> {
+  const { apiKey, baseUrl, model } = getAiConfig();
+  if (!apiKey) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 35000);
+
+  try {
+    const isVision = Boolean(params.imageDataUrl);
+    const systemPrompt = isVision
+      ? `你是“研学活动课程提炼助手”。请完整识别这张小红书笔记截图中的文字内容，并提炼成可直接参考的研学课程信息。
+要求：
+1. title：提取截图里的真实笔记标题（不要输出“小红书”等泛称）。
+2. author：提取作者/机构昵称（若图中可见）。
+3. summary：用 1-2 句话概括该研学/亲子活动的核心主题与吸引点。
+4. activities：按流程顺序提炼其中的核心活动环节、动手内容或体验步骤（每条简洁具体）。
+5. learningGoals：提炼其中提到的能力培养、知识科普或研学收获（如野外生存、动手实践、科学探索、团队协作等）。
+6. tags：提炼 3-6 个适合检索的关键词标签。
+7. rawCopy：忠实还原截图里的笔记原文段落，不要遗漏重要信息。
+严格只输出符合 Schema 的 JSON。`
+      : `你是“研学活动课程提炼助手”。请根据提供的小红书笔记正文，提炼其中的课程情况与活动流程。
+要求：
+1. title：若提供文本中已有标题请准确提取，否则结合参考标题提炼。
+2. author：提取作者/机构名称（若能识别）。
+3. summary：用 1-2 句话概括活动主题与核心玩法亮点。
+4. activities：按顺序列出核心体验环节、课程流程或动手制作内容（严格基于原文，不要凭空编造）。
+5. learningGoals：提炼能力培养、知识科普或教育收获要点。
+6. tags：提炼 3-6 个研学关键词标签。
+7. rawCopy：保留完整清晰的原文文案内容。
+严格只输出符合 Schema 的 JSON。`;
+
+    const userParts: string[] = [];
+    if (params.titleHint) userParts.push(`参考标题：${params.titleHint}`);
+    if (params.authorHint) userParts.push(`参考作者：${params.authorHint}`);
+    if (params.rawText) userParts.push(`笔记原文：\n${params.rawText.slice(0, 12000)}`);
+    if (isVision && userParts.length === 0) {
+      userParts.push('请完整识别截图中的小红书笔记标题、作者、原文文案与课程环节。');
+    }
+
+    const res = await callOpenAIJson({
+      apiKey,
+      baseUrl,
+      model,
+      systemPrompt,
+      userText: userParts.join('\n\n'),
+      imageDataUrls: params.imageDataUrl ? [params.imageDataUrl] : undefined,
+      responseSchema: XHS_COURSE_SCHEMA,
+      responseName: 'xhs_course_extract',
+      maxOutputTokens: 2500,
+      signal: controller.signal,
+    });
+
+    return sanitizeStructuredCourse(res);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function POST(request: Request) {
   if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
 
@@ -167,123 +191,292 @@ export async function POST(request: Request) {
     }
 
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-    const rawInput = typeof body?.input === 'string' ? body.input.trim() : '';
-    if (!rawInput) {
-      return authReply({ error: '请粘贴小红书链接或小红书分享文案' }, 400);
+    if (!body) {
+      return authReply({ error: '请求格式无效' }, 400);
     }
 
-    const { url, shareHint } = extractUrlAndShareHint(rawInput);
-    if (!url) {
+    const action = typeof body.action === 'string' ? body.action : 'parse_url';
+
+    // 分支 1：截图 AI 识图提炼课程
+    if (action === 'parse_screenshot') {
+      const imageDataUrl = typeof body.imageDataUrl === 'string' ? body.imageDataUrl.trim() : '';
+      if (!imageDataUrl.startsWith('data:image/')) {
+        return authReply({ error: '请上传或粘贴有效的小红书笔记截图图片' }, 400);
+      }
+      if (imageDataUrl.length > 1_600_000) {
+        return authReply({ error: '截图文件过大，请裁剪后重试' }, 400);
+      }
+
+      const rawHintInput = typeof body.input === 'string' ? body.input.trim() : '';
+      const hintParsed = rawHintInput ? parseXhsShareInput(rawHintInput) : null;
+      const sourceUrl = hintParsed?.url && isAllowedXhsHost(hintParsed.url) ? hintParsed.url : '';
+
+      try {
+        const aiResult = await structureXhsContentWithAi({
+          imageDataUrl,
+          titleHint: hintParsed?.shareTitle,
+          authorHint: hintParsed?.shareAuthor,
+        });
+        if (!aiResult || (!aiResult.rawCopy && aiResult.activities.length === 0 && !aiResult.summary)) {
+          return authReply(
+            { error: '未能从截图中识别出课程文字，请上传清晰的小红书正文截图，或直接复制正文粘贴到下方提炼。' },
+            422
+          );
+        }
+
+        const title =
+          (!isBlockedOrGenericXhsTitle(aiResult.title) ? aiResult.title : '') ||
+          hintParsed?.shareTitle ||
+          '小红书研学课程笔记';
+        const author = aiResult.author || hintParsed?.shareAuthor || '';
+        const content = formatStructuredCourseContent({
+          author,
+          summary: aiResult.summary,
+          activities: aiResult.activities,
+          learningGoals: aiResult.learningGoals,
+          rawCopy: aiResult.rawCopy,
+          sourceUrl,
+        });
+        const tags = Array.from(new Set(['小红书', '外部灵感', ...aiResult.tags])).join(',');
+
+        return authReply({
+          ok: true,
+          fetched: true,
+          notice: '已通过 AI 识图提取截图中的笔记原文与课程环节，请核对后存入「外部学习库」。',
+          draft: {
+            scope: 'external_reference' as const,
+            title,
+            category: '小红书研学灵感',
+            tags,
+            capacity: '',
+            durationHint: '',
+            seasonHint: '',
+            content,
+            sourceName: author
+              ? `小红书 @${author}${sourceUrl ? `｜${sourceUrl}` : ''}`
+              : sourceUrl
+              ? `小红书截图识图｜${sourceUrl}`
+              : '小红书截图识图导入',
+            sourceUrl,
+          },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        return authReply(
+          {
+            error:
+              msg.includes('OPENAI_API_KEY')
+                ? '当前环境未配置 AI 密钥，暂不支持截图识图，请直接复制小红书正文粘贴到下方表单。'
+                : '当前 AI 模型暂不支持图片识别或识别超时，请直接选中笔记文字（Ctrl+C）粘贴到下方正文框后点击「AI 提炼课程结构」。',
+          },
+          422
+        );
+      }
+    }
+
+    // 分支 2：对用户粘贴的正文文案执行 AI 课程结构提炼
+    if (action === 'refine_text') {
+      const rawText = typeof body.rawText === 'string' ? body.rawText.trim() : '';
+      if (!rawText) {
+        return authReply({ error: '请先在正文框粘贴小红书笔记内容后再提炼' }, 400);
+      }
+      const titleHint = typeof body.title === 'string' ? body.title.trim() : '';
+      const authorHint = typeof body.author === 'string' ? body.author.trim() : '';
+      const sourceUrl = typeof body.sourceUrl === 'string' ? body.sourceUrl.trim() : '';
+
+      const aiResult = await structureXhsContentWithAi({
+        rawText,
+        titleHint: isBlockedOrGenericXhsTitle(titleHint) ? '' : titleHint,
+        authorHint,
+      });
+
+      if (!aiResult) {
+        return authReply(
+          { error: '当前未配置 AI 提炼密钥，已为您保留原文内容，可直接编辑保存。' },
+          422
+        );
+      }
+
+      const finalTitle =
+        (!isBlockedOrGenericXhsTitle(aiResult.title) ? aiResult.title : '') ||
+        (!isBlockedOrGenericXhsTitle(titleHint) ? titleHint : '') ||
+        '小红书研学课程笔记';
+      const author = aiResult.author || authorHint;
+      const content = formatStructuredCourseContent({
+        author,
+        summary: aiResult.summary,
+        activities: aiResult.activities,
+        learningGoals: aiResult.learningGoals,
+        rawCopy: aiResult.rawCopy || rawText,
+        sourceUrl,
+      });
+      const tags = Array.from(new Set(['小红书', '外部灵感', ...aiResult.tags])).join(',');
+
+      return authReply({
+        ok: true,
+        fetched: true,
+        notice: '已自动提炼笔记中的课程亮点、环节流程与研学收获，请核对后保存。',
+        draft: {
+          scope: 'external_reference' as const,
+          title: finalTitle,
+          category: '小红书研学灵感',
+          tags,
+          capacity: '',
+          durationHint: '',
+          seasonHint: '',
+          content,
+          sourceName: author
+            ? `小红书 @${author}${sourceUrl ? `｜${sourceUrl}` : ''}`
+            : sourceUrl
+            ? `小红书导入｜${sourceUrl}`
+            : '小红书导入',
+          sourceUrl,
+        },
+      });
+    }
+
+    // 分支 3：链接 / 分享口令解析（支持同时附带粘贴正文）
+    const rawInput = typeof body.input === 'string' ? body.input.trim() : '';
+    if (!rawInput) {
+      return authReply({ error: '请粘贴小红书链接、分享口令或笔记正文' }, 400);
+    }
+
+    const { url, shareTitle, shareAuthor, pastedBody } = parseXhsShareInput(rawInput);
+    if (!url && !pastedBody) {
       return authReply({ error: '未识别到有效的小红书链接（需包含 http:// 或 https://）' }, 400);
     }
 
-    if (!isAllowedXhsHost(url)) {
+    if (url && !isAllowedXhsHost(url)) {
       return authReply(
         { error: '仅支持小红书域名链接（xiaohongshu.com 或 xhslink.com）' },
         400
       );
     }
 
-    let finalUrl = url;
+    let finalUrl = url || '';
     let extractedTitle = '';
     let extractedDesc = '';
     let extractedAuthor = '';
     let extractedTags: string[] = [];
     let fetched = false;
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+    if (url) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
 
-    try {
-      const res = await fetch(url, {
-        method: 'GET',
-        redirect: 'follow',
-        signal: controller.signal,
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'zh-CN,zh;q=0.9',
-        },
-      });
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: controller.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9',
+          },
+        });
 
-      if (res.url && isAllowedXhsHost(res.url)) {
-        finalUrl = res.url;
-      }
+        if (res.url && isAllowedXhsHost(res.url) && !isBlockedXhsUrl(res.url)) {
+          finalUrl = res.url;
+        }
 
-      if (res.ok) {
-        const html = await readUpTo1MB(res);
-        const stateData = extractFromInitialState(html);
-        if (stateData && !isBlockedOrGenericTitle(stateData.title || stateData.desc)) {
-          extractedTitle = stateData.title;
-          extractedDesc = stateData.desc;
-          extractedAuthor = stateData.author;
-          extractedTags = stateData.tags;
-          fetched = Boolean(extractedDesc || extractedTitle);
-        } else {
-          const ogTitle = extractMetaTag(html, 'og:title');
-          const ogDesc =
-            extractMetaTag(html, 'description') || extractMetaTag(html, 'og:description');
-          const tagTitleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-          const rawHtmlTitle = tagTitleMatch?.[1]
-            ? decodeHtmlEntities(tagTitleMatch[1]).replace(/\s*-\s*小红书\s*$/, '').trim()
-            : '';
-
-          const candidateTitle = !isBlockedOrGenericTitle(ogTitle)
-            ? ogTitle.replace(/\s*-\s*小红书\s*$/, '').trim()
-            : !isBlockedOrGenericTitle(rawHtmlTitle)
-            ? rawHtmlTitle
-            : '';
-
-          if (candidateTitle || (ogDesc && !isBlockedOrGenericTitle(ogDesc))) {
-            extractedTitle = candidateTitle;
-            extractedDesc = ogDesc;
+        if (res.ok && !isBlockedXhsUrl(res.url || url)) {
+          const html = await readUpTo1MB(res);
+          const noteData = extractNoteFromXhsHtml(html);
+          if (noteData) {
+            extractedTitle = noteData.title;
+            extractedDesc = noteData.desc;
+            extractedAuthor = noteData.author;
+            extractedTags = noteData.tags;
             fetched = Boolean(extractedDesc);
           }
         }
+      } catch {
+        fetched = false;
+      } finally {
+        clearTimeout(timer);
       }
-    } catch {
-      // 网络超时或被目标站点限制时自动降级，保留分享文案与链接
-      fetched = false;
-    } finally {
-      clearTimeout(timer);
     }
 
-    const fallbackTitle = shareHint
-      ? shareHint.replace(/[【】]/g, '').slice(0, 60)
-      : '小红书研学灵感笔记';
-    const finalTitle = (extractedTitle || fallbackTitle).slice(0, 100);
+    const effectiveBody = extractedDesc || pastedBody;
+    const effectiveTitle =
+      (!isBlockedOrGenericXhsTitle(extractedTitle) ? extractedTitle : '') ||
+      shareTitle ||
+      '小红书研学灵感笔记';
+    const effectiveAuthor = extractedAuthor || shareAuthor;
 
-    const contentParts: string[] = [];
-    if (extractedDesc) {
-      contentParts.push(extractedDesc);
-    } else if (shareHint) {
-      contentParts.push(`分享摘要：${shareHint}`);
+    let finalTitle = effectiveTitle.slice(0, 100);
+    let finalContent = '';
+    let finalTags = Array.from(new Set(['小红书', '外部灵感', ...extractedTags.slice(0, 6)]));
+
+    if (effectiveBody) {
+      // 有正文（抓取成功或用户连同正文一起粘贴）时，尝试 AI 自动提炼课程结构
+      try {
+        const aiResult = await structureXhsContentWithAi({
+          rawText: effectiveBody,
+          titleHint: effectiveTitle,
+          authorHint: effectiveAuthor,
+        });
+        if (aiResult && (aiResult.activities.length > 0 || aiResult.summary)) {
+          if (!isBlockedOrGenericXhsTitle(aiResult.title)) {
+            finalTitle = aiResult.title;
+          }
+          finalContent = formatStructuredCourseContent({
+            author: aiResult.author || effectiveAuthor,
+            summary: aiResult.summary,
+            activities: aiResult.activities,
+            learningGoals: aiResult.learningGoals,
+            rawCopy: aiResult.rawCopy || effectiveBody,
+            sourceUrl: finalUrl,
+          });
+          finalTags = Array.from(new Set([...finalTags, ...aiResult.tags]));
+          fetched = true;
+        }
+      } catch {
+        // AI 提炼失败时降级保留完整正文
+      }
+
+      if (!finalContent) {
+        finalContent = formatStructuredCourseContent({
+          author: effectiveAuthor,
+          rawCopy: effectiveBody,
+          sourceUrl: finalUrl,
+        });
+        fetched = true;
+      }
+    } else {
+      finalContent = [
+        shareTitle ? `分享标题：${shareTitle}` : '',
+        effectiveAuthor ? `作者/机构：${effectiveAuthor}` : '',
+        '【笔记正文待补充】',
+        '提示：小红书网页端开启了登录/反爬访问限制，外部服务器无法直接读取正文。您可在上方「上传或 Ctrl+V 粘贴截图」由 AI 自动识图提取课程，或直接把笔记正文粘贴到此处后点击「AI 提炼课程结构」。',
+        finalUrl ? `\n原小红书链接：${finalUrl}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
     }
-    contentParts.push(`\n原小红书链接：${finalUrl}`);
-
-    const tags = Array.from(
-      new Set(['小红书', '外部灵感', ...extractedTags.slice(0, 6)])
-    ).join(',');
 
     return authReply({
       ok: true,
       fetched,
       notice: fetched
-        ? '已成功解析小红书笔记内容，请确认后存入「外部学习库」。'
-        : '该小红书笔记开启了访问限制，已自动提取链接与分享标题，请在下方补充粘贴笔记正文后一键保存。',
+        ? '已成功解析笔记文案与课程结构，请核对后存入「外部学习库」。'
+        : '已准确提取笔记标题与作者，但该小红书链接需登录后才可查看正文。您可以直接上传/粘贴笔记截图（Ctrl+V）AI 识图，或把原文粘贴到下方正文框后点击「AI 提炼课程结构」。',
       draft: {
         scope: 'external_reference' as const,
         title: finalTitle,
         category: '小红书研学灵感',
-        tags,
+        tags: finalTags.join(','),
         capacity: '',
         durationHint: '',
         seasonHint: '',
-        content: contentParts.join('\n').trim(),
-        sourceName: extractedAuthor
-          ? `小红书 @${extractedAuthor}｜${finalUrl}`
-          : `小红书导入｜${finalUrl}`,
+        content: finalContent.trim(),
+        sourceName: effectiveAuthor
+          ? `小红书 @${effectiveAuthor}${finalUrl ? `｜${finalUrl}` : ''}`
+          : finalUrl
+          ? `小红书导入｜${finalUrl}`
+          : '小红书导入',
         sourceUrl: finalUrl,
       },
     });

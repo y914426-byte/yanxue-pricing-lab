@@ -175,6 +175,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [socialPlatform, setSocialPlatform] = useState<SocialPlatform>('xiaohongshu');
   const [socialInput, setSocialInput] = useState('');
   const [socialParsing, setSocialParsing] = useState(false);
+  const [socialScreenshotParsing, setSocialScreenshotParsing] = useState(false);
+  const [socialRefining, setSocialRefining] = useState(false);
   const [socialNotice, setSocialNotice] = useState<{ type: 'info' | 'warn' | 'error'; text: string } | null>(null);
   const [socialDraft, setSocialDraft] = useState<{
     title: string;
@@ -571,6 +573,127 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       setSocialNotice({ type: 'error', text: '网络请求失败，请稍后重试' });
     } finally {
       setSocialParsing(false);
+    }
+  };
+
+  const handleXhsScreenshotFile = async (file: File) => {
+    setSocialScreenshotParsing(true);
+    setSocialNotice(null);
+    try {
+      const imageDataUrl = await compressImageToWebpDataUrl(file, 1440, 0.85);
+      const res = await fetch('/api/ai-knowledge/import-xhs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'parse_screenshot',
+          imageDataUrl,
+          input: socialInput,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        notice?: string;
+        draft?: {
+          title: string;
+          category?: string;
+          tags: string;
+          content: string;
+          sourceName: string;
+          sourceUrl?: string;
+        };
+        error?: string;
+      };
+      if (!res.ok || !data.draft) {
+        setSocialNotice({
+          type: 'warn',
+          text: data.error || '截图识别失败，请直接复制笔记正文到下方提炼',
+        });
+        return;
+      }
+      setSocialDraft({
+        title: data.draft.title,
+        category: data.draft.category || '小红书研学灵感',
+        tags: data.draft.tags,
+        content: data.draft.content,
+        sourceName: data.draft.sourceName,
+        sourceUrl: data.draft.sourceUrl,
+      });
+      setSocialNotice({
+        type: 'info',
+        text: data.notice || '已通过 AI 识图提取截图课程内容，请核对后保存。',
+      });
+    } catch (err) {
+      setSocialNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : '读取截图失败，请重试',
+      });
+    } finally {
+      setSocialScreenshotParsing(false);
+    }
+  };
+
+  const handleXhsModalPaste = (e: React.ClipboardEvent) => {
+    if (socialPlatform !== 'xiaohongshu') return;
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgItem = items.find((it) => it.type.startsWith('image/'));
+    if (!imgItem) return;
+    const file = imgItem.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    void handleXhsScreenshotFile(file);
+  };
+
+  const handleRefineSocialDraft = async () => {
+    if (!socialDraft || !socialDraft.content.trim()) return;
+    setSocialRefining(true);
+    setSocialNotice(null);
+    try {
+      const res = await fetch('/api/ai-knowledge/import-xhs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'refine_text',
+          rawText: socialDraft.content,
+          title: socialDraft.title,
+          sourceUrl: socialDraft.sourceUrl || '',
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        notice?: string;
+        draft?: {
+          title: string;
+          category?: string;
+          tags: string;
+          content: string;
+          sourceName: string;
+          sourceUrl?: string;
+        };
+        error?: string;
+      };
+      if (!res.ok || !data.draft) {
+        setSocialNotice({
+          type: 'warn',
+          text: data.error || '提炼课程结构失败，可继续直接编辑保存',
+        });
+        return;
+      }
+      setSocialDraft({
+        title: data.draft.title,
+        category: data.draft.category || socialDraft.category,
+        tags: data.draft.tags,
+        content: data.draft.content,
+        sourceName: data.draft.sourceName,
+        sourceUrl: data.draft.sourceUrl || socialDraft.sourceUrl,
+      });
+      setSocialNotice({
+        type: 'info',
+        text: data.notice || '已提炼课程亮点、活动环节与研学收获，请核对后保存。',
+      });
+    } catch {
+      setSocialNotice({ type: 'error', text: 'AI 提炼请求失败，请稍后重试' });
+    } finally {
+      setSocialRefining(false);
     }
   };
 
@@ -1825,7 +1948,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       {/* ==================== 社媒链接一键导入弹窗（小红书 / 抖音 -> 外部学习库） ==================== */}
       {showSocialModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-xs">
-          <div className="w-full max-w-lg bg-white rounded-2xl border border-stone-200 shadow-2xl overflow-hidden">
+          <div
+            onPaste={handleXhsModalPaste}
+            className="w-full max-w-xl bg-white rounded-2xl border border-stone-200 shadow-2xl overflow-hidden"
+          >
             <div
               className={`px-5 py-4 border-b border-stone-100 flex items-center justify-between ${
                 socialPlatform === 'douyin' ? 'bg-stone-900 text-white' : 'bg-[#fff5f6]'
@@ -1886,28 +2012,28 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
             </div>
 
             <div className="p-5 space-y-4 text-xs max-h-[80vh] overflow-y-auto">
-              {/* 步骤 1：粘贴链接或口令 */}
+              {/* 步骤 1：粘贴链接、口令或直接附带笔记正文 */}
               <form onSubmit={handleParseSocial} className="space-y-2.5">
                 <label className="block font-bold text-stone-700">
-                  第 1 步：粘贴{socialPlatform === 'douyin' ? '抖音' : '小红书'}链接或 App 分享口令（自动识别平台）
+                  第 1 步：粘贴{socialPlatform === 'douyin' ? '抖音' : '小红书'}链接、分享口令（可连同正文一起粘贴）
                 </label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
+                <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-start">
+                  <textarea
+                    rows={3}
                     required
                     value={socialInput}
                     onChange={(e) => handleSocialInputChange(e.target.value)}
                     placeholder={
                       socialPlatform === 'douyin'
-                        ? '如：https://v.douyin.com/... 或整段抖音分享口令'
-                        : '如：https://www.xiaohongshu.com/explore/... 或 http://xhslink.com/...'
+                        ? '粘贴 https://v.douyin.com/... 或整段抖音分享口令'
+                        : '粘贴小红书链接 / 分享口令；若小红书网页已打开，也可直接把正文一起粘贴到这里'
                     }
                     className="flex-1 px-3 py-2 rounded-xl border border-stone-200 focus:outline-none focus:border-[#183325]"
                   />
                   <button
                     type="submit"
-                    disabled={socialParsing}
-                    className={`px-4 py-2 rounded-xl text-white font-bold whitespace-nowrap disabled:opacity-50 ${
+                    disabled={socialParsing || socialScreenshotParsing}
+                    className={`px-4 py-2.5 rounded-xl text-white font-bold whitespace-nowrap disabled:opacity-50 ${
                       socialPlatform === 'douyin'
                         ? 'bg-stone-900 hover:bg-black'
                         : 'bg-[#ff2442] hover:bg-[#e01e3a]'
@@ -1917,6 +2043,33 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   </button>
                 </div>
               </form>
+
+              {socialPlatform === 'xiaohongshu' && (
+                <div className="p-2.5 rounded-xl bg-rose-50/70 border border-rose-200/80 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-rose-950 font-medium">
+                    小红书防爬无法直抓正文时：可直接 <strong>Ctrl+V 粘贴截图</strong> 或上传笔记截图，AI 自动识图提炼课程
+                  </span>
+                  <label
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-rose-100/60 border border-rose-300 text-[#ff2442] text-[11px] font-bold transition-colors ${
+                      socialScreenshotParsing ? 'opacity-60 cursor-wait' : 'cursor-pointer'
+                    }`}
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{socialScreenshotParsing ? 'AI 识图中…' : '上传截图识图'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      disabled={socialScreenshotParsing}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (f) void handleXhsScreenshotFile(f);
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+              )}
 
               {socialNotice && (
                 <div
@@ -1964,13 +2117,26 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   </div>
 
                   <div>
-                    <label className="block font-bold text-stone-600 mb-1">活动流程与灵感正文 *</label>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="font-bold text-stone-600">活动流程与灵感正文 *</label>
+                      {socialPlatform === 'xiaohongshu' && (
+                        <button
+                          type="button"
+                          disabled={socialRefining || !socialDraft.content.trim()}
+                          onClick={() => void handleRefineSocialDraft()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 text-[11px] font-bold disabled:opacity-50 transition-colors"
+                        >
+                          <Sparkles className={`w-3 h-3 ${socialRefining ? 'animate-spin' : ''}`} />
+                          <span>{socialRefining ? '正在提炼…' : 'AI 提炼课程结构'}</span>
+                        </button>
+                      )}
+                    </div>
                     <textarea
-                      rows={6}
+                      rows={7}
                       required
                       value={socialDraft.content}
                       onChange={(e) => setSocialDraft({ ...socialDraft, content: e.target.value })}
-                      placeholder="可在此补充或编辑视频/笔记里的活动玩法细节、物料清单等…"
+                      placeholder="若链接被小红书限制访问，可直接全选复制笔记正文粘贴到这里，再点击右上角「AI 提炼课程结构」…"
                       className="w-full px-3 py-2 rounded-xl border border-stone-200"
                     />
                   </div>
