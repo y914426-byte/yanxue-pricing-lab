@@ -8,6 +8,7 @@ import {
   generateLandingStudyPlan,
   type PlannerDemandInput,
 } from '@/lib/ai-planner';
+import { extractDemandFieldsFromText } from '@/lib/demand-auto-extract';
 import type { OfficialStudyPlan } from '@/lib/official-doc-export';
 
 export const dynamic = 'force-dynamic';
@@ -147,19 +148,51 @@ export async function POST(request: Request) {
     }
 
     // 动作2：根据突发需求生成可落地的研学方案
-    const prompt = String(body.prompt || '').trim();
+    const strField = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+    const prompt = strField(body.prompt);
     if (!prompt) {
       return authReply({ error: '请描述您的研学主题或突发需求' }, 400);
     }
 
+    const extracted = extractDemandFieldsFromText(prompt);
+    const rawPeople = Number(body.peopleCount);
+    const rawDuration = Number(body.durationHours);
+
     const demand: PlannerDemandInput = {
       prompt: prompt.slice(0, 2000),
-      audience: String(body.audience || '小学中高年级 / 亲子家庭').trim().slice(0, 80),
-      peopleCount: Math.max(1, Math.min(2000, Number(body.peopleCount) || 40)),
-      durationHours: Math.max(1, Math.min(72, Number(body.durationHours) || 3.5)),
-      startTime: String(body.startTime || '09:00').trim().slice(0, 10),
-      seasonOrDate: String(body.seasonOrDate || '近期').trim().slice(0, 60),
-      specialConstraints: String(body.specialConstraints || '').trim().slice(0, 300),
+      audience: (
+        strField(body.audience) ||
+        extracted.audience ||
+        '小学中高年级 / 亲子家庭'
+      ).slice(0, 80),
+      peopleCount: Math.max(
+        1,
+        Math.min(2000, (Number.isFinite(rawPeople) && rawPeople > 0 ? rawPeople : extracted.peopleCount) || 40)
+      ),
+      durationHours: Math.max(
+        1,
+        Math.min(
+          72,
+          (Number.isFinite(rawDuration) && rawDuration > 0
+            ? rawDuration
+            : extracted.durationHours) || 3.5
+        )
+      ),
+      startTime: (
+        strField(body.startTime) ||
+        extracted.startTime ||
+        '09:00'
+      ).slice(0, 10),
+      seasonOrDate: (
+        strField(body.seasonOrDate) ||
+        extracted.seasonOrDate ||
+        '近期'
+      ).slice(0, 60),
+      specialConstraints: (
+        strField(body.specialConstraints) ||
+        extracted.specialConstraints ||
+        ''
+      ).slice(0, 300),
       useExternalReference: body.useExternalReference !== false,
     };
 

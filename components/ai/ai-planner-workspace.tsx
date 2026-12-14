@@ -47,8 +47,31 @@ import type {
   PlannerDemandInput,
 } from '@/lib/ai-planner';
 import { parseKnowledgeDocFile } from '@/lib/knowledge-doc-parser';
+import { extractDemandFieldsFromText } from '@/lib/demand-auto-extract';
 
 type MainTab = 'planner' | 'knowledge' | 'history';
+
+type DemandFormState = {
+  prompt: string;
+  audience: string;
+  peopleCount: string;
+  durationHours: string;
+  startTime: string;
+  seasonOrDate: string;
+  specialConstraints: string;
+  useExternalReference: boolean;
+};
+
+const EMPTY_DEMAND_FORM: DemandFormState = {
+  prompt: '',
+  audience: '',
+  peopleCount: '',
+  durationHours: '',
+  startTime: '',
+  seasonOrDate: '',
+  specialConstraints: '',
+  useExternalReference: true,
+};
 
 type SavedPlanRecord = {
   id: string;
@@ -176,17 +199,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [mapSaving, setMapSaving] = useState(false);
   const [mapNotice, setMapNotice] = useState<{ type: 'info' | 'warn' | 'error'; text: string } | null>(null);
 
-  // AI 突发需求表单
-  const [demand, setDemand] = useState<PlannerDemandInput>({
-    prompt: '临时接待一批 45 名小学四年级学生，想在秋季开展半天 3.5 小时的水稻丰收观察与非遗米食手作研学',
-    audience: '小学四年级学生',
-    peopleCount: 45,
-    durationHours: 3.5,
-    startTime: '09:00',
-    seasonOrDate: '秋季 10 月',
-    specialConstraints: '需准备雨天室内备选方案，确保割稻器具安全',
-    useExternalReference: true,
-  });
+  // AI 突发需求表单（默认保持空白待输入，支持粘贴文本自动识别填充）
+  const [demand, setDemand] = useState<DemandFormState>(EMPTY_DEMAND_FORM);
+  const [manualFields, setManualFields] = useState<Record<string, boolean>>({});
+  const [autoMatchedLabels, setAutoMatchedLabels] = useState<string[]>([]);
   const [generating, setGenerating] = useState(false);
   const [currentPlan, setCurrentPlan] = useState<OfficialStudyPlan | null>(null);
   const [previewMode, setPreviewMode] = useState<'structured' | 'official'>('structured');
@@ -257,15 +273,81 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     void loadParkMap();
   }, [loadKnowledge, loadPlannerHistory, loadParkMap]);
 
+  const applyAutoExtractFromPrompt = (
+    nextPrompt: string,
+    overrideManual?: Record<string, boolean>
+  ) => {
+    const manual = overrideManual ?? manualFields;
+    if (!nextPrompt.trim()) {
+      setDemand((prev) => ({
+        ...EMPTY_DEMAND_FORM,
+        useExternalReference: prev.useExternalReference,
+      }));
+      setManualFields({});
+      setAutoMatchedLabels([]);
+      return;
+    }
+
+    const extracted = extractDemandFieldsFromText(nextPrompt);
+    const labels: string[] = [];
+    if (extracted.audience) labels.push('受众群体');
+    if (extracted.peopleCount !== undefined) labels.push('参与人数');
+    if (extracted.durationHours !== undefined) labels.push('活动时长');
+    if (extracted.startTime) labels.push('开始时间');
+    if (extracted.seasonOrDate) labels.push('季节/日期');
+    if (extracted.specialConstraints) labels.push('特殊要求');
+    setAutoMatchedLabels(labels);
+
+    setDemand((prev) => ({
+      ...prev,
+      prompt: nextPrompt,
+      audience: manual.audience ? prev.audience : (extracted.audience ?? ''),
+      peopleCount: manual.peopleCount
+        ? prev.peopleCount
+        : extracted.peopleCount !== undefined
+        ? String(extracted.peopleCount)
+        : '',
+      durationHours: manual.durationHours
+        ? prev.durationHours
+        : extracted.durationHours !== undefined
+        ? String(extracted.durationHours)
+        : '',
+      startTime: manual.startTime ? prev.startTime : (extracted.startTime ?? ''),
+      seasonOrDate: manual.seasonOrDate ? prev.seasonOrDate : (extracted.seasonOrDate ?? ''),
+      specialConstraints: manual.specialConstraints
+        ? prev.specialConstraints
+        : (extracted.specialConstraints ?? ''),
+    }));
+  };
+
+  const handleResetDemand = () => {
+    setDemand((prev) => ({
+      ...EMPTY_DEMAND_FORM,
+      useExternalReference: prev.useExternalReference,
+    }));
+    setManualFields({});
+    setAutoMatchedLabels([]);
+  };
+
   const handleGeneratePlan = async (e: React.FormEvent) => {
     e.preventDefault();
     setGenerating(true);
     setFeedback(null);
     try {
+      const payload = {
+        prompt: demand.prompt,
+        audience: demand.audience.trim(),
+        peopleCount: demand.peopleCount ? Number(demand.peopleCount) : undefined,
+        durationHours: demand.durationHours ? Number(demand.durationHours) : undefined,
+        startTime: demand.startTime.trim(),
+        seasonOrDate: demand.seasonOrDate.trim(),
+        specialConstraints: demand.specialConstraints.trim(),
+        useExternalReference: demand.useExternalReference,
+      };
       const res = await fetch('/api/ai-planner', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(demand),
+        body: JSON.stringify(payload),
       });
       const data = (await res.json()) as {
         plan?: OfficialStudyPlan;
@@ -790,24 +872,70 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
             onSubmit={handleGeneratePlan}
             className="lg:col-span-4 bg-white rounded-2xl border border-stone-200 p-5 space-y-4 sticky top-20"
           >
-            <div className="pb-3 border-b border-stone-100">
-              <h2 className="text-sm font-extrabold text-stone-900">输入突发研学需求</h2>
-              <p className="text-[11px] text-stone-500 mt-0.5">
-                系统将自动检索园区实景设施与历史案例，输出严格落地的方案与时间轴。
-              </p>
+            <div className="pb-3 border-b border-stone-100 flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-extrabold text-stone-900">输入突发研学需求</h2>
+                <p className="text-[11px] text-stone-500 mt-0.5">
+                  粘贴或输入需求文本，系统将自动识别下方字段并联动园区知识库生成方案。
+                </p>
+              </div>
+              {(demand.prompt ||
+                demand.audience ||
+                demand.peopleCount ||
+                demand.durationHours ||
+                demand.startTime ||
+                demand.seasonOrDate ||
+                demand.specialConstraints) && (
+                <button
+                  type="button"
+                  onClick={handleResetDemand}
+                  className="text-[11px] font-bold text-stone-500 hover:text-stone-800 px-2 py-1 rounded-lg hover:bg-stone-100 shrink-0 transition-colors"
+                >
+                  清空
+                </button>
+              )}
             </div>
 
             <div className="space-y-3 text-xs">
               <div>
-                <label className="block font-bold text-stone-700 mb-1">突发需求 / 主题说明 *</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-bold text-stone-700">突发需求 / 主题说明 *</label>
+                  {demand.prompt.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualFields({});
+                        applyAutoExtractFromPrompt(demand.prompt, {});
+                      }}
+                      className="text-[11px] font-bold text-[#27563c] hover:text-[#183325] transition-colors"
+                    >
+                      重新识别字段
+                    </button>
+                  )}
+                </div>
                 <textarea
                   rows={4}
                   required
                   value={demand.prompt}
-                  onChange={(e) => setDemand({ ...demand, prompt: e.target.value })}
-                  placeholder="例如：明天下午临时来60名三年级学生，只有2.5小时，想体验水稻文化加一份伴手礼手作，预算紧凑..."
+                  onPaste={() => {
+                    if (!demand.prompt.trim()) {
+                      setManualFields({});
+                    }
+                  }}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setDemand((prev) => ({ ...prev, prompt: nextVal }));
+                    applyAutoExtractFromPrompt(nextVal);
+                  }}
+                  placeholder="请粘贴或输入研学需求内容，下方受众、人数、时长、日期、特殊要求将自动识别填充…"
                   className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:outline-none focus:border-[#183325]"
                 />
+                {autoMatchedLabels.length > 0 && (
+                  <div className="mt-1.5 text-[11px] text-emerald-800 bg-emerald-50/80 border border-emerald-200/80 rounded-lg px-2.5 py-1 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                    <span>已自动识别：{autoMatchedLabels.join('、')}</span>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -816,7 +944,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   <input
                     type="text"
                     value={demand.audience}
-                    onChange={(e) => setDemand({ ...demand, audience: e.target.value })}
+                    onChange={(e) => {
+                      setManualFields((prev) => ({ ...prev, audience: true }));
+                      setDemand((prev) => ({ ...prev, audience: e.target.value }));
+                    }}
+                    placeholder="自动识别或手动填写"
                     className="w-full px-3 py-2 rounded-xl border border-stone-200"
                   />
                 </div>
@@ -827,9 +959,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     min={1}
                     max={2000}
                     value={demand.peopleCount}
-                    onChange={(e) =>
-                      setDemand({ ...demand, peopleCount: Math.max(1, Number(e.target.value) || 1) })
-                    }
+                    onChange={(e) => {
+                      setManualFields((prev) => ({ ...prev, peopleCount: true }));
+                      setDemand((prev) => ({ ...prev, peopleCount: e.target.value }));
+                    }}
+                    placeholder="自动识别"
                     className="w-full px-3 py-2 rounded-xl border border-stone-200"
                   />
                 </div>
@@ -843,9 +977,12 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       <button
                         key={h}
                         type="button"
-                        onClick={() => setDemand({ ...demand, durationHours: h })}
+                        onClick={() => {
+                          setManualFields((prev) => ({ ...prev, durationHours: true }));
+                          setDemand((prev) => ({ ...prev, durationHours: String(h) }));
+                        }}
                         className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                          demand.durationHours === h
+                          Number(demand.durationHours) === h
                             ? 'bg-[#183325] text-white border-[#183325]'
                             : 'bg-stone-50 text-stone-600 border-stone-200'
                         }`}
@@ -862,19 +999,21 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     min={1}
                     max={72}
                     value={demand.durationHours}
-                    onChange={(e) =>
-                      setDemand({
-                        ...demand,
-                        durationHours: Math.max(1, Number(e.target.value) || 1),
-                      })
-                    }
+                    onChange={(e) => {
+                      setManualFields((prev) => ({ ...prev, durationHours: true }));
+                      setDemand((prev) => ({ ...prev, durationHours: e.target.value }));
+                    }}
+                    placeholder="时长（小时）"
                     className="w-full px-3 py-2 rounded-xl border border-stone-200"
                   />
                   <input
                     type="text"
                     value={demand.startTime}
-                    onChange={(e) => setDemand({ ...demand, startTime: e.target.value })}
-                    placeholder="开始时间 如 09:00"
+                    onChange={(e) => {
+                      setManualFields((prev) => ({ ...prev, startTime: true }));
+                      setDemand((prev) => ({ ...prev, startTime: e.target.value }));
+                    }}
+                    placeholder="开始时间（09:00）"
                     className="w-full px-3 py-2 rounded-xl border border-stone-200"
                   />
                 </div>
@@ -885,8 +1024,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                 <input
                   type="text"
                   value={demand.seasonOrDate}
-                  onChange={(e) => setDemand({ ...demand, seasonOrDate: e.target.value })}
-                  placeholder="例如：秋季 10月 / 周六上午"
+                  onChange={(e) => {
+                    setManualFields((prev) => ({ ...prev, seasonOrDate: true }));
+                    setDemand((prev) => ({ ...prev, seasonOrDate: e.target.value }));
+                  }}
+                  placeholder="自动识别或手动填写"
                   className="w-full px-3 py-2 rounded-xl border border-stone-200"
                 />
               </div>
@@ -896,8 +1038,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                 <input
                   type="text"
                   value={demand.specialConstraints}
-                  onChange={(e) => setDemand({ ...demand, specialConstraints: e.target.value })}
-                  placeholder="如：下雨转室内、需加团队拓展、控制刀具"
+                  onChange={(e) => {
+                    setManualFields((prev) => ({ ...prev, specialConstraints: true }));
+                    setDemand((prev) => ({ ...prev, specialConstraints: e.target.value }));
+                  }}
+                  placeholder="自动识别或手动填写"
                   className="w-full px-3 py-2 rounded-xl border border-stone-200"
                 />
               </div>
@@ -930,14 +1075,80 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           {/* 右侧：方案展示与公文导出 */}
           <div className="lg:col-span-8 space-y-4">
             {!currentPlan ? (
-              <div className="bg-white rounded-2xl border border-dashed border-stone-300 p-12 text-center space-y-3">
-                <div className="w-12 h-12 mx-auto rounded-full bg-emerald-50 text-emerald-700 flex items-center justify-center">
-                  <FileText className="w-6 h-6" />
+              <div className="bg-white rounded-2xl border border-stone-200 p-6 sm:p-8 space-y-6">
+                <div className="text-center space-y-2.5 max-w-lg mx-auto pt-2">
+                  <div className="w-12 h-12 mx-auto rounded-2xl bg-emerald-50 text-emerald-700 border border-emerald-200/80 flex items-center justify-center">
+                    <Sparkles className="w-6 h-6" />
+                  </div>
+                  <h3 className="text-base font-extrabold text-stone-900">
+                    等待接收研学需求 · AI 策划引擎已就绪
+                  </h3>
+                  <p className="text-xs text-stone-500 leading-relaxed">
+                    直接在左侧粘贴客户沟通记录或简要需求，系统会自动解析受众、人数、时长与注意事项，并联动园区实景场地与历史经验生成可直接落地的方案。
+                  </p>
                 </div>
-                <h3 className="text-base font-extrabold text-stone-900">等待接收突发研学需求</h3>
-                <p className="text-xs text-stone-500 max-w-md mx-auto leading-relaxed">
-                  在左侧填写客户人数、时长与主题要求并点击生成，系统将基于「园区实景与设施」「内部经验」与「外部借鉴」输出可直接落地的方案，并支持一键导出国标 A4 公文 Word。
-                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200/80 space-y-1.5">
+                    <div className="font-extrabold text-stone-900 flex items-center gap-1.5">
+                      <span className="w-5 h-5 rounded-full bg-[#183325] text-white text-[11px] flex items-center justify-center">
+                        1
+                      </span>
+                      <span>智能识别需求</span>
+                    </div>
+                    <p className="text-[11px] text-stone-500 leading-relaxed">
+                      粘贴文字自动提取受众、人数、时长、排期与安全/雨天限制，省去重复填写。
+                    </p>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-200/80 space-y-1.5">
+                    <div className="font-extrabold text-emerald-950 flex items-center gap-1.5">
+                      <span className="w-5 h-5 rounded-full bg-emerald-700 text-white text-[11px] flex items-center justify-center">
+                        2
+                      </span>
+                      <span>园区实景落地</span>
+                    </div>
+                    <p className="text-[11px] text-emerald-900/80 leading-relaxed">
+                      严格依据园区现有场地、承载人数与空间动线编排时间轴，杜绝路线折返与虚构场地。
+                    </p>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-amber-50/60 border border-amber-200/80 space-y-1.5">
+                    <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
+                      <span className="w-5 h-5 rounded-full bg-amber-700 text-white text-[11px] flex items-center justify-center">
+                        3
+                      </span>
+                      <span>公文导出与沉淀</span>
+                    </div>
+                    <p className="text-[11px] text-amber-900/80 leading-relaxed">
+                      支持国标 A4 公文预览、Word 导出与打印，优质方案可一键反哺到内部案例库。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="pt-4 border-t border-stone-100 flex flex-wrap items-center justify-between gap-3 text-[11px] text-stone-500">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
+                      园区实景设施 {counts.park_resource} 条
+                    </span>
+                    <span className="px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                      内部案例经验 {counts.internal_case} 条
+                    </span>
+                    <span className="px-2.5 py-1 rounded-full bg-sky-50 text-sky-800 border border-sky-200 font-semibold">
+                      外部借鉴库 {counts.external_reference} 条
+                    </span>
+                    {parkMap && (
+                      <span className="px-2.5 py-1 rounded-full bg-stone-100 text-stone-700 border border-stone-200 font-semibold">
+                        已绑定园区地图 {parkMap.zones.length} 个分区
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMainTab('knowledge')}
+                    className="text-[#27563c] hover:text-[#183325] font-bold hover:underline"
+                  >
+                    管理 / 补充知识库 →
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="space-y-4">
