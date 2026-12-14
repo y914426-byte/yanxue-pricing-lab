@@ -52,17 +52,20 @@ assert.equal(pcExtracted.title, '哪个天才想出来的甘蔗烤鸡活动‼�
 assert.equal(pcExtracted.author, '小风车亲子活动');
 assert.deepEqual(pcExtracted.tags, ['亲子研学', '自然教育']);
 
-// 5. 结构化课程正文格式化测试
+// 5. 结构化课程正文格式化测试（含配图视觉细节）
 const formatted = formatStructuredCourseContent({
   author: '小风车亲子活动',
   summary: '以甘蔗烤鸡为载体，融合野外生存与食育劳动体验。',
   activities: ['认识户外环境与用火安全', '动手准备食材并体验甘蔗烤鸡', '净水小实验'],
+  visualDetails: ['红砖砌成简易长条土灶，甘蔗削去外皮架在火上串烤腌制整鸡', '户外草坪铺设防水野餐垫'],
   learningGoals: ['野外生存知识', '动手实践能力', '科学探索能力', '团队协作能力'],
   rawCopy: '原始文案内容',
   sourceUrl: 'https://www.xiaohongshu.com/explore/6b03c3be000000002a029df3',
 });
 assert.ok(formatted.includes('【核心课程环节与活动流程】'));
 assert.ok(formatted.includes('1. 认识户外环境与用火安全'));
+assert.ok(formatted.includes('【配图场景与物料细节（AI 看图提取）】'));
+assert.ok(formatted.includes('红砖砌成简易长条土灶'));
 assert.ok(formatted.includes('【能力培养与研学收获】'));
 
 console.log('Passed: xhs-parser tests (share hint, 404 blocking, HTML extraction, structured course formatting).');

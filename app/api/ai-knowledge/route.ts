@@ -17,6 +17,22 @@ function parseScope(val: unknown): KnowledgeScope | null {
   return null;
 }
 
+function sanitizeImages(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  let totalChars = 0;
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed.startsWith('data:image/') || trimmed.length > 400_000) continue;
+    if (totalChars + trimmed.length > 1_800_000) break;
+    out.push(trimmed);
+    totalChars += trimmed.length;
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
 async function requireEditorOrAdmin(request: Request) {
   const db = getDb();
   const user = await getGoogleUser(request, () => db);
@@ -141,12 +157,13 @@ export async function POST(request: Request) {
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
+    const imagesJson = JSON.stringify(sanitizeImages(body.images));
 
     await db
       .prepare(
         `INSERT INTO knowledge_entries
-         (id, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, is_active, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+         (id, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, images_json, is_active, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
       )
       .bind(
         id,
@@ -159,6 +176,7 @@ export async function POST(request: Request) {
         String(body.seasonHint || '').trim().slice(0, 80),
         content,
         String(body.sourceName || '').trim().slice(0, 100),
+        imagesJson,
         user.email,
         now,
         now
@@ -197,11 +215,14 @@ export async function PATCH(request: Request) {
     const scope = parseScope(body.scope) ?? (existing.scope as KnowledgeScope);
     const isActive =
       typeof body.isActive === 'boolean' ? (body.isActive ? 1 : 0) : existing.is_active;
+    const imagesJson = Array.isArray(body.images)
+      ? JSON.stringify(sanitizeImages(body.images))
+      : existing.images_json ?? '[]';
 
     await db
       .prepare(
         `UPDATE knowledge_entries
-         SET scope = ?, title = ?, category = ?, tags = ?, capacity = ?, duration_hint = ?, season_hint = ?, content = ?, source_name = ?, is_active = ?, updated_at = ?
+         SET scope = ?, title = ?, category = ?, tags = ?, capacity = ?, duration_hint = ?, season_hint = ?, content = ?, source_name = ?, images_json = ?, is_active = ?, updated_at = ?
          WHERE id = ?`
       )
       .bind(
@@ -214,6 +235,7 @@ export async function PATCH(request: Request) {
         typeof body.seasonHint === 'string' ? body.seasonHint.trim().slice(0, 80) : existing.season_hint,
         typeof body.content === 'string' && body.content.trim() ? body.content.trim().slice(0, 20000) : existing.content,
         typeof body.sourceName === 'string' ? body.sourceName.trim().slice(0, 100) : existing.source_name,
+        imagesJson,
         isActive,
         now,
         id

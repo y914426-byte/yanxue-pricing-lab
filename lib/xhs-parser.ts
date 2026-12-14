@@ -254,6 +254,7 @@ export function formatStructuredCourseContent(params: {
   author?: string;
   summary?: string;
   activities?: string[];
+  visualDetails?: string[];
   learningGoals?: string[];
   rawCopy?: string;
   sourceUrl?: string;
@@ -269,6 +270,11 @@ export function formatStructuredCourseContent(params: {
   if (params.activities && params.activities.length > 0) {
     sections.push(
       `【核心课程环节与活动流程】\n${params.activities.map((a, i) => `${i + 1}. ${a}`).join('\n')}`
+    );
+  }
+  if (params.visualDetails && params.visualDetails.length > 0) {
+    sections.push(
+      `【配图场景与物料细节（AI 看图提取）】\n${params.visualDetails.map((v) => `- ${v}`).join('\n')}`
     );
   }
   if (params.learningGoals && params.learningGoals.length > 0) {

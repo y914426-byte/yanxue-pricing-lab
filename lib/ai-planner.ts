@@ -24,6 +24,7 @@ export type KnowledgeEntry = {
   seasonHint: string;
   content: string;
   sourceName: string;
+  images?: string[];
   isActive: boolean;
   createdBy: string;
   createdAt: string;
@@ -59,6 +60,7 @@ export async function ensureKnowledgeSchema(db: D1Database): Promise<void> {
             season_hint TEXT NOT NULL DEFAULT '',
             content TEXT NOT NULL,
             source_name TEXT NOT NULL DEFAULT '',
+            images_json TEXT NOT NULL DEFAULT '[]',
             is_active INTEGER NOT NULL DEFAULT 1,
             created_by TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
@@ -66,6 +68,14 @@ export async function ensureKnowledgeSchema(db: D1Database): Promise<void> {
           )`
         )
         .run();
+
+      try {
+        await db
+          .prepare("ALTER TABLE knowledge_entries ADD COLUMN images_json TEXT NOT NULL DEFAULT '[]'")
+          .run();
+      } catch {
+        // 列已存在时忽略
+      }
 
       await db
         .prepare(
@@ -215,11 +225,25 @@ type DbKnowledgeRow = {
   season_hint: string;
   content: string;
   source_name: string;
+  images_json?: string;
   is_active: number;
   created_by: string;
   created_at: string;
   updated_at: string;
 };
+
+function parseImagesJson(raw: string | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x): x is string => typeof x === 'string' && x.startsWith('data:image/'))
+      .slice(0, 6);
+  } catch {
+    return [];
+  }
+}
 
 export function mapKnowledgeRow(row: DbKnowledgeRow): KnowledgeEntry {
   const scope: KnowledgeScope =
@@ -239,6 +263,7 @@ export function mapKnowledgeRow(row: DbKnowledgeRow): KnowledgeEntry {
     seasonHint: row.season_hint,
     content: row.content,
     sourceName: row.source_name,
+    images: parseImagesJson(row.images_json),
     isActive: row.is_active !== 0,
     createdBy: row.created_by,
     createdAt: row.created_at,

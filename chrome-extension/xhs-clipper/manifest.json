@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "研学灵感 · 小红书图文剪藏",
+  "version": "1.0.0",
+  "description": "在已登录的小红书笔记页面一键提取标题、全文文案与高清配图，发送到研学工作台进行图文联合学习。",
+  "permissions": ["activeTab", "scripting", "storage", "tabs"],
+  "host_permissions": [
+    "https://www.xiaohongshu.com/*",
+    "https://*.xhscdn.com/*",
+    "https://yanxue-pricing-lab.pages.dev/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "一键剪藏当前小红书图文到研学库"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://yanxue-pricing-lab.pages.dev/*"],
+      "js": ["content-yanxue.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

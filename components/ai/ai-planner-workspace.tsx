@@ -183,9 +183,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     category: string;
     tags: string;
     content: string;
+    images?: string[];
     sourceName: string;
     sourceUrl?: string;
   } | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
 
   // 园区地图识别与分区管理状态
   const [parkMap, setParkMap] = useState<ParkMapData | null>(null);
@@ -274,6 +276,112 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     void loadPlannerHistory();
     void loadParkMap();
   }, [loadKnowledge, loadPlannerHistory, loadParkMap]);
+
+  // 接收浏览器「小红书研学剪藏插件」一键传回的图文数据
+  useEffect(() => {
+    const handleClipperMessage = async (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const msg = event.data as {
+        type?: string;
+        payload?: {
+          title?: string;
+          author?: string;
+          rawText?: string;
+          sourceUrl?: string;
+          images?: string[];
+        };
+      } | null;
+      if (!msg || msg.type !== 'YANXUE_XHS_CLIP_PAYLOAD' || !msg.payload) return;
+
+      const p = msg.payload;
+      const images = Array.isArray(p.images) ? p.images.slice(0, 6) : [];
+      setMainTab('knowledge');
+      setActiveScope('external_reference');
+      setSocialPlatform('xiaohongshu');
+      setSocialInput(p.sourceUrl || p.title || '');
+      setShowSocialModal(true);
+      setSocialDraft({
+        title: (p.title || '小红书剪藏研学笔记').slice(0, 100),
+        category: '小红书研学灵感',
+        tags: '小红书,外部灵感',
+        content: [
+          p.author ? `作者/机构：${p.author}` : '',
+          p.rawText || '',
+          p.sourceUrl ? `\n原小红书链接：${p.sourceUrl}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        images,
+        sourceName: p.author
+          ? `小红书 @${p.author}${p.sourceUrl ? `｜${p.sourceUrl}` : ''}`
+          : p.sourceUrl
+          ? `小红书剪藏｜${p.sourceUrl}`
+          : '小红书图文剪藏',
+        sourceUrl: p.sourceUrl,
+      });
+      setSocialRefining(true);
+      setSocialNotice({
+        type: 'info',
+        text: `已收到剪藏图文（${images.length} 张配图），正在联动 AI 提炼课程与物料细节…`,
+      });
+
+      try {
+        const res = await fetch('/api/ai-knowledge/import-xhs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'analyze_clip',
+            title: p.title || '',
+            author: p.author || '',
+            rawText: p.rawText || '',
+            sourceUrl: p.sourceUrl || '',
+            images,
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          notice?: string;
+          draft?: {
+            title: string;
+            category?: string;
+            tags: string;
+            content: string;
+            images?: string[];
+            sourceName: string;
+            sourceUrl?: string;
+          };
+          error?: string;
+        };
+        if (res.ok && data.draft) {
+          setSocialDraft({
+            title: data.draft.title,
+            category: data.draft.category || '小红书研学灵感',
+            tags: data.draft.tags,
+            content: data.draft.content,
+            images: data.draft.images ?? images,
+            sourceName: data.draft.sourceName,
+            sourceUrl: data.draft.sourceUrl || p.sourceUrl,
+          });
+          setSocialNotice({
+            type: 'info',
+            text: data.notice || '已完成图文解析，请核对后存入外部学习库。',
+          });
+        } else if (data.error) {
+          setSocialNotice({ type: 'warn', text: data.error });
+        }
+      } catch {
+        setSocialNotice({
+          type: 'warn',
+          text: '已收到图文剪藏内容（AI 自动提炼超时，可直接查看或点击「AI 提炼课程结构」重试）。',
+        });
+      } finally {
+        setSocialRefining(false);
+      }
+    };
+
+    window.addEventListener('message', handleClipperMessage);
+    return () => window.removeEventListener('message', handleClipperMessage);
+  }, []);
 
   const applyAutoExtractFromPrompt = (
     nextPrompt: string,
@@ -546,6 +654,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           category?: string;
           tags: string;
           content: string;
+          images?: string[];
           sourceName: string;
           sourceUrl?: string;
         };
@@ -562,6 +671,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           (socialPlatform === 'douyin' ? '抖音研学灵感' : '小红书研学灵感'),
         tags: data.draft.tags,
         content: data.draft.content,
+        images: data.draft.images ?? [],
         sourceName: data.draft.sourceName,
         sourceUrl: data.draft.sourceUrl,
       });
@@ -576,11 +686,52 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     }
   };
 
+  const handleAddSocialImages = async (files: FileList | File[]) => {
+    const fileArr = Array.from(files).slice(0, 6);
+    if (fileArr.length === 0) return;
+    setSocialScreenshotParsing(true);
+    try {
+      const compressed: string[] = [];
+      for (const f of fileArr) {
+        if (!f.type.startsWith('image/')) continue;
+        const url = await compressImageToWebpDataUrl(f, 960, 0.78);
+        if (url.length <= 380_000) compressed.push(url);
+      }
+      if (compressed.length === 0) return;
+
+      setSocialDraft((prev) => {
+        if (!prev) {
+          return {
+            title: '小红书研学图文笔记',
+            category: '小红书研学灵感',
+            tags: '小红书,外部灵感',
+            content: '',
+            images: compressed.slice(0, 6),
+            sourceName: socialInput.trim() ? `小红书图文｜${socialInput.trim().slice(0, 60)}` : '小红书图文导入',
+          };
+        }
+        const merged = [...(prev.images || []), ...compressed].slice(0, 6);
+        return { ...prev, images: merged };
+      });
+      setSocialNotice({
+        type: 'info',
+        text: `已添加 ${compressed.length} 张配图到图文画廊；可点击「AI 提炼课程结构」结合图片与文字一起学习。`,
+      });
+    } catch (err) {
+      setSocialNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : '图片压缩失败',
+      });
+    } finally {
+      setSocialScreenshotParsing(false);
+    }
+  };
+
   const handleXhsScreenshotFile = async (file: File) => {
     setSocialScreenshotParsing(true);
     setSocialNotice(null);
     try {
-      const imageDataUrl = await compressImageToWebpDataUrl(file, 1440, 0.85);
+      const imageDataUrl = await compressImageToWebpDataUrl(file, 960, 0.78);
       const res = await fetch('/api/ai-knowledge/import-xhs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -598,15 +749,18 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           category?: string;
           tags: string;
           content: string;
+          images?: string[];
           sourceName: string;
           sourceUrl?: string;
         };
         error?: string;
       };
       if (!res.ok || !data.draft) {
+        // 即使当前模型不支持图片 OCR，也把截图保存进配图画廊
+        await handleAddSocialImages([file]);
         setSocialNotice({
           type: 'warn',
-          text: data.error || '截图识别失败，请直接复制笔记正文到下方提炼',
+          text: data.error || '截图已保存到下方配图画廊，可补充复制文字后保存',
         });
         return;
       }
@@ -615,6 +769,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         category: data.draft.category || '小红书研学灵感',
         tags: data.draft.tags,
         content: data.draft.content,
+        images: data.draft.images && data.draft.images.length > 0 ? data.draft.images : [imageDataUrl],
         sourceName: data.draft.sourceName,
         sourceUrl: data.draft.sourceUrl,
       });
@@ -635,16 +790,21 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const handleXhsModalPaste = (e: React.ClipboardEvent) => {
     if (socialPlatform !== 'xiaohongshu') return;
     const items = Array.from(e.clipboardData?.items || []);
-    const imgItem = items.find((it) => it.type.startsWith('image/'));
-    if (!imgItem) return;
-    const file = imgItem.getAsFile();
-    if (!file) return;
+    const imgFiles = items
+      .filter((it) => it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => f !== null);
+    if (imgFiles.length === 0) return;
     e.preventDefault();
-    void handleXhsScreenshotFile(file);
+    if (!socialDraft && imgFiles.length === 1) {
+      void handleXhsScreenshotFile(imgFiles[0]);
+    } else {
+      void handleAddSocialImages(imgFiles);
+    }
   };
 
   const handleRefineSocialDraft = async () => {
-    if (!socialDraft || !socialDraft.content.trim()) return;
+    if (!socialDraft || (!socialDraft.content.trim() && (!socialDraft.images || socialDraft.images.length === 0))) return;
     setSocialRefining(true);
     setSocialNotice(null);
     try {
@@ -656,6 +816,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           rawText: socialDraft.content,
           title: socialDraft.title,
           sourceUrl: socialDraft.sourceUrl || '',
+          images: socialDraft.images || [],
         }),
       });
       const data = (await res.json()) as {
@@ -666,6 +827,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           category?: string;
           tags: string;
           content: string;
+          images?: string[];
           sourceName: string;
           sourceUrl?: string;
         };
@@ -683,6 +845,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         category: data.draft.category || socialDraft.category,
         tags: data.draft.tags,
         content: data.draft.content,
+        images: data.draft.images && data.draft.images.length > 0 ? data.draft.images : socialDraft.images,
         sourceName: data.draft.sourceName,
         sourceUrl: data.draft.sourceUrl || socialDraft.sourceUrl,
       });
@@ -712,6 +875,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           title: socialDraft.title,
           tags: socialDraft.tags,
           content: socialDraft.content,
+          images: socialDraft.images || [],
           sourceName: socialDraft.sourceName,
         }),
       });
@@ -1859,6 +2023,26 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       </div>
                     );
                   })()}
+
+                  {entry.images && entry.images.length > 0 && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {entry.images.map((imgSrc, imgIdx) => (
+                        <button
+                          key={imgIdx}
+                          type="button"
+                          onClick={() => setLightboxImage(imgSrc)}
+                          className="group relative w-20 h-20 rounded-xl overflow-hidden border border-stone-200 bg-stone-50 hover:border-[#27563c] transition-colors"
+                          title="点击查看大图"
+                        >
+                          <img
+                            src={imgSrc}
+                            alt={`${entry.title} 配图 ${imgIdx + 1}`}
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                          />
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 );
               })
@@ -2046,8 +2230,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
               {socialPlatform === 'xiaohongshu' && (
                 <div className="p-2.5 rounded-xl bg-rose-50/70 border border-rose-200/80 flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] text-rose-950 font-medium">
-                    小红书防爬无法直抓正文时：可直接 <strong>Ctrl+V 粘贴截图</strong> 或上传笔记截图，AI 自动识图提炼课程
+                  <span className="text-[11px] text-rose-950 font-medium leading-relaxed">
+                    推荐使用桌面「<strong>小红书研学剪藏插件</strong>」一键带图导入；也可在此 <strong>Ctrl+V 粘贴</strong>或多选上传活动配图（最多 6 张）
                   </span>
                   <label
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-rose-100/60 border border-rose-300 text-[#ff2442] text-[11px] font-bold transition-colors ${
@@ -2055,15 +2239,22 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     }`}
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    <span>{socialScreenshotParsing ? 'AI 识图中…' : '上传截图识图'}</span>
+                    <span>{socialScreenshotParsing ? '处理图片中…' : '上传配图 / 截图'}</span>
                     <input
                       type="file"
                       accept="image/*"
+                      multiple
                       disabled={socialScreenshotParsing}
                       onChange={(e) => {
-                        const f = e.target.files?.[0];
+                        const fl = e.target.files;
+                        if (fl && fl.length > 0) {
+                          if (!socialDraft && fl.length === 1) {
+                            void handleXhsScreenshotFile(fl[0]);
+                          } else {
+                            void handleAddSocialImages(fl);
+                          }
+                        }
                         e.target.value = '';
-                        if (f) void handleXhsScreenshotFile(f);
                       }}
                       className="hidden"
                     />
@@ -2139,6 +2330,60 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       placeholder="若链接被小红书限制访问，可直接全选复制笔记正文粘贴到这里，再点击右上角「AI 提炼课程结构」…"
                       className="w-full px-3 py-2 rounded-xl border border-stone-200"
                     />
+                  </div>
+
+                  {/* 配图画廊预览 */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-stone-600">
+                        活动配图与物料图（{socialDraft.images?.length || 0} / 6 张）
+                      </span>
+                      <label className="text-[11px] font-bold text-[#27563c] hover:underline cursor-pointer">
+                        + 添加图片
+                        <input
+                          type="file"
+                          accept="image/*"
+                          multiple
+                          onChange={(e) => {
+                            if (e.target.files && e.target.files.length > 0) {
+                              void handleAddSocialImages(e.target.files);
+                            }
+                            e.target.value = '';
+                          }}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                    {socialDraft.images && socialDraft.images.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {socialDraft.images.map((src, idx) => (
+                          <div
+                            key={idx}
+                            className="relative w-16 h-16 rounded-xl overflow-hidden border border-stone-200 bg-stone-50"
+                          >
+                            <img
+                              src={src}
+                              alt={`配图 ${idx + 1}`}
+                              onClick={() => setLightboxImage(src)}
+                              className="w-full h-full object-cover cursor-pointer"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSocialDraft({
+                                  ...socialDraft,
+                                  images: (socialDraft.images || []).filter((_, i) => i !== idx),
+                                })
+                              }
+                              className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/65 text-white flex items-center justify-center text-[10px]"
+                              title="移除图片"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex justify-end gap-2 pt-2">
@@ -2617,6 +2862,72 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                 />
               </div>
 
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-stone-700">
+                    参考配图（{editingEntry.images?.length || 0} / 6 张）
+                  </span>
+                  <label className="text-[11px] font-bold text-[#27563c] hover:underline cursor-pointer">
+                    + 上传图片
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      onChange={async (e) => {
+                        const fl = e.target.files;
+                        if (!fl || fl.length === 0) return;
+                        const added: string[] = [];
+                        for (const f of Array.from(fl).slice(0, 6)) {
+                          if (!f.type.startsWith('image/')) continue;
+                          const url = await compressImageToWebpDataUrl(f, 960, 0.78);
+                          if (url.length <= 380_000) added.push(url);
+                        }
+                        e.target.value = '';
+                        setEditingEntry((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                images: [...(prev.images || []), ...added].slice(0, 6),
+                              }
+                            : prev
+                        );
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                {editingEntry.images && editingEntry.images.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {editingEntry.images.map((src, idx) => (
+                      <div
+                        key={idx}
+                        className="relative w-16 h-16 rounded-xl overflow-hidden border border-stone-200 bg-stone-50"
+                      >
+                        <img
+                          src={src}
+                          alt={`条目配图 ${idx + 1}`}
+                          onClick={() => setLightboxImage(src)}
+                          className="w-full h-full object-cover cursor-pointer"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingEntry({
+                              ...editingEntry,
+                              images: (editingEntry.images || []).filter((_, i) => i !== idx),
+                            })
+                          }
+                          className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/65 text-white flex items-center justify-center text-[10px]"
+                          title="移除图片"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div className="pt-3 border-t border-stone-100 flex justify-end gap-2">
                 <button
                   type="button"
@@ -2634,6 +2945,30 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== 图片大图预览灯箱 ==================== */}
+      {lightboxImage && (
+        <div
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs cursor-zoom-out"
+        >
+          <div className="relative max-w-4xl max-h-[90vh]">
+            <img
+              src={lightboxImage}
+              alt="知识库配图放大预览"
+              className="max-w-full max-h-[85vh] object-contain rounded-xl shadow-2xl bg-white"
+            />
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              className="absolute -top-3 -right-3 w-8 h-8 rounded-full bg-white text-stone-800 shadow-lg flex items-center justify-center font-bold"
+              title="关闭"
+            >
+              ×
+            </button>
           </div>
         </div>
       )}

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>小红书研学图文剪藏</title>
+    <style>
+      body {
+        width: 340px;
+        margin: 0;
+        padding: 14px;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+        color: #1c1917;
+        background: #fafaf9;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+      }
+      .title {
+        font-size: 14px;
+        font-weight: 800;
+        color: #183325;
+      }
+      .badge {
+        font-size: 11px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #ffe4e6;
+        color: #e11d48;
+        font-weight: 700;
+      }
+      .card {
+        background: #fff;
+        border: 1px solid #e7e5e4;
+        border-radius: 12px;
+        padding: 10px 12px;
+        font-size: 12px;
+        space-y: 6px;
+      }
+      .note-title {
+        font-weight: 700;
+        color: #1c1917;
+        margin-bottom: 4px;
+        line-height: 1.4;
+      }
+      .meta {
+        font-size: 11px;
+        color: #78716c;
+        margin-bottom: 8px;
+      }
+      .excerpt {
+        font-size: 11px;
+        color: #44403c;
+        line-height: 1.5;
+        max-height: 76px;
+        overflow: hidden;
+        background: #f5f5f4;
+        border-radius: 8px;
+        padding: 6px 8px;
+        white-space: pre-line;
+      }
+      .thumbs {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .thumbs img {
+        width: 100%;
+        height: 64px;
+        object-fit: cover;
+        border-radius: 8px;
+        border: 1px solid #e7e5e4;
+      }
+      .status {
+        margin-top: 10px;
+        font-size: 11px;
+        color: #57534e;
+        line-height: 1.4;
+      }
+      .status.error {
+        color: #b91c1c;
+        background: #fef2f2;
+        border: 1px solid #fecaca;
+        padding: 8px 10px;
+        border-radius: 10px;
+      }
+      .btn {
+        width: 100%;
+        margin-top: 10px;
+        padding: 10px 12px;
+        border: none;
+        border-radius: 10px;
+        background: #183325;
+        color: #fff;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .btn:hover:not(:disabled) {
+        background: #234935;
+      }
+      .btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="title">研学灵感 · 小红书剪藏</div>
+      <span class="badge">图文直采</span>
+    </div>
+
+    <div id="preview" class="card" style="display: none">
+      <div id="noteTitle" class="note-title"></div>
+      <div id="noteMeta" class="meta"></div>
+      <div id="noteExcerpt" class="excerpt"></div>
+      <div id="noteThumbs" class="thumbs"></div>
+    </div>
+
+    <div id="status" class="status">正在读取当前小红书页面图文…</div>
+    <button id="sendBtn" class="btn" disabled>一键导入研学工作台</button>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
