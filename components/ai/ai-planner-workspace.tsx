@@ -2231,7 +2231,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
               {socialPlatform === 'xiaohongshu' && (
                 <div className="p-2.5 rounded-xl bg-rose-50/70 border border-rose-200/80 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] text-rose-950 font-medium leading-relaxed">
-                    推荐使用桌面「<strong>小红书研学剪藏插件</strong>」一键带图导入；也可在此 <strong>Ctrl+V 粘贴</strong>或多选上传活动配图（最多 6 张）
+                    纯线上学习：直接在此 <strong>Ctrl+V 粘贴</strong>或多选上传笔记截图 / 活动配图（最多 6 张），结合正文由 AI 在线提炼课程流程与物料细节
                   </span>
                   <label
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-rose-100/60 border border-rose-300 text-[#ff2442] text-[11px] font-bold transition-colors ${
