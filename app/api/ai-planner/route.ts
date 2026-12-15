@@ -9,6 +9,7 @@ import {
   type PlannerDemandInput,
 } from '@/lib/ai-planner';
 import { extractDemandFieldsFromText } from '@/lib/demand-auto-extract';
+import type { WarehouseMaterialLite } from '@/lib/warehouse-material-classify';
 import type { OfficialStudyPlan } from '@/lib/official-doc-export';
 
 export const dynamic = 'force-dynamic';
@@ -78,10 +79,33 @@ export async function GET(request: Request) {
       });
     }
 
+    let warehouseMaterials: WarehouseMaterialLite[] = [];
+    try {
+      const matRes = await db
+        .prepare(
+          `SELECT name, zone, category, quantity, unit
+           FROM learning_warehouse_materials
+           WHERE quantity > 0
+           ORDER BY zone ASC, category ASC, name ASC
+           LIMIT 200`
+        )
+        .all<WarehouseMaterialLite>();
+      warehouseMaterials = (matRes.results || []).map((m) => ({
+        name: String(m.name || '').trim(),
+        zone: String(m.zone || '').trim(),
+        category: String(m.category || '').trim(),
+        quantity: Number(m.quantity ?? 0),
+        unit: String(m.unit || '件').trim(),
+      }));
+    } catch {
+      warehouseMaterials = [];
+    }
+
     return authReply({
       aiReady: hasOpenAI,
       canEdit,
       plans,
+      warehouseMaterials,
     });
   } catch (err) {
     return authReply(
@@ -194,6 +218,13 @@ export async function POST(request: Request) {
         ''
       ).slice(0, 300),
       useExternalReference: body.useExternalReference !== false,
+      useWarehouseMaterials: body.useWarehouseMaterials !== false,
+      selectedWarehouseMaterials: Array.isArray(body.selectedWarehouseMaterials)
+        ? body.selectedWarehouseMaterials
+            .map((x) => (typeof x === 'string' ? x.trim() : ''))
+            .filter(Boolean)
+            .slice(0, 20)
+        : [],
     };
 
     const envObj = env as unknown as Record<string, unknown>;

@@ -4,6 +4,7 @@ import {
   parseWorkbookBuffer,
   pickDefaultImportSheetNames,
 } from '../lib/warehouse-excel-import.ts';
+import { classifyWarehouseMaterial } from '../lib/warehouse-material-classify.ts';
 
 // 测试：研学仓库现有物资与区块管理核心业务逻辑
 
@@ -203,5 +204,16 @@ assert.deepEqual(
   ['总账表'],
   '存在 activeTab 时应优先选中当前活跃工作表'
 );
+
+// 6. 仓库现有材料分类（手工研学 vs 食育厨具）测试
+assert.equal(classifyWarehouseMaterial({ name: '冰皮预拌粉', category: '研学' }), 'food');
+assert.equal(classifyWarehouseMaterial({ name: '月饼模具', category: '研学' }), 'food');
+assert.equal(classifyWarehouseMaterial({ name: '空气炸锅', category: '厨具' }), 'food');
+assert.equal(classifyWarehouseMaterial({ name: '寿司卷帘', category: '厨具' }), 'food');
+assert.equal(classifyWarehouseMaterial({ name: '干花', category: '研学' }), 'craft');
+assert.equal(classifyWarehouseMaterial({ name: '相框', category: '研学' }), 'craft');
+assert.equal(classifyWarehouseMaterial({ name: '可涂色纸鸢', category: '研学' }), 'craft');
+assert.equal(classifyWarehouseMaterial({ name: '香包', category: '研学' }), 'craft');
+assert.equal(classifyWarehouseMaterial({ name: '交换机', category: '维修' }), 'other');
 
 console.log('Passed: warehouse materials stats, zone extraction, search filtering, activity-warehouse matching, and Excel multi-sheet import.');

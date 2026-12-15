@@ -10,6 +10,11 @@ import type {
   PlanMaterialItem,
   PlanScheduleStep,
 } from '@/lib/official-doc-export';
+import {
+  classifyWarehouseMaterial,
+  formatWarehouseMaterialSummary,
+  type WarehouseMaterialLite,
+} from '@/lib/warehouse-material-classify';
 
 export type KnowledgeScope = 'park_resource' | 'internal_case' | 'external_reference';
 
@@ -40,6 +45,8 @@ export type PlannerDemandInput = {
   seasonOrDate: string;
   specialConstraints: string;
   useExternalReference: boolean;
+  useWarehouseMaterials?: boolean;
+  selectedWarehouseMaterials?: string[];
 };
 
 let knowledgeSchemaReady: Promise<void> | undefined;
@@ -308,6 +315,9 @@ export async function retrieveKnowledgeContext(
   internalCases: KnowledgeEntry[];
   externalReferences: KnowledgeEntry[];
   warehouseSummary: string[];
+  craftMaterials: string[];
+  foodEduMaterials: string[];
+  selectedMaterials: string[];
   parkMapSummary: {
     mapName: string;
     overallLayoutSummary: string;
@@ -347,26 +357,52 @@ export async function retrieveKnowledgeContext(
     : [];
 
   let warehouseSummary: string[] = [];
-  try {
-    const matRes = await db
-      .prepare(
-        `SELECT name, zone, category, quantity, unit
-         FROM learning_warehouse_materials
-         WHERE quantity > 0
-         ORDER BY
-           CASE
-             WHEN category LIKE '%研学%' OR category LIKE '%活动%' OR category LIKE '%农耕%' OR category LIKE '%手工%' OR category LIKE '%道具%' OR category LIKE '%防护%' THEN 0
-             ELSE 1
-           END,
-           updated_at DESC
-         LIMIT 60`
-      )
-      .all<{ name: string; zone: string; category: string; quantity: number; unit: string }>();
-    warehouseSummary = (matRes.results || []).map(
-      (m) => `${m.name}（${m.zone || '主仓'}｜${m.category}｜现存 ${m.quantity}${m.unit}）`
-    );
-  } catch {
-    warehouseSummary = [];
+  let craftMaterials: string[] = [];
+  let foodEduMaterials: string[] = [];
+  let selectedMaterials: string[] = [];
+
+  if (demand.useWarehouseMaterials !== false) {
+    try {
+      const matRes = await db
+        .prepare(
+          `SELECT name, zone, category, quantity, unit
+           FROM learning_warehouse_materials
+           WHERE quantity > 0
+           ORDER BY
+             CASE
+               WHEN category LIKE '%研学%' OR category LIKE '%手工%' OR category LIKE '%食育%' OR category LIKE '%厨具%' OR category LIKE '%活动%' OR category LIKE '%农耕%' OR category LIKE '%道具%' OR category LIKE '%防护%' THEN 0
+               ELSE 1
+             END,
+             updated_at DESC
+           LIMIT 150`
+        )
+        .all<WarehouseMaterialLite>();
+      const rows = matRes.results || [];
+      warehouseSummary = rows.map(formatWarehouseMaterialSummary);
+
+      const selectedSet = new Set(
+        (demand.selectedWarehouseMaterials || [])
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+      );
+
+      for (const item of rows) {
+        const formatted = formatWarehouseMaterialSummary(item);
+        const role = classifyWarehouseMaterial(item);
+        if (role === 'craft') craftMaterials.push(formatted);
+        else if (role === 'food') foodEduMaterials.push(formatted);
+        if (selectedSet.has(item.name.trim().toLowerCase())) {
+          selectedMaterials.push(formatted);
+        }
+      }
+      craftMaterials = craftMaterials.slice(0, 45);
+      foodEduMaterials = foodEduMaterials.slice(0, 45);
+    } catch {
+      warehouseSummary = [];
+      craftMaterials = [];
+      foodEduMaterials = [];
+      selectedMaterials = [];
+    }
   }
 
   let parkMapSummary: {
@@ -420,6 +456,9 @@ export async function retrieveKnowledgeContext(
     internalCases,
     externalReferences,
     warehouseSummary,
+    craftMaterials,
+    foodEduMaterials,
+    selectedMaterials,
     parkMapSummary,
   };
 }
@@ -576,13 +615,25 @@ function buildFallbackLandingPlan(
     cursor += lunchMins;
   }
 
+  const citedMaterials = [
+    ...ctx.selectedMaterials,
+    ...ctx.craftMaterials.slice(0, 4),
+    ...ctx.foodEduMaterials.slice(0, 4),
+  ]
+    .filter((v, i, arr) => arr.indexOf(v) === i)
+    .slice(0, 6);
+  const citedNamesText =
+    citedMaterials.length > 0
+      ? `，优先调用仓库现有材料与设备（${citedMaterials.map((m) => m.split('（')[0]).join('、')}）`
+      : '';
+
   schedule.push({
     timeRange: `${addMinutesToTime(start, cursor)}-${addMinutesToTime(start, cursor + part2Mins)}`,
     duration: `${part2Mins}分钟`,
-    activityName: '工坊手作与农耕文化探究',
+    activityName: '工坊手作与食育研学实践',
     location: workshopPark,
-    goalAndContent: `转场至${workshopPark}开展石磨碾米、植物拓印或节气手作体验${topExternal ? `，并融入经园区本地化改造的“${topExternal.title}”通关互动环节` : ''}，形成可带走的研学成果作品。`,
-    supportNotes: '长桌分座操作，准备成品打包袋与备用材料包；遇雨天可全员转入该室内空间执行。',
+    goalAndContent: `转场至${workshopPark}开展手工制作与食育研学体验${citedNamesText}${topExternal ? `，并融入经园区本地化改造的“${topExternal.title}”通关互动环节` : ''}，形成可带走的研学成果作品。`,
+    supportNotes: '长桌分座操作，提前按库存清单领用现存物料并准备备用替换件；遇雨天可全员转入该室内空间执行。',
   });
   cursor += part2Mins;
 
@@ -648,10 +699,20 @@ function buildFallbackLandingPlan(
     },
   ];
 
+  const warehouseMaterialRows: PlanMaterialItem[] = citedMaterials.map((entry) => {
+    const [rawName, detail = ''] = entry.split('（');
+    const cleanDetail = detail.replace(/）$/, '');
+    return {
+      name: rawName.trim(),
+      qty: '按在库实际领用',
+      note: `引用仓库现有材料（${cleanDetail || '研学仓库在库'}）`,
+    };
+  });
+
   const materials: PlanMaterialItem[] = [
+    ...warehouseMaterialRows,
     { name: '防护劳作手套', qty: `${people} 副`, note: '按参与人数人手一副备齐' },
     { name: '农耕防晒遮阳草帽', qty: `${people} 顶`, note: '户外田间防晒使用' },
-    { name: '工坊手作材料与成品袋', qty: `${people} 套`, note: '含备用替换材料 10%' },
     { name: '研学任务卡与节气印章', qty: `${Math.ceil(people / 5)} 组`, note: '5人一组任务通关用' },
     { name: '无线扩音小蜜蜂', qty: `${Math.max(2, Math.ceil(people / 30) + 1)} 台`, note: '主导师及分组带队配备' },
     { name: '随队急救医药箱', qty: '2 套', note: '含碘伏、创可贴、藿香正气水、驱蚊液' },
@@ -803,8 +864,15 @@ export async function generateLandingStudyPlan(
    - “园区实景与设施”与“园区地图分区”是物理硬约束；
    - “内部案例与经验”是经过验证的成熟动线，优先复用其中的时间分配、轮转机制与防踩坑经验；
    - “外部借鉴知识库”仅作教学方法或互动创意参考，绝不能照搬外部场地，必须明确改造为在本园现有田块/工坊内可执行的环节，并在 knowledgeSources 中写明改造说明。
-3. 【仓库物资精准调度】
-   - materials 清单应优先引用 warehouseMaterials 中真实在库的道具与耗材，并在 note 中注明对应领用库区（如“稻田餐厅仓库”“摩天轮仓库”）与按人核算数量，确保库管能直接备货。
+3. 【仓库现有材料在手工 / 食育研学中的精准引用（${demand.useWarehouseMaterials === false ? '未启用仓库联动' : '已启用，严格执行'}）】
+   ${
+     demand.useWarehouseMaterials === false
+       ? '- 当前用户未启用“优先引用仓库现有材料”，请按活动需求合理列明常规所需材料与准备清单。'
+       : `- 设计方案中的【手工研学】与【食育研学】活动环节时，必须优先从下方 craftMaterials（手工/研学道具）、foodEduMaterials（食育/厨具）与 warehouseMaterials 中选取真实在库材料和设备进行课程编排（例如直接利用库内现有的相框、干花、香包、纸鸢、冰皮预拌粉、月饼模具、空气炸锅、电磁炉、寿司卷帘等），避免凭空设计需大量外采的新道具。
+   - 若用户指定了 selectedMaterials（必用仓库材料），必须在 schedule 对应环节和 materials 清单中全部用到并设计具体玩法。
+   - 在 schedule 的 goalAndContent / supportNotes 以及 materials 清单的 note 中，必须明确写出引用的仓库材料原名、所在库区（如“摩天轮仓库”“稻田餐厅仓库”）与库存适配情况，确保库管可直接按单备货。
+   - 请在 landingChecks 中新增一条“现有材料复用核验”，说明本方案共直接复用了哪些仓库现有材料。`
+   }
 4. 【时间严丝合缝】总时长必须精确等于用户要求的小时数（${demand.durationHours}小时，从${demand.startTime || '09:00'}开始），schedule 各步骤时长之和必须等于总时长（${Math.round(demand.durationHours * 60)}分钟）。
 5. 【公文层级规范】sections 数组必须包含规范的公文层级：
    - 正文导语（level: "body"）
@@ -839,7 +907,11 @@ export async function generateLandingStudyPlan(
         title: e.title,
         content: e.content,
       })),
-      warehouseMaterials: ctx.warehouseSummary,
+      useWarehouseMaterials: demand.useWarehouseMaterials !== false,
+      selectedMaterials: ctx.selectedMaterials,
+      craftMaterials: ctx.craftMaterials,
+      foodEduMaterials: ctx.foodEduMaterials,
+      warehouseMaterials: ctx.warehouseSummary.slice(0, 60),
     },
     null,
     2

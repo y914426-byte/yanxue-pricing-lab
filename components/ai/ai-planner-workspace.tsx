@@ -48,6 +48,10 @@ import type {
 } from '@/lib/ai-planner';
 import { parseKnowledgeDocFile } from '@/lib/knowledge-doc-parser';
 import { extractDemandFieldsFromText } from '@/lib/demand-auto-extract';
+import {
+  classifyWarehouseMaterial,
+  type WarehouseMaterialLite,
+} from '@/lib/warehouse-material-classify';
 
 type MainTab = 'planner' | 'knowledge' | 'history';
 
@@ -60,6 +64,8 @@ type DemandFormState = {
   seasonOrDate: string;
   specialConstraints: string;
   useExternalReference: boolean;
+  useWarehouseMaterials: boolean;
+  selectedWarehouseMaterials: string[];
 };
 
 const EMPTY_DEMAND_FORM: DemandFormState = {
@@ -71,6 +77,8 @@ const EMPTY_DEMAND_FORM: DemandFormState = {
   seasonOrDate: '',
   specialConstraints: '',
   useExternalReference: true,
+  useWarehouseMaterials: true,
+  selectedWarehouseMaterials: [],
 };
 
 type SavedPlanRecord = {
@@ -211,6 +219,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [currentPlan, setCurrentPlan] = useState<OfficialStudyPlan | null>(null);
   const [previewMode, setPreviewMode] = useState<'structured' | 'official'>('structured');
   const [aiReady, setAiReady] = useState(false);
+  const [warehouseMaterials, setWarehouseMaterials] = useState<WarehouseMaterialLite[]>([]);
+  const [showMaterialPicker, setShowMaterialPicker] = useState(false);
+  const [materialFilter, setMaterialFilter] = useState<'all' | 'craft' | 'food'>('all');
+  const [materialSearch, setMaterialSearch] = useState('');
 
   // 历史档案
   const [historyPlans, setHistoryPlans] = useState<SavedPlanRecord[]>([]);
@@ -246,11 +258,15 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         aiReady?: boolean;
         canEdit?: boolean;
         plans?: SavedPlanRecord[];
+        warehouseMaterials?: WarehouseMaterialLite[];
       };
       if (res.ok) {
         setAiReady(Boolean(data.aiReady));
         setCanEdit(Boolean(data.canEdit));
         setHistoryPlans(data.plans || []);
+        if (Array.isArray(data.warehouseMaterials)) {
+          setWarehouseMaterials(data.warehouseMaterials);
+        }
       }
     } finally {
       setHistoryLoading(false);
@@ -392,6 +408,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       setDemand((prev) => ({
         ...EMPTY_DEMAND_FORM,
         useExternalReference: prev.useExternalReference,
+        useWarehouseMaterials: prev.useWarehouseMaterials,
+        selectedWarehouseMaterials: prev.selectedWarehouseMaterials,
       }));
       setManualFields({});
       setAutoMatchedLabels([]);
@@ -434,6 +452,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     setDemand((prev) => ({
       ...EMPTY_DEMAND_FORM,
       useExternalReference: prev.useExternalReference,
+      useWarehouseMaterials: prev.useWarehouseMaterials,
     }));
     setManualFields({});
     setAutoMatchedLabels([]);
@@ -453,6 +472,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         seasonOrDate: demand.seasonOrDate.trim(),
         specialConstraints: demand.specialConstraints.trim(),
         useExternalReference: demand.useExternalReference,
+        useWarehouseMaterials: demand.useWarehouseMaterials,
+        selectedWarehouseMaterials: demand.selectedWarehouseMaterials,
       };
       const res = await fetch('/api/ai-planner', {
         method: 'POST',
@@ -1347,6 +1368,172 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   <strong>融合外部借鉴库创意</strong>（将外部方法论自动改造成本园现有场地可落地环节）
                 </span>
               </label>
+
+              <div className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-2.5">
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={demand.useWarehouseMaterials}
+                    onChange={(e) =>
+                      setDemand({ ...demand, useWarehouseMaterials: e.target.checked })
+                    }
+                    className="mt-0.5 accent-[#183325]"
+                  />
+                  <div className="text-[11px] text-emerald-950 leading-relaxed flex-1">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <strong>优先引用仓库现有材料</strong>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white text-emerald-800 border border-emerald-200 font-bold">
+                        现存 {warehouseMaterials.length} 种
+                      </span>
+                    </div>
+                    <span className="text-emerald-900/80">
+                      手工 / 食育研学活动自动调用仓库现有道具、耗材与厨具，减少额外采购
+                    </span>
+                  </div>
+                </label>
+
+                {demand.useWarehouseMaterials && warehouseMaterials.length > 0 && (
+                  <div className="pt-2 border-t border-emerald-200/70 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setShowMaterialPicker((prev) => !prev)}
+                        className="inline-flex items-center gap-1 font-bold text-[#27563c] hover:text-[#183325]"
+                      >
+                        <PackageCheck className="w-3.5 h-3.5" />
+                        <span>
+                          {showMaterialPicker
+                            ? '收起必用材料挑选'
+                            : `指定必用材料（可选${
+                                demand.selectedWarehouseMaterials.length > 0
+                                  ? ` · 已选 ${demand.selectedWarehouseMaterials.length} 项`
+                                  : ''
+                              }）`}
+                        </span>
+                      </button>
+                      {demand.selectedWarehouseMaterials.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDemand({ ...demand, selectedWarehouseMaterials: [] })
+                          }
+                          className="text-[10px] text-stone-500 hover:text-stone-800"
+                        >
+                          清除已选
+                        </button>
+                      )}
+                    </div>
+
+                    {demand.selectedWarehouseMaterials.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {demand.selectedWarehouseMaterials.map((name) => (
+                          <button
+                            key={name}
+                            type="button"
+                            onClick={() =>
+                              setDemand({
+                                ...demand,
+                                selectedWarehouseMaterials:
+                                  demand.selectedWarehouseMaterials.filter((x) => x !== name),
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#183325] text-white text-[10px] font-semibold"
+                            title="点击取消引用"
+                          >
+                            <span>{name}</span>
+                            <span>×</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {showMaterialPicker && (
+                      <div className="bg-white rounded-xl border border-emerald-200 p-2.5 space-y-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {[
+                            { key: 'all' as const, label: '全部' },
+                            { key: 'craft' as const, label: '手工/研学' },
+                            { key: 'food' as const, label: '食育/厨具' },
+                          ].map((tab) => (
+                            <button
+                              key={tab.key}
+                              type="button"
+                              onClick={() => setMaterialFilter(tab.key)}
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                                materialFilter === tab.key
+                                  ? 'bg-[#183325] text-white border-[#183325]'
+                                  : 'bg-stone-50 text-stone-600 border-stone-200'
+                              }`}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                          <input
+                            type="text"
+                            value={materialSearch}
+                            onChange={(e) => setMaterialSearch(e.target.value)}
+                            placeholder="搜材料或库区..."
+                            className="flex-1 min-w-[90px] px-2 py-0.5 rounded-md border border-stone-200 text-[11px]"
+                          />
+                        </div>
+
+                        <div className="max-h-36 overflow-y-auto flex flex-wrap gap-1.5 pt-0.5">
+                          {warehouseMaterials
+                            .filter((m) => {
+                              if (
+                                materialFilter !== 'all' &&
+                                classifyWarehouseMaterial(m) !== materialFilter
+                              ) {
+                                return false;
+                              }
+                              if (materialSearch.trim()) {
+                                const q = materialSearch.trim().toLowerCase();
+                                return (
+                                  m.name.toLowerCase().includes(q) ||
+                                  m.zone.toLowerCase().includes(q) ||
+                                  m.category.toLowerCase().includes(q)
+                                );
+                              }
+                              return true;
+                            })
+                            .slice(0, 60)
+                            .map((m, idx) => {
+                              const picked = demand.selectedWarehouseMaterials.includes(m.name);
+                              return (
+                                <button
+                                  key={`${m.name}-${m.zone}-${idx}`}
+                                  type="button"
+                                  onClick={() =>
+                                    setDemand({
+                                      ...demand,
+                                      selectedWarehouseMaterials: picked
+                                        ? demand.selectedWarehouseMaterials.filter(
+                                            (x) => x !== m.name
+                                          )
+                                        : [
+                                            ...demand.selectedWarehouseMaterials,
+                                            m.name,
+                                          ].slice(0, 20),
+                                    })
+                                  }
+                                  className={`px-2 py-1 rounded-lg border text-[10px] font-semibold transition-colors ${
+                                    picked
+                                      ? 'bg-[#27563c] text-white border-[#27563c]'
+                                      : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-emerald-50'
+                                  }`}
+                                  title={`${m.zone} · 现存 ${m.quantity}${m.unit}`}
+                                >
+                                  {m.name}（{m.quantity}
+                                  {m.unit}）
+                                </button>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             <button
@@ -1421,6 +1608,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     </span>
                     <span className="px-2.5 py-1 rounded-full bg-sky-50 text-sky-800 border border-sky-200 font-semibold">
                       外部借鉴库 {counts.external_reference} 条
+                    </span>
+                    <span className="px-2.5 py-1 rounded-full bg-emerald-50/70 text-emerald-800 border border-emerald-200 font-semibold">
+                      仓库在库材料 {warehouseMaterials.length} 种
                     </span>
                     {parkMap && (
                       <span className="px-2.5 py-1 rounded-full bg-stone-100 text-stone-700 border border-stone-200 font-semibold">
