@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Map as MapIcon,
   Plus,
@@ -33,6 +33,8 @@ import {
   Tag,
   SlidersHorizontal,
   Sparkles,
+  Footprints,
+  Route as RouteIcon,
 } from 'lucide-react';
 import type {
   PlanMapLabelPosition,
@@ -47,6 +49,7 @@ import {
   buildSvgPathD,
   clearAllWaypoints,
   clearSegmentWaypoints,
+  estimateSegmentWalkingMinutes,
   getSegmentPoints,
   insertMarkerAfter,
   insertWaypointOnSegment,
@@ -58,6 +61,8 @@ import {
   renderAnnotatedMapToDataUrl,
   samplePolylineAtFraction,
   updateWaypointPosition,
+  type ParkMapRoadEdge,
+  type ParkMapZoneCoord,
   type ParkRouteTemplate,
 } from '@/lib/park-map-route';
 
@@ -65,7 +70,8 @@ type ParkMapRouteEditorProps = {
   mapImageDataUrl: string;
   mapName: string;
   planTitle: string;
-  zones: { title: string }[];
+  zones: ParkMapZoneCoord[];
+  roadEdges?: ParkMapRoadEdge[];
   markers: PlanMapMarker[];
   routeStyle?: PlanMapRouteStyle;
   onChange: (nextMarkers: PlanMapMarker[]) => void;
@@ -77,6 +83,8 @@ type ParkMapRouteEditorProps = {
   lastSavedAt?: string;
   scheduleOutOfSync?: boolean;
   onSyncToSchedule?: () => void;
+  onSaveRoadEdgesFromMarkers?: (markers: PlanMapMarker[]) => Promise<void> | void;
+  savingRoadEdges?: boolean;
   routeTemplates?: ParkRouteTemplate[];
   savingTemplate?: boolean;
   onSaveTemplate?: (input: { name: string; description: string }) => Promise<boolean> | boolean;
@@ -138,6 +146,7 @@ export function ParkMapRouteEditor({
   mapName,
   planTitle,
   zones,
+  roadEdges,
   markers,
   routeStyle,
   onChange,
@@ -149,6 +158,8 @@ export function ParkMapRouteEditor({
   lastSavedAt,
   scheduleOutOfSync = false,
   onSyncToSchedule,
+  onSaveRoadEdgesFromMarkers,
+  savingRoadEdges = false,
   routeTemplates = [],
   savingTemplate = false,
   onSaveTemplate,
@@ -275,6 +286,31 @@ export function ParkMapRouteEditor({
   const totalWaypoints = markers.reduce(
     (sum, m, idx) => (idx < markers.length - 1 ? sum + (m.waypointsToNext?.length ?? 0) : sum),
     0
+  );
+
+  const parkMapSourceForEstimate = useMemo(
+    () => ({
+      mapName,
+      imageDataUrl: '',
+      zones,
+      roadEdges,
+    }),
+    [mapName, zones, roadEdges]
+  );
+
+  const segmentWalkEstimates = useMemo(() => {
+    const list: ReturnType<typeof estimateSegmentWalkingMinutes>[] = [];
+    for (let i = 0; i < markers.length - 1; i += 1) {
+      list.push(
+        estimateSegmentWalkingMinutes(markers[i], markers[i + 1], parkMapSourceForEstimate)
+      );
+    }
+    return list;
+  }, [markers, parkMapSourceForEstimate]);
+
+  const totalWalkingMinutes = useMemo(
+    () => segmentWalkEstimates.reduce((sum, item) => sum + item.minutes, 0),
+    [segmentWalkEstimates]
   );
 
   const hasValidSelectedWaypoint = Boolean(
@@ -782,6 +818,19 @@ export function ParkMapRouteEditor({
         >
           <Sparkles className="w-3.5 h-3.5" />
           <span>防重叠排版</span>
+        </button>
+      )}
+
+      {onSaveRoadEdgesFromMarkers && markers.length >= 2 && (
+        <button
+          type="button"
+          disabled={savingRoadEdges}
+          onClick={() => void onSaveRoadEdgesFromMarkers(markers)}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-teal-200 bg-teal-50 hover:bg-teal-100 text-teal-800 font-bold transition-colors disabled:opacity-50"
+          title="将当前调整好绕行折线的路段保存为园区通用路网，以后新生成方案自动沿此路走"
+        >
+          <RouteIcon className="w-3.5 h-3.5" />
+          <span>{savingRoadEdges ? '沉淀中…' : '沉淀为园区路网'}</span>
         </button>
       )}
 
@@ -1589,10 +1638,11 @@ export function ParkMapRouteEditor({
       {/* 快捷点位与折线段列表编辑器 */}
       <div className="pt-2 space-y-2">
         <div className="flex items-center justify-between text-xs">
-          <span className="font-bold text-stone-700 inline-flex items-center gap-1.5">
+          <span className="font-bold text-stone-700 inline-flex items-center gap-1.5 flex-wrap">
             <Navigation className="w-3.5 h-3.5 text-emerald-700" />
             <span>
-              路线顺序、折点与点位修改（{markers.length} 个点位 · {totalWaypoints} 个折点）
+              路线顺序、折点与点位修改（{markers.length} 个点位 · {totalWaypoints} 个折点
+              {markers.length >= 2 ? ` · 预估全程步行约 ${totalWalkingMinutes} 分钟` : ''}）
             </span>
           </span>
           <button
@@ -1750,11 +1800,36 @@ export function ParkMapRouteEditor({
                 {nextMarker && (
                   <div className="mx-3 px-2.5 py-1 rounded-lg bg-emerald-50/50 border border-emerald-200/70 space-y-1 text-[11px]">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-stone-600 font-medium">
-                        路段 {m.order} → {nextMarker.order} ·{' '}
-                        <span className={wpCount > 0 ? 'text-emerald-700 font-bold' : 'text-stone-500'}>
-                          {wpCount > 0 ? `已设 ${wpCount} 个折点` : '直线连接'}
+                      <span className="text-stone-600 font-medium flex flex-wrap items-center gap-1.5">
+                        <span>
+                          路段 {m.order} → {nextMarker.order} ·{' '}
+                          <span className={wpCount > 0 ? 'text-emerald-700 font-bold' : 'text-stone-500'}>
+                            {wpCount > 0 ? `已设 ${wpCount} 个折点` : '直线连接'}
+                          </span>
                         </span>
+                        {segmentWalkEstimates[idx] && (
+                          <span
+                            className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
+                              segmentWalkEstimates[idx].source === 'road_network'
+                                ? 'bg-teal-100 text-teal-800'
+                                : 'bg-stone-100 text-stone-600'
+                            }`}
+                            title={
+                              segmentWalkEstimates[idx].note ||
+                              (segmentWalkEstimates[idx].viaZones.length > 0
+                                ? `途经：${segmentWalkEstimates[idx].viaZones.join(' → ')}`
+                                : undefined)
+                            }
+                          >
+                            <Footprints className="w-2.5 h-2.5" />
+                            <span>
+                              约 {segmentWalkEstimates[idx].minutes} 分钟
+                              {segmentWalkEstimates[idx].source === 'road_network'
+                                ? '（路网）'
+                                : '（估算）'}
+                            </span>
+                          </span>
+                        )}
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button

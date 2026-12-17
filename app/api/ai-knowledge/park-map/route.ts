@@ -5,6 +5,7 @@ import { checkCalendarUserRole } from '@/lib/calendar-auth';
 import { ensureAdminSchema, isAdminGoogleUser } from '@/lib/admin-auth';
 import { callOpenAIJson } from '@/lib/ai/openai';
 import { ensureKnowledgeSchema } from '@/lib/ai-planner';
+import { sanitizeRoadEdges, type ParkMapRoadEdge } from '@/lib/park-map-route';
 import { DEFAULT_AI_ANALYSIS_MODEL, DEFAULT_OPENAI_API_BASE } from '@/lib/scheme-analyzer';
 
 export const dynamic = 'force-dynamic';
@@ -31,6 +32,7 @@ export type ParkMapRecord = {
   overallLayoutSummary: string;
   walkingRoutes: string[];
   zones: ParkMapZone[];
+  roadEdges?: ParkMapRoadEdge[];
   updatedAt: string;
   updatedBy: string;
 };
@@ -38,7 +40,7 @@ export type ParkMapRecord = {
 const PARK_MAP_VISION_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['overallLayoutSummary', 'walkingRoutes', 'zones'],
+  required: ['overallLayoutSummary', 'walkingRoutes', 'zones', 'roadEdges'],
   properties: {
     overallLayoutSummary: { type: 'string' },
     walkingRoutes: { type: 'array', items: { type: 'string' } },
@@ -75,6 +77,21 @@ const PARK_MAP_VISION_SCHEMA = {
         },
       },
     },
+    roadEdges: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['fromZone', 'toZone', 'walkingMinutes', 'pathType', 'note'],
+        properties: {
+          fromZone: { type: 'string' },
+          toZone: { type: 'string' },
+          walkingMinutes: { type: 'number' },
+          pathType: { type: 'string', enum: ['road', 'bridge', 'indoor'] },
+          note: { type: 'string' },
+        },
+      },
+    },
   },
 };
 
@@ -107,7 +124,7 @@ function sanitizeZone(raw: unknown, idx: number): ParkMapZone | null {
     adjacentZones: String(r.adjacentZones || '').trim().slice(0, 120),
     tags: String(r.tags || '').trim().slice(0, 120),
     content:
-      String(r.content || '').trim().slice(0, 800) ||
+      String(r.content || '').trim().slice(0, 1200) ||
       `地图识别分区 ${idx + 1}：${title}（${indoorOutdoor}）`,
     ...(hasValidCoords
       ? {
@@ -136,12 +153,15 @@ function normalizeParkMapRecord(raw: unknown): ParkMapRecord | null {
     ? r.walkingRoutes.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 15)
     : [];
 
+  const roadEdges = sanitizeRoadEdges(r.roadEdges);
+
   return {
     mapName: String(r.mapName || '园区功能分区平面图').trim().slice(0, 100),
     imageDataUrl,
-    overallLayoutSummary: String(r.overallLayoutSummary || '').trim().slice(0, 1200),
+    overallLayoutSummary: String(r.overallLayoutSummary || '').trim().slice(0, 2000),
     walkingRoutes,
     zones,
+    roadEdges,
     updatedAt: String(r.updatedAt || new Date().toISOString()),
     updatedBy: String(r.updatedBy || ''),
   };
@@ -255,6 +275,7 @@ export async function POST(request: Request) {
         overallLayoutSummary: existing?.overallLayoutSummary || '',
         walkingRoutes: existing?.walkingRoutes || [],
         zones: existing?.zones || [],
+        roadEdges: existing?.roadEdges || [],
         updatedAt: now,
         updatedBy: user.email,
       };
@@ -286,23 +307,28 @@ export async function POST(request: Request) {
       const timer = setTimeout(() => controller.abort(), 45000);
 
       try {
-        const visionPrompt = `你是“苏州江南农耕文化园”园区空间规划与研学动线专家。
-请仔细识别这张园区平面图/导览图中的全部功能分区、出入口、建筑设施、田块区域、步行道路和空间相邻关系。
+        const visionPrompt = `你是“苏州江南农耕文化园”资深园区空间规划、道路动线拓扑与研学动线专家。
+请像专业导览策划师一样深度剖析这张园区平面图/导览图中的全部功能分区、出入口、湖泊河流与桥梁阻隔、真实可步行道路网、配套服务点及精准坐标。
 要求：
-1. overallLayoutSummary：用 2-4 句话概括整个园区的空间格局（东西南北方位、主入口/出入口、核心中轴或环线动线）。
-2. walkingRoutes：列出 2-4 条不走回头路的推荐研学步行串联动线（例如“西门入口 -> 开营草坪 -> 水稻田体验区 -> 农具工坊 -> 稻田餐厅”）。
-3. zones：尽可能完整地提取图中清晰可见或合理标注的所有功能分区（建议 4-15 个），严格只提取图中实际存在的区域，不要凭空编造：
+1. overallLayoutSummary：用 4-6 句话详尽分析园区空间结构：包含主次出入口方位、周边外部道路/水系边界、园内湖泊水系与过桥节点、核心东西/南北主干道、室内聚集区与户外体验带分布规律、以及游览大环线的合理进出逻辑。
+2. walkingRoutes：输出 3-5 条「单向闭环/半环不走回头路、不重复进出同一分区」的推荐研学步行串联动线，格式如“半日顺时针防折返线：北门主入口 -> 游乐区 -> 西门步道过南桥 -> 肥米粒萌宠乐园 -> 东桥 -> 作坊街 -> 北门出”。
+3. zones：尽可能完整且细致地提取图中清晰可见或文字标注的所有功能分区与重要配套点位（建议 8-18 个），严格只提取图中实际存在的区域：
    - title：清晰准确的分区名称
-   - category：如“农耕田块”“室内工坊”“餐饮配套”“生态营地”“集散广场”“仓储/服务点”
+   - category：如“出入口与集散”“农耕田块”“室内工坊”“餐饮与休息”“萌宠生态”“户外游乐”“营地草坪”
    - indoorOutdoor：“室内” | “户外” | “半室内”
-   - capacity：根据区域尺度给出保守可落地的单批研学接待人数参考（例如“可同时容纳 60-80 人”）
-   - durationHint：建议研学停留时长（例如“45-60 分钟”）
-   - seasonHint：适用季节或全天说明
-   - adjacentZones：紧邻或步行 3 分钟内可达的相邻分区名称（非常关键，用于防折返动线规划）
-   - tags：逗号分隔关键词（包含适合的研学活动关键词）
-   - content：详述该区在图中的位置、周边配套、雨天/防晒适应性及可开展的研学活动形式。
-   - x：该分区中心点在图片中的水平百分比位置（0 表示最左端，100 表示最右端）
-   - y：该分区中心点在图片中的垂直百分比位置（0 表示最顶端，100 表示最底端）
+   - capacity：保守可落地的单批研学接待人数参考（如“单批可容纳 60-80 人，超 80 人建议分 AB 组”）
+   - durationHint：建议研学停留时长（如“40-60 分钟”）
+   - seasonHint：适用季节/天气/时段提示
+   - adjacentZones：沿真实道路或桥梁直连、步行 2-6 分钟内可达的相邻分区名称（严禁把隔湖隔河需绕行的分区写成直连相邻！）
+   - tags：逗号分隔关键词
+   - content：深入描述（建议 80-180 字）：明确该分区所处具体方位与参照地标、沿哪条路/哪座桥可达、周边是否有卫生间/饮水/遮阳避雨亭/餐厅、场地拥堵风险点以及最适合开展的研学内容。
+   - x：中心点在图片中的水平百分比位置（0 最左，100 最右）
+   - y：中心点在图片中的垂直百分比位置（0 最顶，100 最底）
+4. roadEdges：列出主要相邻分区之间「沿真实道路或桥梁」的实际可步行连通关系（8-20 条）：
+   - fromZone / toZone：必须与上方 zones.title 完全一致
+   - walkingMinutes：按实际道路/绕湖/过桥长度估算团队步行分钟数（2-15 分钟，比直线距离更保守，考虑带队整队时间）
+   - pathType：“road”（主干道/园路）| “bridge”（过桥通道）| “indoor”（室内连廊）
+   - note：简述路况、需绕行水系或经由的关键桥梁/路口提示。
 必须严格输出符合 Schema 的 JSON。`;
 
         const pdfTextHint =
@@ -330,15 +356,18 @@ export async function POST(request: Request) {
               .filter((z): z is ParkMapZone => z !== null)
           : [];
 
+        const parsedRoadEdges = sanitizeRoadEdges(visionResult.roadEdges);
+
         record = {
           ...record,
           overallLayoutSummary:
-            String(visionResult.overallLayoutSummary || '').trim().slice(0, 1200) ||
+            String(visionResult.overallLayoutSummary || '').trim().slice(0, 2000) ||
             record.overallLayoutSummary,
           walkingRoutes: Array.isArray(visionResult.walkingRoutes)
             ? visionResult.walkingRoutes.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 15)
             : record.walkingRoutes,
           zones: parsedZones.length > 0 ? parsedZones : record.zones,
+          roadEdges: parsedRoadEdges.length > 0 ? parsedRoadEdges : record.roadEdges,
           updatedAt: new Date().toISOString(),
           updatedBy: user.email,
         };
@@ -384,6 +413,11 @@ export async function POST(request: Request) {
       ? body.walkingRoutes.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 15)
       : existing?.walkingRoutes || [];
 
+    const roadEdges =
+      body.roadEdges !== undefined
+        ? sanitizeRoadEdges(body.roadEdges)
+        : existing?.roadEdges || [];
+
     const record: ParkMapRecord = {
       mapName: String(body.mapName ?? existing?.mapName ?? '园区功能分区平面图')
         .trim()
@@ -393,9 +427,10 @@ export async function POST(request: Request) {
         body.overallLayoutSummary ?? existing?.overallLayoutSummary ?? ''
       )
         .trim()
-        .slice(0, 1200),
+        .slice(0, 2000),
       walkingRoutes,
       zones,
+      roadEdges,
       updatedAt: now,
       updatedBy: user.email,
     };
@@ -426,8 +461,23 @@ export async function POST(request: Request) {
 
       const statements: D1PreparedStatement[] = [];
       for (const z of targetZones) {
+        const linkedRoadHints = roadEdges
+          .filter(
+            (e) =>
+              e.fromZone.trim().toLowerCase() === z.title.trim().toLowerCase() ||
+              e.toZone.trim().toLowerCase() === z.title.trim().toLowerCase()
+          )
+          .map((e) => {
+            const peer =
+              e.fromZone.trim().toLowerCase() === z.title.trim().toLowerCase()
+                ? e.toZone
+                : e.fromZone;
+            const kind = e.pathType === 'bridge' ? '过桥' : e.pathType === 'indoor' ? '室内' : '步行';
+            return `${peer}(${kind}${e.walkingMinutes}分)`;
+          });
+
         const enrichedContent = [
-          `【空间属性】${z.indoorOutdoor}${z.adjacentZones ? ` ｜ 相邻分区：${z.adjacentZones}` : ''}`,
+          `【空间属性】${z.indoorOutdoor}${z.adjacentZones ? ` ｜ 相邻分区：${z.adjacentZones}` : ''}${linkedRoadHints.length > 0 ? ` ｜ 真实道路直达：${linkedRoadHints.join('、')}` : ''}`,
           z.content,
         ].join('\n');
         const tags = Array.from(

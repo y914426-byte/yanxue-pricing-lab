@@ -360,6 +360,17 @@ export async function retrieveKnowledgeContext(
       indoorOutdoor: string;
       adjacentZones: string;
       capacity: string;
+      durationHint: string;
+      content: string;
+      x?: number;
+      y?: number;
+    }[];
+    roadEdges: {
+      fromZone: string;
+      toZone: string;
+      walkingMinutes: number;
+      pathType?: string;
+      note?: string;
     }[];
   } | null;
 }> {
@@ -493,6 +504,17 @@ export async function retrieveKnowledgeContext(
       indoorOutdoor: string;
       adjacentZones: string;
       capacity: string;
+      durationHint: string;
+      content: string;
+      x?: number;
+      y?: number;
+    }[];
+    roadEdges: {
+      fromZone: string;
+      toZone: string;
+      walkingMinutes: number;
+      pathType?: string;
+      note?: string;
     }[];
   } | null = null;
   try {
@@ -507,15 +529,40 @@ export async function retrieveKnowledgeContext(
           const item = (z && typeof z === 'object' ? z : {}) as Record<string, unknown>;
           const title = String(item.title || '').trim();
           if (!title) return null;
+          const xNum = Number(item.x);
+          const yNum = Number(item.y);
           return {
             title,
             indoorOutdoor: String(item.indoorOutdoor || '户外'),
             adjacentZones: String(item.adjacentZones || '').trim(),
             capacity: String(item.capacity || '').trim(),
+            durationHint: String(item.durationHint || '').trim(),
+            content: String(item.content || '').trim().slice(0, 280),
+            ...(Number.isFinite(xNum) ? { x: xNum } : {}),
+            ...(Number.isFinite(yNum) ? { y: yNum } : {}),
           };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null);
-      if (parsed.overallLayoutSummary || zones.length > 0) {
+      const rawEdges = Array.isArray(parsed.roadEdges) ? parsed.roadEdges : [];
+      const roadEdges = rawEdges
+        .map((e) => {
+          const item = (e && typeof e === 'object' ? e : {}) as Record<string, unknown>;
+          const fromZone = String(item.fromZone || '').trim();
+          const toZone = String(item.toZone || '').trim();
+          if (!fromZone || !toZone) return null;
+          const walkingMinutes = Math.max(1, Math.min(60, Number(item.walkingMinutes) || 4));
+          const note = String(item.note || '').trim().slice(0, 120);
+          return {
+            fromZone,
+            toZone,
+            walkingMinutes,
+            pathType: String(item.pathType || 'road'),
+            ...(note ? { note } : {}),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      if (parsed.overallLayoutSummary || zones.length > 0 || roadEdges.length > 0) {
         parkMapSummary = {
           mapName: String(parsed.mapName || '园区平面导览图'),
           overallLayoutSummary: String(parsed.overallLayoutSummary || '').trim(),
@@ -523,6 +570,7 @@ export async function retrieveKnowledgeContext(
             ? parsed.walkingRoutes.map((r) => String(r || '').trim()).filter(Boolean)
             : [],
           zones,
+          roadEdges,
         };
       }
     }
@@ -834,10 +882,51 @@ function buildFallbackLandingPlan(
   const people = Math.max(1, demand.peopleCount || 40);
   const needSplitGroups = people > 35;
 
-  const parkNames = ctx.parkResources.map((p) => p.title);
-  const mainPark = parkNames[0] || '苏州江南农耕文化园核心体验区';
-  const workshopPark = parkNames[1] || '农具工坊与非遗手作教室';
-  const outdoorPark = parkNames[2] || '小森林营地与自然观察带';
+  const mapZones = ctx.parkMapSummary?.zones || [];
+  const mapEdges = ctx.parkMapSummary?.roadEdges || [];
+  const findEdgeWalkHint = (a: string, b: string): string => {
+    const hit = mapEdges.find(
+      (e) =>
+        (a.includes(e.fromZone) && b.includes(e.toZone)) ||
+        (a.includes(e.toZone) && b.includes(e.fromZone)) ||
+        (e.fromZone.includes(a) && e.toZone.includes(b)) ||
+        (e.toZone.includes(a) && e.fromZone.includes(b))
+    );
+    if (!hit) return '';
+    return `沿${hit.pathType === 'bridge' ? '过桥通道' : hit.pathType === 'indoor' ? '室内连廊' : '园路步道'}步行约 ${hit.walkingMinutes} 分钟${hit.note ? `（${hit.note}）` : ''}`;
+  };
+
+  const uniqueZoneTitles = Array.from(
+    new Set([
+      ...mapZones.map((z) => z.title),
+      ...ctx.parkResources.map((p) => p.title),
+    ])
+  ).filter(Boolean);
+
+  const entryPark =
+    uniqueZoneTitles.find((t) => /北门|西门|东门|南门|入口|游客中心|集合/.test(t)) ||
+    uniqueZoneTitles[0] ||
+    '北门主入口与游客中心';
+  const mainPark =
+    uniqueZoneTitles.find(
+      (t) => t !== entryPark && /田|水稻|菜|萌宠|观察|营地|乐园|户外/.test(t)
+    ) ||
+    uniqueZoneTitles[1] ||
+    '核心水稻农耕体验区';
+  const workshopPark =
+    uniqueZoneTitles.find(
+      (t) =>
+        t !== entryPark &&
+        t !== mainPark &&
+        /工坊|作坊|教室|手作|室内|餐厅/.test(t)
+    ) ||
+    uniqueZoneTitles[2] ||
+    '农具工坊与非遗手作教室';
+  const closingPark =
+    uniqueZoneTitles.find(
+      (t) => t !== mainPark && t !== entryPark && /广场|草坪|出口|北门|西门|农家乐/.test(t)
+    ) ||
+    workshopPark;
 
   const topInternal = ctx.internalCases[0];
   const topExternal = ctx.externalReferences[0];
@@ -854,27 +943,31 @@ function buildFallbackLandingPlan(
   let cursor = 0;
   const schedule: PlanScheduleStep[] = [];
 
+  const openWalkHint = findEdgeWalkHint(entryPark, mainPark);
   schedule.push({
     timeRange: `${addMinutesToTime(start, cursor)}-${addMinutesToTime(start, cursor + openMins)}`,
     duration: `${openMins}分钟`,
     activityName: '集合整队与研学开营安全宣导',
-    location: outdoorPark,
-    goalAndContent: `面向${demand.audience || '参训团队'}进行分组编队${needSplitGroups ? '（按A/B双线轮转，避免单点拥堵）' : ''}，发布农耕探索任务卡并讲解田间及器具安全规范。`,
-    supportNotes: '主导师1名、每20人配带班老师1名、无线扩音器及急救箱随队。',
+    location: entryPark,
+    goalAndContent: `面向${demand.audience || '参训团队'}进行分组编队${needSplitGroups ? '（按A/B双线相邻点位轮转，避免单点拥堵与反复横跨）' : ''}，发布农耕探索任务卡并讲解田间及器具安全规范。`,
+    supportNotes: `主导师1名、每20人配带班老师1名、无线扩音器及急救箱随队。${openWalkHint ? `开营后前往下一站：${openWalkHint}。` : ''}`,
   });
   cursor += openMins;
 
   const { docTitle, mainStepName } = synthesizeCleanStudyPlanTitle(demand);
 
+  const part1WalkHint = findEdgeWalkHint(mainPark, hasLunch ? '餐厅' : workshopPark);
   schedule.push({
     timeRange: `${addMinutesToTime(start, cursor)}-${addMinutesToTime(start, cursor + part1Mins)}`,
     duration: `${part1Mins}分钟`,
     activityName: mainStepName,
     location: mainPark,
     goalAndContent: `依托${mainPark}现有田块与场地设施开展沉浸式田间实践${demand.specialConstraints ? `，重点落实：${demand.specialConstraints.slice(0, 120)}` : '，结合任务卡完成作物观察、农事体验与数据记录'}。${topInternal ? `（吸收内部案例经验：${topInternal.title}）` : ''}`,
-    supportNotes: needSplitGroups
-      ? `人数${people}人拆分为两组轮转，确保每组实操空间充足。`
-      : '现场配备农事导师与安全巡查员。',
+    supportNotes: `${
+      needSplitGroups
+        ? `人数${people}人拆分为两组同片区错峰轮转，确保不跨区往返；`
+        : '现场配备农事导师与安全巡查员；'
+    }${part1WalkHint ? `转场提示：${part1WalkHint}。` : ''}`,
   });
   cursor += part1Mins;
 
@@ -948,9 +1041,9 @@ function buildFallbackLandingPlan(
     timeRange: `${addMinutesToTime(start, cursor)}-${addMinutesToTime(start, cursor + closeMins)}`,
     duration: `${closeMins}分钟`,
     activityName: '成果分享、结营颁证与安全返程',
-    location: outdoorPark,
-    goalAndContent: '各组展示研学任务单与手作作品，导师点评总结并颁发研学实践证书，清点人数与随身物品后有序登车返程。',
-    supportNotes: '核对物资回收数量与现场遗留物品，完成带队复盘记录。',
+    location: closingPark === workshopPark ? `${closingPark}（集散口）` : closingPark,
+    goalAndContent: '各组展示研学任务单与手作作品，导师点评总结并颁发研学实践证书，就近清点人数与随身物品后沿顺路出入口有序返程。',
+    supportNotes: '就近集合结营，避免再次折返园区深处；核对物资回收数量，完成带队复盘记录。',
   });
 
   const sections: DocParagraphNode[] = [
@@ -984,7 +1077,7 @@ function buildFallbackLandingPlan(
     { level: 'h2', text: '（二）全流程分段线路安排' },
     {
       level: 'h4',
-      text: `（1）开营破冰与安全前置（${schedule[0]?.timeRange || ''}）：在${outdoorPark}完成分组、任务卡发放及器具安全实操示范。`,
+      text: `（1）开营破冰与安全前置（${schedule[0]?.timeRange || ''}）：在${entryPark}完成分组、任务卡发放及器具安全实操示范。`,
     },
     {
       level: 'h4',
@@ -1053,7 +1146,7 @@ function buildFallbackLandingPlan(
 
   const backupPlan = [
     `雨天/极端高温备选：若遇降雨或35℃以上高温，户外田间体验整体转场至“${workshopPark}”与“稻田餐厅”室内空间，改开展室内作物认知、趣味农耕知识竞赛与手工/食育课程，保证总时长与体验质量不变。`,
-    `人数/年龄动态调整：若到场人数波动超过10%或低龄学员体力下降，主导师可压缩转场等待时间，并在${outdoorPark}增设室内外休息补水点。`,
+    `人数/年龄动态调整：若到场人数波动超过10%或低龄学员体力下降，主导师可压缩转场等待时间，并在${entryPark}增设室内外休息补水点。`,
   ];
 
   const staffExecutionNotes = [
@@ -1264,10 +1357,11 @@ export async function generateLandingStudyPlan(
 你的任务是根据用户的突发研学需求，严格结合【园区地图空间拓扑】、【园区实景设施】、【内部历史案例】、【成本与报价知识库】、【价格库明细】、【仓库现有物资】和【外部参考（如启用）】生成一份同时支持「客户展示版」与「工作人员执行+成本版」的双版本可落地方案。
 
 必须严格遵守以下硬性规则：
-1. 【园区物理落地与空间动线边界】
+1. 【园区物理落地、道路走向与防重复硬约束】
    - 所有活动地点与设施只能使用下方提供的【园区实景与设施】或【parkMapTopology 已识别分区】，严禁虚构园区不存在的场馆、水域或机械。
-   - 若提供了 parkMapTopology，请按相邻分区（adjacentZones）和推荐步行线顺序编排 schedule，严禁跨区折返跑，并在 supportNotes 中注明转场步行距离与雨天室内备选点位。
-   - 若参与人数（${demand.peopleCount}人）大于单个分区承载能力，必须强制拆分为 A/B（或 A/B/C）小组交叉轮转。
+   - 【严格按真实道路与点位实况规划】：必须认真阅读 parkMapTopology.zones 中每个分区的实况描述（content、capacity、indoorOutdoor）与 parkMapTopology.roadEdges（真实可步行道路/过桥通道及步行分钟数）。转场必须沿连通道路与桥梁推进，严禁隔湖/隔水跨区直连；并在 supportNotes 中写明具体转场步行分钟数、经由桥梁或主干道提示，以及雨天室内备选点位。
+   - 【严禁路线重复与折返跑（核心约束）】：schedule 必须沿着单向顺/逆时针环线或单线向前推进！不同时间段严禁重复访问同一个功能分区或绕回已走过的区域（例如不要第2步去作坊区、第3步去萌宠园、第4步又回到作坊区）。若参与人数（${demand.peopleCount}人）超出单个分区承载力需要 A/B 组轮换，必须合并在一个连续的大时间段内“同区双点位（如工坊内A做手工+B做石磨）同步交换完成”，不得把同一片区拆到不相邻的时段反复折返！
+   - 最后一环「结营返程」应就近安排在末站邻近集散区或顺路出入口完成，不要从园区另一端长距离折回起点的开营点。
 2. 【群体差异化与方案方向】
    - 受众群体策略：${profileObj ? `${profileObj.label}（${profileObj.guidance}）` : '请结合受众年龄段合理匹配难度与节奏'}。
    - 用户指定方案方向：${directionStr || '均衡兼顾体验感与落地效率'}。

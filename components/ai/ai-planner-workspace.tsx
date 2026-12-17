@@ -58,14 +58,17 @@ import {
   buildInitialMapMarkersFromPlan,
   buildInitialRainyMarkersFromPlan,
   detectCalendarDateConflicts,
+  extractRoadEdgesFromMarkers,
   isMarkersOutOfSyncWithSchedule,
   renderAnnotatedMapToDataUrl,
   renderPlanWechatPosterToDataUrl,
   syncPlanSectionsWithSchedule,
   syncScheduleFromMarkers,
+  type ParkMapRoadEdge,
   type ParkRouteTemplate,
 } from '@/lib/park-map-route';
 import { ParkMapRouteEditor } from '@/components/ai/park-map-route-editor';
+import { ParkMapZoneAnnotator } from '@/components/ai/park-map-zone-annotator';
 import type {
   KnowledgeEntry,
   KnowledgeScope,
@@ -232,6 +235,7 @@ type ParkMapData = {
   overallLayoutSummary: string;
   walkingRoutes: string[];
   zones: ParkMapZoneItem[];
+  roadEdges?: ParkMapRoadEdge[];
   updatedAt?: string;
   updatedBy?: string;
 };
@@ -387,6 +391,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const routeAutoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [routeTemplates, setRouteTemplates] = useState<ParkRouteTemplate[]>([]);
   const [savingTemplate, setSavingTemplate] = useState(false);
+  const [savingRoadEdges, setSavingRoadEdges] = useState(false);
   const [aiReady, setAiReady] = useState(false);
   const [warehouseMaterials, setWarehouseMaterials] = useState<WarehouseMaterialLite[]>([]);
   const [showInternalPicker, setShowInternalPicker] = useState(false);
@@ -1659,6 +1664,64 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     [currentPlan, parkMap, canEdit, routeTemplates]
   );
 
+  const handleSaveRoadEdgesFromMarkers = useCallback(
+    async (markers: PlanMapMarker[]) => {
+      if (!parkMap) return;
+      if (!canEdit) {
+        setFeedback({ type: 'error', text: '请先使用管理员或编辑人员账号登录后保存园区路网' });
+        return;
+      }
+      setSavingRoadEdges(true);
+      try {
+        const extracted = extractRoadEdgesFromMarkers(
+          markers,
+          parkMap.zones || [],
+          parkMap.roadEdges || []
+        );
+        if (extracted.addedCount === 0 && extracted.updatedCount === 0) {
+          setFeedback({
+            type: 'error',
+            text: '当前路线相邻点位未形成有效路段，无法沉淀园区道路',
+          });
+          return;
+        }
+        const res = await fetch('/api/ai-knowledge/park-map', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'save',
+            mapName: parkMap.mapName,
+            imageDataUrl: parkMap.imageDataUrl,
+            overallLayoutSummary: parkMap.overallLayoutSummary,
+            walkingRoutes: parkMap.walkingRoutes,
+            zones: parkMap.zones,
+            roadEdges: extracted.roadEdges,
+            autoImportZones: false,
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          parkMap?: ParkMapData;
+          error?: string;
+        };
+        if (!res.ok || !data.parkMap) {
+          setFeedback({ type: 'error', text: data.error || '保存园区路网失败' });
+          return;
+        }
+        setParkMap(data.parkMap);
+        setFeedback({
+          type: 'success',
+          text: `已将当前调整好的真实道路沉淀至园区路网（新增 ${extracted.addedCount} 条、更新 ${extracted.updatedCount} 条）！后续新建或重置路线将自动沿园路走向规划。`,
+        });
+      } catch {
+        setFeedback({ type: 'error', text: '保存园区路网时网络异常，请重试' });
+      } finally {
+        setSavingRoadEdges(false);
+      }
+    },
+    [parkMap, canEdit]
+  );
+
   const handleDeleteRouteTemplate = useCallback(
     async (id: string) => {
       if (!canEdit) {
@@ -1847,8 +1910,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         mapName={parkMap.mapName}
         planTitle={`${currentPlan.docTitle}${isRainy ? '（雨天室内备选线）' : ''}`}
         zones={parkMap.zones}
+        roadEdges={parkMap.roadEdges}
         markers={activeMarkers}
         routeStyle={activeStyle}
+        onSaveRoadEdgesFromMarkers={handleSaveRoadEdgesFromMarkers}
+        savingRoadEdges={savingRoadEdges}
         onRouteStyleChange={(style) => {
           setRouteDirty(true);
           setCurrentPlan((prev) =>
@@ -2335,6 +2401,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       setMapDraft({
         ...parkMap,
         zones: parkMap.zones.map((z) => ({ ...z, selected: true })),
+        roadEdges: parkMap.roadEdges || [],
       });
     } else {
       setMapDraft({
@@ -2343,6 +2410,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         overallLayoutSummary: '',
         walkingRoutes: [],
         zones: [],
+        roadEdges: [],
       });
     }
     setShowParkMapModal(true);
@@ -2431,6 +2499,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       setMapDraft({
         ...data.parkMap,
         zones: (data.parkMap.zones || []).map((z) => ({ ...z, selected: true })),
+        roadEdges: data.parkMap.roadEdges || [],
       });
       if (data.recognized) {
         setMapNotice({
@@ -2471,6 +2540,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           overallLayoutSummary: mapDraft.overallLayoutSummary,
           walkingRoutes: mapDraft.walkingRoutes,
           zones: mapDraft.zones.filter((z) => z.title.trim()),
+          roadEdges: mapDraft.roadEdges || [],
           autoImportZones: selectedTitles.length > 0,
           selectedTitles,
         }),
@@ -4427,11 +4497,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       已生效园区地图：{parkMap.mapName}
                     </span>
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-white text-emerald-800 border border-emerald-200 font-bold">
-                      {parkMap.zones.length} 个功能分区 · {parkMap.walkingRoutes.length} 条推荐动线
+                      {parkMap.zones.length} 个功能分区 · {parkMap.walkingRoutes.length} 条推荐动线 · {(parkMap.roadEdges || []).length} 条真实道路
                     </span>
                   </div>
                   <p className="text-[11px] text-emerald-800/90 line-clamp-2">
-                    {parkMap.overallLayoutSummary || 'AI 生成方案时将自动参照园区功能分区与相邻动线，杜绝折返与虚构场地。'}
+                    {parkMap.overallLayoutSummary || 'AI 生成方案时将自动参照园区功能分区、真实道路与相邻动线，杜绝折返与虚构场地。'}
                   </p>
                 </div>
               </div>
@@ -4441,7 +4511,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   onClick={openParkMapModal}
                   className="px-3 py-1.5 rounded-xl bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-900 text-xs font-bold flex-shrink-0"
                 >
-                  管理地图 / 识别分区
+                  地图打点 / 道路与分区管理
                 </button>
               )}
             </div>
@@ -5025,17 +5095,17 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
       {/* ==================== 园区地图导入与 AI 分区识别弹窗 ==================== */}
       {showParkMapModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
-          <div className="w-full max-w-4xl bg-white rounded-2xl border border-stone-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="px-5 py-4 border-b border-stone-100 flex items-center justify-between bg-emerald-50/60">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/50 backdrop-blur-xs">
+          <div className="w-full max-w-6xl bg-white rounded-2xl border border-stone-200 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+            <div className="px-5 py-3.5 border-b border-stone-100 flex items-center justify-between bg-emerald-50/60">
               <div className="flex items-center gap-2">
                 <MapIcon className="w-5 h-5 text-emerald-700" />
                 <div>
                   <h3 className="text-sm font-extrabold text-stone-900">
-                    园区地图导入与 AI 功能分区识别
+                    园区地图打点、道路标定与 AI 功能分区识别
                   </h3>
                   <p className="text-[11px] text-stone-500">
-                    上传园区导览图/平面图后自动识别各功能分区与相邻动线，让 AI 策划方案不折返、不编造场地
+                    支持在地图上直接打点、填写各点位实况描述、连接真实步行道路与过桥耗时，让 AI 生成的路线沿道路走、时间准、不重复
                   </p>
                 </div>
               </div>
@@ -5157,6 +5227,32 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   }`}
                 >
                   {mapNotice.text}
+                </div>
+              )}
+
+              {/* 可视化地图打点、实况描述与真实道路连线工作台 */}
+              {mapDraft.imageDataUrl && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-extrabold text-stone-900">
+                      景区点位可视化打点、实况标注与真实道路连线
+                    </h4>
+                    <span className="text-[11px] text-stone-500">
+                      所有修改将在点击底部「保存地图并同步至园区设施库」后生效
+                    </span>
+                  </div>
+                  <ParkMapZoneAnnotator
+                    imageDataUrl={mapDraft.imageDataUrl}
+                    mapName={mapDraft.mapName}
+                    zones={mapDraft.zones}
+                    roadEdges={mapDraft.roadEdges || []}
+                    onZonesChange={(nextZones) =>
+                      setMapDraft((prev) => ({ ...prev, zones: nextZones }))
+                    }
+                    onRoadEdgesChange={(nextEdges) =>
+                      setMapDraft((prev) => ({ ...prev, roadEdges: nextEdges }))
+                    }
+                  />
                 </div>
               )}
 

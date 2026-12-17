@@ -14,6 +14,18 @@ export type Point2D = {
   y: number;
 };
 
+export type ParkMapRoadPathType = 'road' | 'bridge' | 'indoor';
+
+export type ParkMapRoadEdge = {
+  id: string;
+  fromZone: string;
+  toZone: string;
+  walkingMinutes: number;
+  pathType?: ParkMapRoadPathType;
+  note?: string;
+  waypoints: Point2D[];
+};
+
 export type ParkRouteTemplate = {
   id: string;
   name: string;
@@ -52,6 +64,7 @@ export type ParkMapSource = {
   imageDataUrl: string;
   overallLayoutSummary?: string;
   zones: ParkMapZoneCoord[];
+  roadEdges?: ParkMapRoadEdge[];
 };
 
 function clampCoord(val: number, min: number, max: number): number {
@@ -224,6 +237,7 @@ export function buildInitialMapMarkersFromPlan(
   const steps = Array.isArray(plan.schedule) ? plan.schedule : [];
   const zones = parkMap?.zones || [];
   const placed: { x: number; y: number }[] = [];
+  const matchedTitles: string[] = [];
   const markers: PlanMapMarker[] = [];
 
   for (let i = 0; i < steps.length; i += 1) {
@@ -255,6 +269,7 @@ export function buildInitialMapMarkersFromPlan(
     }
 
     placed.push({ x, y });
+    matchedTitles.push(matched?.zone.title || step.location || '');
     markers.push({
       id: `stop-${i + 1}`,
       order: i + 1,
@@ -266,6 +281,11 @@ export function buildInitialMapMarkersFromPlan(
       location: step.location || matched?.zone.title || '园区点位',
       note: '',
     });
+  }
+
+  // 若园区配置了真实道路网络，按 Dijkstra 最短步行路网自动沿道路/桥梁填充折点
+  if (parkMap?.roadEdges && parkMap.roadEdges.length > 0 && markers.length >= 2) {
+    return reindexMarkers(applyRoadNetworkWaypointsToMarkers(markers, parkMap, matchedTitles));
   }
 
   return markers;
@@ -715,40 +735,48 @@ export function buildInitialRainyMarkersFromPlan(
       ? sanitizeRouteMarkers(plan.mapRouteMarkers)
       : buildInitialMapMarkersFromPlan(plan, parkMap);
 
-  if (indoorZones.length === 0) {
-    return baseMarkers.map((m, idx) => ({
-      ...m,
-      id: `rainy-stop-${idx + 1}`,
-      waypointsToNext: undefined,
-    }));
-  }
-
-  return reindexMarkers(
-    baseMarkers.map((m, idx) => {
-      const matched = matchBestZone(m.location, m.activityName, indoorZones);
-      if (matched) {
-        const coords = inferZoneCoordinates(matched.zone, matched.index, indoorZones.length);
-        return {
+  const result =
+    indoorZones.length === 0
+      ? baseMarkers.map((m, idx) => ({
           ...m,
           id: `rainy-stop-${idx + 1}`,
-          x: coords.x,
-          y: coords.y,
-          location: matched.zone.title,
           waypointsToNext: undefined,
-        };
-      }
-      const fallbackZone = indoorZones[idx % indoorZones.length];
-      const coords = inferZoneCoordinates(fallbackZone, idx % indoorZones.length, indoorZones.length);
-      return {
-        ...m,
-        id: `rainy-stop-${idx + 1}`,
-        x: idx === 0 ? m.x : coords.x,
-        y: idx === 0 ? m.y : coords.y,
-        location: idx === 0 ? m.location : `${fallbackZone.title}（室内备选）`,
-        waypointsToNext: undefined,
-      };
-    })
-  );
+        }))
+      : reindexMarkers(
+          baseMarkers.map((m, idx) => {
+            const matched = matchBestZone(m.location, m.activityName, indoorZones);
+            if (matched) {
+              const coords = inferZoneCoordinates(matched.zone, matched.index, indoorZones.length);
+              return {
+                ...m,
+                id: `rainy-stop-${idx + 1}`,
+                x: coords.x,
+                y: coords.y,
+                location: matched.zone.title,
+                waypointsToNext: undefined,
+              };
+            }
+            const fallbackZone = indoorZones[idx % indoorZones.length];
+            const coords = inferZoneCoordinates(
+              fallbackZone,
+              idx % indoorZones.length,
+              indoorZones.length
+            );
+            return {
+              ...m,
+              id: `rainy-stop-${idx + 1}`,
+              x: idx === 0 ? m.x : coords.x,
+              y: idx === 0 ? m.y : coords.y,
+              location: idx === 0 ? m.location : `${fallbackZone.title}（室内备选）`,
+              waypointsToNext: undefined,
+            };
+          })
+        );
+
+  if (parkMap?.roadEdges && parkMap.roadEdges.length > 0 && result.length >= 2) {
+    return reindexMarkers(applyRoadNetworkWaypointsToMarkers(result, parkMap));
+  }
+  return result;
 }
 
 type RectBox = { left: number; right: number; top: number; bottom: number };
@@ -1950,6 +1978,372 @@ export function syncMarkersFromSchedule(
   });
 
   return reindexMarkers(cleaned);
+}
+
+function normalizeRoadPathType(raw: unknown): ParkMapRoadPathType {
+  if (raw === 'bridge' || raw === 'indoor') return raw;
+  return 'road';
+}
+
+function normalizeZoneKey(name: string): string {
+  return name.trim().toLowerCase().replace(/[\s()（）【】[\]·、，,.-]/g, '');
+}
+
+function resolveCanonicalZoneTitle(rawName: string, zones: ParkMapZoneCoord[]): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return '';
+  if (!zones.length) return trimmed;
+  const exact = zones.find((z) => normalizeZoneKey(z.title) === normalizeZoneKey(trimmed));
+  if (exact) return exact.title.trim();
+  const matched = matchBestZone(trimmed, '', zones);
+  return matched ? matched.zone.title.trim() : trimmed;
+}
+
+/**
+ * 清洗并规范化园区真实道路连线数据（限制 80 条、折点坐标限制在 2..98）
+ */
+export function sanitizeRoadEdges(raw: unknown): ParkMapRoadEdge[] {
+  if (!Array.isArray(raw)) return [];
+  const result: ParkMapRoadEdge[] = [];
+  const seenKeys = new Set<string>();
+
+  for (let i = 0; i < raw.length && result.length < 80; i += 1) {
+    const item = raw[i] as Partial<ParkMapRoadEdge> | null | undefined;
+    if (!item || typeof item !== 'object') continue;
+    const fromZone = String(item.fromZone || '').trim().slice(0, 80);
+    const toZone = String(item.toZone || '').trim().slice(0, 80);
+    if (!fromZone || !toZone) continue;
+    const fromKey = normalizeZoneKey(fromZone);
+    const toKey = normalizeZoneKey(toZone);
+    if (!fromKey || !toKey || fromKey === toKey) continue;
+
+    const edgeKey = fromKey < toKey ? `${fromKey}::${toKey}` : `${toKey}::${fromKey}`;
+    if (seenKeys.has(edgeKey)) continue;
+    seenKeys.add(edgeKey);
+
+    const rawMins = Number(item.walkingMinutes);
+    const walkingMinutes = Number.isFinite(rawMins)
+      ? Math.max(1, Math.min(60, Math.round(rawMins)))
+      : 4;
+
+    const waypoints: Point2D[] = [];
+    if (Array.isArray(item.waypoints)) {
+      for (const wp of item.waypoints) {
+        if (waypoints.length >= 20) break;
+        if (!wp || typeof wp !== 'object') continue;
+        const nx = Number((wp as Point2D).x);
+        const ny = Number((wp as Point2D).y);
+        if (!Number.isFinite(nx) || !Number.isFinite(ny)) continue;
+        waypoints.push({
+          x: clampCoord(nx, 2, 98),
+          y: clampCoord(ny, 2, 98),
+        });
+      }
+    }
+
+    const note = typeof item.note === 'string' ? item.note.trim().slice(0, 160) : '';
+    result.push({
+      id:
+        typeof item.id === 'string' && item.id.trim()
+          ? item.id.trim().slice(0, 64)
+          : `road-${i + 1}`,
+      fromZone,
+      toZone,
+      walkingMinutes,
+      pathType: normalizeRoadPathType(item.pathType),
+      ...(note ? { note } : {}),
+      waypoints,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * 在园区真实道路网络中按 Dijkstra 寻找两个分区之间的最短可行步行路径
+ */
+export function findParkRoadPath(
+  fromZoneTitle: string,
+  toZoneTitle: string,
+  parkMap: ParkMapSource | null
+): {
+  waypoints: Point2D[];
+  walkingMinutes: number;
+  viaZones: string[];
+  matchedEdges: ParkMapRoadEdge[];
+} | null {
+  const edges = parkMap?.roadEdges || [];
+  if (!edges.length) return null;
+  const zones = parkMap?.zones || [];
+
+  const canonicalStart = resolveCanonicalZoneTitle(fromZoneTitle, zones);
+  const canonicalEnd = resolveCanonicalZoneTitle(toZoneTitle, zones);
+  if (!canonicalStart || !canonicalEnd) return null;
+  if (normalizeZoneKey(canonicalStart) === normalizeZoneKey(canonicalEnd)) return null;
+
+  type AdjItem = {
+    to: string;
+    edge: ParkMapRoadEdge;
+    reversed: boolean;
+    weight: number;
+  };
+  const adj = new Map<string, AdjItem[]>();
+  const displayTitleByNode = new Map<string, string>();
+  const coordByNode = new Map<string, Point2D>();
+
+  zones.forEach((z, idx) => {
+    const key = normalizeZoneKey(z.title);
+    if (!key) return;
+    displayTitleByNode.set(key, z.title.trim());
+    coordByNode.set(key, inferZoneCoordinates(z, idx, zones.length));
+  });
+
+  for (const edge of edges) {
+    const fromCanonical = resolveCanonicalZoneTitle(edge.fromZone, zones);
+    const toCanonical = resolveCanonicalZoneTitle(edge.toZone, zones);
+    const fromKey = normalizeZoneKey(fromCanonical);
+    const toKey = normalizeZoneKey(toCanonical);
+    if (!fromKey || !toKey || fromKey === toKey) continue;
+    if (!displayTitleByNode.has(fromKey)) displayTitleByNode.set(fromKey, fromCanonical);
+    if (!displayTitleByNode.has(toKey)) displayTitleByNode.set(toKey, toCanonical);
+
+    const w = Math.max(1, Number(edge.walkingMinutes) || 4);
+    const listA = adj.get(fromKey) || [];
+    listA.push({ to: toKey, edge, reversed: false, weight: w });
+    adj.set(fromKey, listA);
+
+    const listB = adj.get(toKey) || [];
+    listB.push({ to: fromKey, edge, reversed: true, weight: w });
+    adj.set(toKey, listB);
+  }
+
+  const startKey = normalizeZoneKey(canonicalStart);
+  const endKey = normalizeZoneKey(canonicalEnd);
+  if (!adj.has(startKey) || !adj.has(endKey)) return null;
+
+  const dist = new Map<string, number>();
+  const prev = new Map<string, { from: string; item: AdjItem }>();
+  const visited = new Set<string>();
+  dist.set(startKey, 0);
+
+  while (true) {
+    let curr: string | null = null;
+    let currDist = Number.POSITIVE_INFINITY;
+    for (const [node, d] of dist.entries()) {
+      if (!visited.has(node) && d < currDist) {
+        currDist = d;
+        curr = node;
+      }
+    }
+    if (!curr || curr === endKey) break;
+    visited.add(curr);
+
+    for (const item of adj.get(curr) || []) {
+      if (visited.has(item.to)) continue;
+      const alt = currDist + item.weight;
+      if (alt < (dist.get(item.to) ?? Number.POSITIVE_INFINITY)) {
+        dist.set(item.to, alt);
+        prev.set(item.to, { from: curr, item });
+      }
+    }
+  }
+
+  if (!prev.has(endKey)) return null;
+
+  const steps: { from: string; item: AdjItem }[] = [];
+  let cursor = endKey;
+  while (cursor !== startKey) {
+    const p = prev.get(cursor);
+    if (!p) break;
+    steps.push(p);
+    cursor = p.from;
+  }
+  steps.reverse();
+
+  const waypoints: Point2D[] = [];
+  const viaZones: string[] = [];
+  const matchedEdges: ParkMapRoadEdge[] = [];
+  let totalMinutes = 0;
+
+  for (let i = 0; i < steps.length; i += 1) {
+    const { item } = steps[i];
+    totalMinutes += Math.max(1, Number(item.edge.walkingMinutes) || 4);
+    matchedEdges.push(item.edge);
+
+    const edgePts = item.reversed
+      ? [...(item.edge.waypoints || [])].reverse()
+      : [...(item.edge.waypoints || [])];
+    for (const pt of edgePts) {
+      waypoints.push({ x: clampCoord(pt.x, 2, 98), y: clampCoord(pt.y, 2, 98) });
+    }
+
+    if (i < steps.length - 1) {
+      const midTitle = displayTitleByNode.get(item.to);
+      if (midTitle) viaZones.push(midTitle);
+      const midCoord = coordByNode.get(item.to);
+      if (midCoord) {
+        waypoints.push({ x: clampCoord(midCoord.x, 2, 98), y: clampCoord(midCoord.y, 2, 98) });
+      }
+    }
+  }
+
+  return {
+    waypoints,
+    walkingMinutes: totalMinutes,
+    viaZones,
+    matchedEdges,
+  };
+}
+
+function applyRoadNetworkWaypointsToMarkers(
+  markers: PlanMapMarker[],
+  parkMap: ParkMapSource,
+  preferredZoneTitles?: string[]
+): PlanMapMarker[] {
+  const zones = parkMap.zones || [];
+  return markers.map((m, idx) => {
+    if (idx >= markers.length - 1) return { ...m, waypointsToNext: undefined };
+    const next = markers[idx + 1];
+    const fromTitle =
+      preferredZoneTitles?.[idx] ||
+      matchBestZone(m.location, m.activityName, zones)?.zone.title ||
+      m.location;
+    const toTitle =
+      preferredZoneTitles?.[idx + 1] ||
+      matchBestZone(next.location, next.activityName, zones)?.zone.title ||
+      next.location;
+
+    const found = findParkRoadPath(fromTitle, toTitle, parkMap);
+    if (!found || found.waypoints.length === 0) return m;
+
+    return {
+      ...m,
+      waypointsToNext: found.waypoints.map((pt, wIdx) => ({
+        id: `${m.id}-road-wp-${wIdx + 1}`,
+        x: clampCoord(pt.x, 2, 98),
+        y: clampCoord(pt.y, 2, 98),
+      })),
+    };
+  });
+}
+
+/**
+ * 估算两个相邻站点之间的步行耗时：优先查园区道路网，其次按折线长度换算
+ */
+export function estimateSegmentWalkingMinutes(
+  from: PlanMapMarker,
+  to: PlanMapMarker,
+  parkMap: ParkMapSource | null
+): {
+  minutes: number;
+  source: 'road_network' | 'distance_estimate';
+  viaZones: string[];
+  note?: string;
+} {
+  const zones = parkMap?.zones || [];
+  const fromTitle =
+    matchBestZone(from.location, from.activityName, zones)?.zone.title || from.location;
+  const toTitle =
+    matchBestZone(to.location, to.activityName, zones)?.zone.title || to.location;
+
+  const found = findParkRoadPath(fromTitle, toTitle, parkMap);
+  if (found) {
+    const firstNote = found.matchedEdges.find((e) => e.note)?.note;
+    return {
+      minutes: found.walkingMinutes,
+      source: 'road_network',
+      viaZones: found.viaZones,
+      ...(firstNote ? { note: firstNote } : {}),
+    };
+  }
+
+  const segPts = getSegmentPoints(from, to);
+  let len = 0;
+  for (let i = 0; i < segPts.length - 1; i += 1) {
+    len += Math.hypot(segPts[i + 1].x - segPts[i].x, segPts[i + 1].y - segPts[i].y);
+  }
+  const minutes = Math.max(1, Math.min(25, Math.round(len * 0.14)));
+  return {
+    minutes,
+    source: 'distance_estimate',
+    viaZones: [],
+  };
+}
+
+/**
+ * 将方案图上用户手工调整好的折线走势，一键沉淀为园区真实可复用路网（roadEdges）
+ */
+export function extractRoadEdgesFromMarkers(
+  markers: PlanMapMarker[],
+  zones: ParkMapZoneCoord[],
+  existingEdges: ParkMapRoadEdge[] = []
+): {
+  roadEdges: ParkMapRoadEdge[];
+  addedCount: number;
+  updatedCount: number;
+} {
+  const nextEdges = existingEdges.map((e) => ({
+    ...e,
+    waypoints: e.waypoints.map((w) => ({ ...w })),
+  }));
+  let addedCount = 0;
+  let updatedCount = 0;
+
+  for (let i = 0; i < markers.length - 1; i += 1) {
+    const m1 = markers[i];
+    const m2 = markers[i + 1];
+    const cleanLoc1 =
+      m1.location.trim().replace(/（.*?）|\(.*?\)/g, '').trim() || m1.location.trim();
+    const cleanLoc2 =
+      m2.location.trim().replace(/（.*?）|\(.*?\)/g, '').trim() || m2.location.trim();
+
+    const fromZone =
+      matchBestZone(m1.location, m1.activityName, zones)?.zone.title.trim() || cleanLoc1;
+    const toZone =
+      matchBestZone(m2.location, m2.activityName, zones)?.zone.title.trim() || cleanLoc2;
+
+    const fromKey = normalizeZoneKey(fromZone);
+    const toKey = normalizeZoneKey(toZone);
+    if (!fromKey || !toKey || fromKey === toKey) continue;
+
+    const rawWaypoints = (m1.waypointsToNext || []).map((w) => ({
+      x: clampCoord(w.x, 2, 98),
+      y: clampCoord(w.y, 2, 98),
+    }));
+
+    const existingIdx = nextEdges.findIndex((e) => {
+      const ekFrom = normalizeZoneKey(e.fromZone);
+      const ekTo = normalizeZoneKey(e.toZone);
+      return (
+        (ekFrom === fromKey && ekTo === toKey) || (ekFrom === toKey && ekTo === fromKey)
+      );
+    });
+
+    if (existingIdx >= 0) {
+      const target = nextEdges[existingIdx];
+      const sameDirection = normalizeZoneKey(target.fromZone) === fromKey;
+      target.waypoints = sameDirection ? rawWaypoints : [...rawWaypoints].reverse();
+      updatedCount += 1;
+    } else {
+      const est = estimateSegmentWalkingMinutes(m1, m2, null);
+      nextEdges.push({
+        id: createId('road'),
+        fromZone,
+        toZone,
+        walkingMinutes: est.minutes,
+        pathType: 'road',
+        note: '从方案调整线路沉淀',
+        waypoints: rawWaypoints,
+      });
+      addedCount += 1;
+    }
+  }
+
+  return {
+    roadEdges: sanitizeRoadEdges(nextEdges),
+    addedCount,
+    updatedCount,
+  };
 }
 
 /**

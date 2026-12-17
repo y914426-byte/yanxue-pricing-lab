@@ -21,6 +21,9 @@ import {
   clearAllWaypoints,
   clearSegmentWaypoints,
   detectCalendarDateConflicts,
+  estimateSegmentWalkingMinutes,
+  extractRoadEdgesFromMarkers,
+  findParkRoadPath,
   getSegmentPoints,
   insertMarkerAfter,
   insertWaypointOnSegment,
@@ -31,6 +34,7 @@ import {
   removeMarkerCleanly,
   removeWaypointFromSegment,
   samplePolylineAtFraction,
+  sanitizeRoadEdges,
   sanitizeRouteMarkers,
   syncMarkersFromSchedule,
   syncPlanSectionsWithSchedule,
@@ -871,5 +875,131 @@ const kwMatch = matchResourcesForDemand(
 );
 assert.equal(kwMatch.internalCases[0].id, 'case-tea');
 assert.ok(kwMatch.internalCases[0].score > kwMatch.internalCases[1].score);
+
+// 20. 园区真实道路网清洗、Dijkstra 多跳最短路寻路、自动沿路填充折点与沉淀回写
+const sanitizedRoads = sanitizeRoadEdges([
+  {
+    id: 'r1',
+    fromZone: '北门主入口',
+    toZone: '北门主入口',
+    walkingMinutes: 3,
+    waypoints: [],
+  },
+  {
+    id: 'r2',
+    fromZone: '北门主入口',
+    toZone: '西门步道',
+    walkingMinutes: 4,
+    pathType: 'road',
+    note: '沿永钢大道南侧步行',
+    waypoints: [{ x: 35, y: 22 }, { x: 24, y: 38 }],
+  },
+  {
+    id: 'r3',
+    fromZone: '西门步道',
+    toZone: '肥米粒萌宠乐园',
+    walkingMinutes: 6,
+    pathType: 'bridge',
+    note: '走西侧南桥过水系，严禁穿湖',
+    waypoints: [{ x: 16, y: 65 }, { x: 28, y: 74 }],
+  },
+  // 反向重复边应被去重
+  {
+    id: 'r2-dup',
+    fromZone: '西门步道',
+    toZone: '北门主入口',
+    walkingMinutes: 9,
+    waypoints: [],
+  },
+]);
+assert.equal(sanitizedRoads.length, 2);
+
+const roadParkMap = {
+  mapName: '江南农耕文化园实景图',
+  imageDataUrl: '',
+  zones: [
+    { title: '北门主入口', x: 56, y: 18 },
+    { title: '西门步道', x: 18, y: 45 },
+    { title: '肥米粒萌宠乐园', x: 42, y: 72 },
+  ],
+  roadEdges: sanitizedRoads,
+};
+
+const forwardPath = findParkRoadPath('北门主入口', '肥米粒萌宠乐园', roadParkMap);
+assert.ok(forwardPath);
+assert.equal(forwardPath.walkingMinutes, 10);
+assert.deepEqual(forwardPath.viaZones, ['西门步道']);
+// 多跳依次拼接 r2 的 2 个折点 + 中间点 西门步道(18,45) + r3 的 2 个折点
+assert.equal(forwardPath.waypoints.length, 5);
+assert.deepEqual(forwardPath.waypoints[0], { x: 35, y: 22 });
+
+const reversePath = findParkRoadPath('肥米粒萌宠乐园', '北门主入口', roadParkMap);
+assert.ok(reversePath);
+assert.equal(reversePath.walkingMinutes, 10);
+assert.deepEqual(reversePath.waypoints[0], { x: 28, y: 74 });
+
+const routedMarkers = buildInitialMapMarkersFromPlan(
+  {
+    ...samplePlan,
+    mapRouteMarkers: undefined,
+    schedule: [
+      {
+        timeRange: '09:30-10:00',
+        duration: '30分钟',
+        activityName: '集合入园',
+        location: '北门主入口',
+        goalAndContent: '入园',
+        supportNotes: '引导',
+      },
+      {
+        timeRange: '10:00-11:00',
+        duration: '60分钟',
+        activityName: '萌宠喂养',
+        location: '肥米粒萌宠乐园',
+        goalAndContent: '互动',
+        supportNotes: '安全',
+      },
+    ],
+  },
+  roadParkMap
+);
+assert.equal(routedMarkers.length, 2);
+assert.equal(routedMarkers[0].waypointsToNext?.length, 5);
+
+const roadWalkEst = estimateSegmentWalkingMinutes(routedMarkers[0], routedMarkers[1], roadParkMap);
+assert.equal(roadWalkEst.source, 'road_network');
+assert.equal(roadWalkEst.minutes, 10);
+assert.equal(roadWalkEst.viaZones[0], '西门步道');
+
+const fallbackWalkEst = estimateSegmentWalkingMinutes(routedMarkers[0], routedMarkers[1], null);
+assert.equal(fallbackWalkEst.source, 'distance_estimate');
+assert.ok(fallbackWalkEst.minutes >= 1);
+
+const extractedBack = extractRoadEdgesFromMarkers(
+  [
+    {
+      ...routedMarkers[0],
+      location: '北门主入口',
+      waypointsToNext: [{ id: 'w1', x: 50, y: 30 }],
+    },
+    {
+      id: 'stop-new',
+      order: 2,
+      x: 68,
+      y: 55,
+      timeRange: '10:30-11:30',
+      duration: '60分钟',
+      activityName: '非遗作坊',
+      location: '作坊街',
+    },
+  ],
+  roadParkMap.zones,
+  sanitizedRoads
+);
+assert.equal(extractedBack.addedCount, 1);
+assert.equal(extractedBack.roadEdges.length, 3);
+const addedEdge = extractedBack.roadEdges.find((e) => e.toZone === '作坊街');
+assert.ok(addedEdge);
+assert.equal(addedEdge.waypoints.length, 1);
 
 console.log('Passed: demand auto-extract, resource matching, audience profiles, dual-edition export & park-map route tests.');
