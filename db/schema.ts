@@ -326,6 +326,7 @@ export const knowledgeEntries = sqliteTable(
   'knowledge_entries',
   {
     id: text('id').primaryKey(),
+    ownerEmail: text('owner_email').notNull().default(''),
     scope: text('scope').notNull(),
     title: text('title').notNull(),
     category: text('category').notNull().default('通用'),
@@ -340,13 +341,22 @@ export const knowledgeEntries = sqliteTable(
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
-  (t) => [index('idx_knowledge_entries_scope_active').on(t.scope, t.isActive, t.updatedAt)]
+  (t) => [
+    index('idx_knowledge_entries_scope_active').on(t.scope, t.isActive, t.updatedAt),
+    index('idx_knowledge_entries_owner_scope_active').on(
+      t.ownerEmail,
+      t.scope,
+      t.isActive,
+      t.updatedAt
+    ),
+  ]
 );
 
 export const aiGeneratedPlans = sqliteTable(
   'ai_generated_plans',
   {
     id: text('id').primaryKey(),
+    ownerEmail: text('owner_email').notNull().default(''),
     title: text('title').notNull(),
     demandJson: text('demand_json').notNull(),
     planJson: text('plan_json').notNull(),
@@ -356,5 +366,8 @@ export const aiGeneratedPlans = sqliteTable(
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
-  (t) => [index('idx_ai_generated_plans_created').on(t.createdAt)]
+  (t) => [
+    index('idx_ai_generated_plans_created').on(t.createdAt),
+    index('idx_ai_generated_plans_owner_created').on(t.ownerEmail, t.updatedAt, t.createdAt),
+  ]
 );

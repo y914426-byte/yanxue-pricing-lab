@@ -1,10 +1,9 @@
 import { getDb } from '@/db';
 import { authReply, getGoogleUser, sameOrigin } from '@/lib/google-auth';
-import { checkCalendarUserRole } from '@/lib/calendar-auth';
-import { isAdminGoogleUser } from '@/lib/admin-auth';
 import {
   ensureKnowledgeSchema,
   mapKnowledgeRow,
+  normalizeOwnerEmail,
   type KnowledgeScope,
 } from '@/lib/ai-planner';
 import { syncParkResourceToParkMap } from '@/app/api/ai-knowledge/park-map/route';
@@ -39,19 +38,21 @@ function sanitizeImages(raw: unknown): string[] {
   return out;
 }
 
-async function requireEditorOrAdmin(request: Request) {
+async function requireSignedInUser(request: Request) {
   const db = getDb();
   const user = await getGoogleUser(request, () => db);
   if (!user) return null;
-  if (isAdminGoogleUser(user)) return { user, db, isAdmin: true };
-  const role = await checkCalendarUserRole(db, user.email);
-  if (!role.canEdit && !role.isAdmin) return null;
-  return { user, db, isAdmin: role.isAdmin };
+  return { user, ownerEmail: normalizeOwnerEmail(user.email), db };
 }
 
 export async function GET(request: Request) {
   try {
-    const db = getDb();
+    const auth = await requireSignedInUser(request);
+    if (!auth) {
+      return authReply({ error: '请先登录后再使用知识库功能' }, 401);
+    }
+
+    const { db, ownerEmail } = auth;
     await ensureKnowledgeSchema(db);
 
     const url = new URL(request.url);
@@ -59,7 +60,8 @@ export async function GET(request: Request) {
     const q = (url.searchParams.get('q') || '').trim().toLowerCase();
 
     const rowsRes = await db
-      .prepare('SELECT * FROM knowledge_entries ORDER BY updated_at DESC LIMIT 300')
+      .prepare('SELECT * FROM knowledge_entries WHERE owner_email = ? ORDER BY updated_at DESC LIMIT 300')
+      .bind(ownerEmail)
       .all<Parameters<typeof mapKnowledgeRow>[0]>();
     const allItems = (rowsRes.results || []).map(mapKnowledgeRow);
 
@@ -80,17 +82,7 @@ export async function GET(request: Request) {
       return true;
     });
 
-    const user = await getGoogleUser(request, () => db);
-    let canEdit = false;
-    if (user) {
-      if (isAdminGoogleUser(user)) canEdit = true;
-      else {
-        const role = await checkCalendarUserRole(db, user.email);
-        canEdit = role.canEdit || role.isAdmin;
-      }
-    }
-
-    return authReply({ items: filtered, counts, canEdit });
+    return authReply({ items: filtered, counts, canEdit: true, userEmail: ownerEmail });
   } catch (err) {
     return authReply(
       { error: err instanceof Error ? err.message : '读取知识库失败' },
@@ -102,28 +94,34 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
   try {
-    const auth = await requireEditorOrAdmin(request);
-    if (!auth) return authReply({ error: '请先使用管理员或编辑人员 Google 账号登录后再操作知识库' }, 403);
+    const auth = await requireSignedInUser(request);
+    if (!auth) return authReply({ error: '请先登录后再操作知识库' }, 401);
 
-    const { db, user } = auth;
+    const { db, user, ownerEmail } = auth;
     await ensureKnowledgeSchema(db);
 
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body) return authReply({ error: '请求参数无效' }, 400);
 
-    // 快捷动作：一键将现有研学方案库同步沉淀至内部案例库
+    // 快捷动作：一键将当前账号下的研学方案库同步沉淀至内部案例库
     if (body.action === 'sync_internal_schemes') {
       const schemesRes = await db
-        .prepare('SELECT id, title, file_name, raw_text FROM scheme_documents ORDER BY updated_at DESC LIMIT 50')
+        .prepare(
+          'SELECT id, title, file_name, raw_text FROM scheme_documents WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 50'
+        )
+        .bind(user.userId)
         .all<{ id: string; title: string; file_name: string; raw_text: string }>();
       const existingRes = await db
-        .prepare("SELECT id FROM knowledge_entries WHERE id LIKE 'scheme-sync-%'")
+        .prepare("SELECT id FROM knowledge_entries WHERE owner_email = ? AND id LIKE 'scheme-sync-%'")
+        .bind(ownerEmail)
         .all<{ id: string }>();
       const existingIds = new Set((existingRes.results || []).map((r) => r.id));
 
       const now = new Date().toISOString();
       const toInsert = (schemesRes.results || []).filter(
-        (s) => !existingIds.has(`scheme-sync-${s.id}`)
+        (s) =>
+          !existingIds.has(`scheme-sync-${ownerEmail}-${s.id}`) &&
+          !existingIds.has(`scheme-sync-${s.id}`)
       );
 
       if (toInsert.length > 0) {
@@ -132,15 +130,16 @@ export async function POST(request: Request) {
             db
               .prepare(
                 `INSERT INTO knowledge_entries
-                 (id, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, is_active, created_by, created_at, updated_at)
-                 VALUES (?, 'internal_case', ?, '历史研学方案沉淀', '内部方案,历史案例', '', '', '', ?, ?, 1, ?, ?, ?)`
+                 (id, owner_email, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, is_active, created_by, created_at, updated_at)
+                 VALUES (?, ?, 'internal_case', ?, '历史研学方案沉淀', '内部方案,历史案例', '', '', '', ?, ?, 1, ?, ?, ?)`
               )
               .bind(
-                `scheme-sync-${s.id}`,
+                `scheme-sync-${ownerEmail}-${s.id}`,
+                ownerEmail,
                 s.title,
                 s.raw_text.slice(0, 6000),
                 `研学方案库：${s.file_name}`,
-                user.email,
+                ownerEmail,
                 now,
                 now
               )
@@ -175,11 +174,12 @@ export async function POST(request: Request) {
     await db
       .prepare(
         `INSERT INTO knowledge_entries
-         (id, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, images_json, is_active, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+         (id, owner_email, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, images_json, is_active, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
       )
       .bind(
         id,
+        ownerEmail,
         scope,
         title,
         category,
@@ -190,7 +190,7 @@ export async function POST(request: Request) {
         content,
         String(body.sourceName || '').trim().slice(0, 100),
         imagesJson,
-        user.email,
+        ownerEmail,
         now,
         now
       )
@@ -209,7 +209,7 @@ export async function POST(request: Request) {
           seasonHint,
           content,
         },
-        user.email
+        ownerEmail
       );
     }
 
@@ -225,10 +225,10 @@ export async function POST(request: Request) {
 export async function PATCH(request: Request) {
   if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
   try {
-    const auth = await requireEditorOrAdmin(request);
-    if (!auth) return authReply({ error: '仅管理员或授权编辑者可修改知识库' }, 403);
+    const auth = await requireSignedInUser(request);
+    if (!auth) return authReply({ error: '请先登录后再修改知识库' }, 401);
 
-    const { db } = auth;
+    const { db, ownerEmail } = auth;
     await ensureKnowledgeSchema(db);
 
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
@@ -236,8 +236,8 @@ export async function PATCH(request: Request) {
     if (!id || !body) return authReply({ error: '缺少条目 ID' }, 400);
 
     const existing = await db
-      .prepare('SELECT * FROM knowledge_entries WHERE id = ?')
-      .bind(id)
+      .prepare('SELECT * FROM knowledge_entries WHERE id = ? AND owner_email = ?')
+      .bind(id, ownerEmail)
       .first<Parameters<typeof mapKnowledgeRow>[0]>();
     if (!existing) return authReply({ error: '未找到对应知识条目' }, 404);
 
@@ -276,7 +276,7 @@ export async function PATCH(request: Request) {
       .prepare(
         `UPDATE knowledge_entries
          SET scope = ?, title = ?, category = ?, tags = ?, capacity = ?, duration_hint = ?, season_hint = ?, content = ?, source_name = ?, images_json = ?, is_active = ?, updated_at = ?
-         WHERE id = ?`
+         WHERE id = ? AND owner_email = ?`
       )
       .bind(
         scope,
@@ -291,7 +291,8 @@ export async function PATCH(request: Request) {
         imagesJson,
         isActive,
         now,
-        id
+        id,
+        ownerEmail
       )
       .run();
 
@@ -310,13 +311,13 @@ export async function PATCH(request: Request) {
             seasonHint: nextSeasonHint,
             content: nextContent,
           },
-          auth.user.email
+          ownerEmail
         );
       } else {
-        await syncParkResourceToParkMap(db, 'delete', { title: existing.title }, auth.user.email);
+        await syncParkResourceToParkMap(db, 'delete', { title: existing.title }, ownerEmail);
       }
     } else if (existing.scope === 'park_resource') {
-      await syncParkResourceToParkMap(db, 'delete', { title: existing.title }, auth.user.email);
+      await syncParkResourceToParkMap(db, 'delete', { title: existing.title }, ownerEmail);
     }
 
     return authReply({ ok: true });
@@ -331,26 +332,33 @@ export async function PATCH(request: Request) {
 export async function DELETE(request: Request) {
   if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
   try {
-    const auth = await requireEditorOrAdmin(request);
-    if (!auth) return authReply({ error: '仅管理员或授权编辑者可删除知识条目' }, 403);
+    const auth = await requireSignedInUser(request);
+    if (!auth) return authReply({ error: '请先登录后再删除知识条目' }, 401);
 
     const url = new URL(request.url);
     const id = (url.searchParams.get('id') || '').trim();
     if (!id) return authReply({ error: '缺少条目 ID' }, 400);
 
     const existing = await auth.db
-      .prepare('SELECT scope, title FROM knowledge_entries WHERE id = ?')
-      .bind(id)
+      .prepare('SELECT scope, title FROM knowledge_entries WHERE id = ? AND owner_email = ?')
+      .bind(id, auth.ownerEmail)
       .first<{ scope: string; title: string }>();
 
-    await auth.db.prepare('DELETE FROM knowledge_entries WHERE id = ?').bind(id).run();
+    if (!existing) {
+      return authReply({ error: '未找到对应知识条目' }, 404);
+    }
 
-    if (existing?.scope === 'park_resource' && existing.title) {
+    await auth.db
+      .prepare('DELETE FROM knowledge_entries WHERE id = ? AND owner_email = ?')
+      .bind(id, auth.ownerEmail)
+      .run();
+
+    if (existing.scope === 'park_resource' && existing.title) {
       await syncParkResourceToParkMap(
         auth.db,
         'delete',
         { title: existing.title },
-        auth.user.email
+        auth.ownerEmail
       );
     }
 

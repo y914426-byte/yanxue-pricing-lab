@@ -1,7 +1,11 @@
 import { getDb } from '@/db';
 import { authReply, getGoogleUser, sameOrigin } from '@/lib/google-auth';
-import { checkCalendarUserRole } from '@/lib/calendar-auth';
-import { ensureAdminSchema, isAdminGoogleUser } from '@/lib/admin-auth';
+import { ensureAdminSchema } from '@/lib/admin-auth';
+import {
+  isLegacyOwnerEmail,
+  normalizeOwnerEmail,
+  routeTemplatesSettingKey,
+} from '@/lib/ai-planner';
 import {
   sanitizeRouteMarkers,
   type ParkRouteTemplate,
@@ -11,12 +15,11 @@ export const dynamic = 'force-dynamic';
 
 export const PARK_ROUTE_TEMPLATES_KEY = 'park_route_templates';
 
-async function getUserEditPermission(db: D1Database, request: Request) {
+async function requireSignedInUser(request: Request) {
+  const db = getDb();
   const user = await getGoogleUser(request, () => db);
-  if (!user) return { user: null, canEdit: false };
-  if (isAdminGoogleUser(user)) return { user, canEdit: true };
-  const role = await checkCalendarUserRole(db, user.email);
-  return { user, canEdit: role.canEdit || role.isAdmin };
+  if (!user) return null;
+  return { user, ownerEmail: normalizeOwnerEmail(user.email), db };
 }
 
 function sanitizeTemplates(raw: unknown): ParkRouteTemplate[] {
@@ -46,15 +49,30 @@ function sanitizeTemplates(raw: unknown): ParkRouteTemplate[] {
   return list.slice(0, 30);
 }
 
-async function readTemplates(db: D1Database): Promise<ParkRouteTemplate[]> {
+async function readTemplates(db: D1Database, ownerEmail: string): Promise<ParkRouteTemplate[]> {
   try {
     await ensureAdminSchema(db);
+    const normalizedOwner = normalizeOwnerEmail(ownerEmail);
+    const scopedKey = routeTemplatesSettingKey(normalizedOwner);
     const row = await db
       .prepare('SELECT value FROM site_settings WHERE key = ? LIMIT 1')
-      .bind(PARK_ROUTE_TEMPLATES_KEY)
+      .bind(scopedKey)
       .first<{ value: string }>();
-    if (!row?.value) return [];
-    return sanitizeTemplates(JSON.parse(row.value));
+    if (row?.value) {
+      return sanitizeTemplates(JSON.parse(row.value));
+    }
+    if (isLegacyOwnerEmail(normalizedOwner)) {
+      const legacyRow = await db
+        .prepare('SELECT value FROM site_settings WHERE key = ? LIMIT 1')
+        .bind(PARK_ROUTE_TEMPLATES_KEY)
+        .first<{ value: string }>();
+      if (legacyRow?.value) {
+        const templates = sanitizeTemplates(JSON.parse(legacyRow.value));
+        await writeTemplates(db, templates, normalizedOwner, new Date().toISOString());
+        return templates;
+      }
+    }
+    return [];
   } catch {
     return [];
   }
@@ -63,10 +81,11 @@ async function readTemplates(db: D1Database): Promise<ParkRouteTemplate[]> {
 async function writeTemplates(
   db: D1Database,
   templates: ParkRouteTemplate[],
-  userEmail: string,
+  ownerEmail: string,
   now: string
 ) {
   await ensureAdminSchema(db);
+  const normalizedOwner = normalizeOwnerEmail(ownerEmail);
   await db
     .prepare(
       `INSERT INTO site_settings (key, value, updated_by, updated_at)
@@ -76,16 +95,24 @@ async function writeTemplates(
          updated_by = excluded.updated_by,
          updated_at = excluded.updated_at`
     )
-    .bind(PARK_ROUTE_TEMPLATES_KEY, JSON.stringify(templates.slice(0, 30)), userEmail, now)
+    .bind(
+      routeTemplatesSettingKey(normalizedOwner),
+      JSON.stringify(templates.slice(0, 30)),
+      normalizedOwner,
+      now
+    )
     .run();
 }
 
 export async function GET(request: Request) {
   try {
-    const db = getDb();
-    const { canEdit } = await getUserEditPermission(db, request);
-    const templates = await readTemplates(db);
-    return authReply({ ok: true, templates, canEdit });
+    const auth = await requireSignedInUser(request);
+    if (!auth) {
+      return authReply({ error: '请先登录后再查看路线模板' }, 401);
+    }
+    const { db, ownerEmail } = auth;
+    const templates = await readTemplates(db, ownerEmail);
+    return authReply({ ok: true, templates, canEdit: true });
   } catch (err) {
     return authReply(
       { error: err instanceof Error ? err.message : '读取路线模板失败' },
@@ -97,11 +124,11 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
   try {
-    const db = getDb();
-    const { user, canEdit } = await getUserEditPermission(db, request);
-    if (!user || !canEdit) {
-      return authReply({ error: '请先使用管理员或授权编辑者账号登录后再保存路线模板' }, 403);
+    const auth = await requireSignedInUser(request);
+    if (!auth) {
+      return authReply({ error: '请先登录后再保存路线模板' }, 401);
     }
+    const { db, ownerEmail } = auth;
 
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body) return authReply({ error: '请求格式无效' }, 400);
@@ -126,16 +153,16 @@ export async function POST(request: Request) {
       routeStyle: body.routeStyle === 'smooth' ? 'smooth' : 'polyline',
       markers,
       updatedAt: now,
-      updatedBy: user.email,
+      updatedBy: ownerEmail,
     };
 
-    const existing = await readTemplates(db);
+    const existing = await readTemplates(db, ownerEmail);
     const nextTemplates = [
       template,
       ...existing.filter((t) => t.id !== template.id),
     ].slice(0, 30);
 
-    await writeTemplates(db, nextTemplates, user.email, now);
+    await writeTemplates(db, nextTemplates, ownerEmail, now);
 
     return authReply({ ok: true, template, templates: nextTemplates });
   } catch (err) {
@@ -149,20 +176,20 @@ export async function POST(request: Request) {
 export async function DELETE(request: Request) {
   if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
   try {
-    const db = getDb();
-    const { user, canEdit } = await getUserEditPermission(db, request);
-    if (!user || !canEdit) {
-      return authReply({ error: '仅管理员或授权编辑者可删除路线模板' }, 403);
+    const auth = await requireSignedInUser(request);
+    if (!auth) {
+      return authReply({ error: '请先登录后再删除路线模板' }, 401);
     }
+    const { db, ownerEmail } = auth;
 
     const url = new URL(request.url);
     const id = (url.searchParams.get('id') || '').trim();
     if (!id) return authReply({ error: '缺少模板 ID' }, 400);
 
-    const existing = await readTemplates(db);
+    const existing = await readTemplates(db, ownerEmail);
     const nextTemplates = existing.filter((t) => t.id !== id);
     const now = new Date().toISOString();
-    await writeTemplates(db, nextTemplates, user.email, now);
+    await writeTemplates(db, nextTemplates, ownerEmail, now);
 
     return authReply({ ok: true, templates: nextTemplates });
   } catch (err) {

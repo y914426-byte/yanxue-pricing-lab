@@ -1,7 +1,5 @@
 import { getDb } from '@/db';
 import { authReply, getGoogleUser, sameOrigin } from '@/lib/google-auth';
-import { checkCalendarUserRole } from '@/lib/calendar-auth';
-import { isAdminGoogleUser } from '@/lib/admin-auth';
 
 export const dynamic = 'force-dynamic';
 
@@ -124,16 +122,7 @@ export async function POST(request: Request) {
     const db = getDb();
     const user = await getGoogleUser(request, () => db);
     if (!user) {
-      return authReply({ error: '请先使用管理员或编辑人员 Google 账号登录后再导入抖音内容' }, 403);
-    }
-
-    let canEdit = isAdminGoogleUser(user);
-    if (!canEdit) {
-      const role = await checkCalendarUserRole(db, user.email);
-      canEdit = role.canEdit || role.isAdmin;
-    }
-    if (!canEdit) {
-      return authReply({ error: '当前账号无编辑知识库权限' }, 403);
+      return authReply({ error: '请先登录后再导入抖音内容' }, 401);
     }
 
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;

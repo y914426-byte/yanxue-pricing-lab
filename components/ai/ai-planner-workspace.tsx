@@ -41,7 +41,9 @@ import {
   Image as ImageIcon,
   Sun,
   CloudRain,
+  Lock,
 } from 'lucide-react';
+import { GoogleSignIn } from '@/components/google-sign-in';
 import { compressImageToWebpDataUrl } from '@/lib/image-compress';
 import {
   downloadOfficialWordDoc,
@@ -146,15 +148,42 @@ type SavedPlanRecord = {
   updatedAt?: string;
 };
 
-const LOCAL_DRAFT_PLAN_KEY = 'yanxue_planner_last_plan_v1';
-const LOCAL_ROUTE_TEMPLATES_KEY = 'yanxue_park_route_templates_v1';
-const LOCAL_CUSTOM_KEYWORDS_KEY = 'yanxue_planner_custom_keywords_v1';
+const LEGACY_DRAFT_PLAN_KEY = 'yanxue_planner_last_plan_v1';
+const LEGACY_ROUTE_TEMPLATES_KEY = 'yanxue_park_route_templates_v1';
+const LEGACY_CUSTOM_KEYWORDS_KEY = 'yanxue_planner_custom_keywords_v1';
+const LEGACY_OWNER_EMAIL = 'y914426@gmail.com';
 const DEFAULT_SAVED_KEYWORDS = ['不要游戏对抗', '围炉煮茶', '可带走伴手礼', '适合穿正装'];
 
-function readLocalCustomKeywords(): string[] {
-  if (typeof window === 'undefined') return DEFAULT_SAVED_KEYWORDS;
+function normalizeLocalOwnerKey(email?: string | null): string {
+  return typeof email === 'string' ? email.trim().toLowerCase() : '';
+}
+
+function getScopedStorageKey(prefix: string, ownerEmail: string): string {
+  return `${prefix}:${normalizeLocalOwnerKey(ownerEmail)}`;
+}
+
+function migrateLegacyLocalKeyOnce(legacyKey: string, nextKey: string, ownerEmail: string) {
+  if (typeof window === 'undefined') return;
+  if (normalizeLocalOwnerKey(ownerEmail) !== LEGACY_OWNER_EMAIL) return;
   try {
-    const raw = window.localStorage.getItem(LOCAL_CUSTOM_KEYWORDS_KEY);
+    if (!window.localStorage.getItem(nextKey)) {
+      const legacyVal = window.localStorage.getItem(legacyKey);
+      if (legacyVal) {
+        window.localStorage.setItem(nextKey, legacyVal);
+      }
+    }
+    window.localStorage.removeItem(legacyKey);
+  } catch {
+    // 忽略本地存储异常
+  }
+}
+
+function readLocalCustomKeywords(ownerEmail: string): string[] {
+  if (typeof window === 'undefined' || !ownerEmail) return DEFAULT_SAVED_KEYWORDS;
+  try {
+    const key = getScopedStorageKey('yanxue_planner_custom_keywords_v2', ownerEmail);
+    migrateLegacyLocalKeyOnce(LEGACY_CUSTOM_KEYWORDS_KEY, key, ownerEmail);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return DEFAULT_SAVED_KEYWORDS;
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed)
@@ -165,22 +194,22 @@ function readLocalCustomKeywords(): string[] {
   }
 }
 
-function saveLocalCustomKeywords(keywords: string[]) {
-  if (typeof window === 'undefined') return;
+function saveLocalCustomKeywords(keywords: string[], ownerEmail: string) {
+  if (typeof window === 'undefined' || !ownerEmail) return;
   try {
-    window.localStorage.setItem(
-      LOCAL_CUSTOM_KEYWORDS_KEY,
-      JSON.stringify(keywords.slice(0, 50))
-    );
+    const key = getScopedStorageKey('yanxue_planner_custom_keywords_v2', ownerEmail);
+    window.localStorage.setItem(key, JSON.stringify(keywords.slice(0, 50)));
   } catch {
     // 忽略本地存储异常
   }
 }
 
-function readLocalRouteTemplates(): ParkRouteTemplate[] {
-  if (typeof window === 'undefined') return [];
+function readLocalRouteTemplates(ownerEmail: string): ParkRouteTemplate[] {
+  if (typeof window === 'undefined' || !ownerEmail) return [];
   try {
-    const raw = window.localStorage.getItem(LOCAL_ROUTE_TEMPLATES_KEY);
+    const key = getScopedStorageKey('yanxue_park_route_templates_v2', ownerEmail);
+    migrateLegacyLocalKeyOnce(LEGACY_ROUTE_TEMPLATES_KEY, key, ownerEmail);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as ParkRouteTemplate[]) : [];
@@ -189,27 +218,40 @@ function readLocalRouteTemplates(): ParkRouteTemplate[] {
   }
 }
 
-function saveLocalRouteTemplates(templates: ParkRouteTemplate[]) {
-  if (typeof window === 'undefined') return;
+function saveLocalRouteTemplates(templates: ParkRouteTemplate[], ownerEmail: string) {
+  if (typeof window === 'undefined' || !ownerEmail) return;
   try {
-    window.localStorage.setItem(
-      LOCAL_ROUTE_TEMPLATES_KEY,
-      JSON.stringify(templates.slice(0, 30))
-    );
+    const key = getScopedStorageKey('yanxue_park_route_templates_v2', ownerEmail);
+    window.localStorage.setItem(key, JSON.stringify(templates.slice(0, 30)));
   } catch {
     // 忽略本地存储异常
   }
 }
 
-function savePlanToLocalDraft(plan: OfficialStudyPlan) {
-  if (typeof window === 'undefined') return;
+function readPlanFromLocalDraft(ownerEmail: string): OfficialStudyPlan | null {
+  if (typeof window === 'undefined' || !ownerEmail) return null;
   try {
+    const key = getScopedStorageKey('yanxue_planner_last_plan_v2', ownerEmail);
+    migrateLegacyLocalKeyOnce(LEGACY_DRAFT_PLAN_KEY, key, ownerEmail);
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as OfficialStudyPlan | null;
+    return parsed && parsed.docTitle ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePlanToLocalDraft(plan: OfficialStudyPlan, ownerEmail: string) {
+  if (typeof window === 'undefined' || !ownerEmail) return;
+  try {
+    const key = getScopedStorageKey('yanxue_planner_last_plan_v2', ownerEmail);
     const slim: OfficialStudyPlan = {
       ...plan,
       routeMapImageDataUrl: undefined,
       rainyRouteMapImageDataUrl: undefined,
     };
-    window.localStorage.setItem(LOCAL_DRAFT_PLAN_KEY, JSON.stringify(slim));
+    window.localStorage.setItem(key, JSON.stringify(slim));
   } catch {
     // 忽略本地存储空间不足或隐私模式限制
   }
@@ -289,6 +331,15 @@ const SCOPE_META: Record<
 };
 
 export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: boolean }) {
+  const [authStatus, setAuthStatus] = useState<'loading' | 'authenticated' | 'unauthenticated'>(
+    'loading'
+  );
+  const [currentUser, setCurrentUser] = useState<{ email: string; displayName: string } | null>(
+    null
+  );
+  const [googleClientId, setGoogleClientId] = useState<string | null>(null);
+  const ownerKey = normalizeLocalOwnerKey(currentUser?.email);
+
   const [mainTab, setMainTab] = useState<MainTab>('planner');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -408,12 +459,65 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [historyPlans, setHistoryPlans] = useState<SavedPlanRecord[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
 
+  const handleUnauthorized = useCallback(() => {
+    setAuthStatus('unauthenticated');
+    setCurrentUser(null);
+    setCanEdit(false);
+    setKnowledgeItems([]);
+    setCounts({
+      park_resource: 0,
+      internal_case: 0,
+      external_reference: 0,
+      cost_pricing: 0,
+      total: 0,
+    });
+    setHistoryPlans([]);
+    setParkMap(null);
+    setRouteTemplates([]);
+    setCurrentPlan(null);
+  }, []);
+
+  const checkAuthSession = useCallback(async () => {
+    setAuthStatus('loading');
+    try {
+      const res = await fetch('/api/account', { cache: 'no-store' });
+      const data = (await res.json()) as {
+        clientId?: string | null;
+        user?: { email?: string; displayName?: string } | null;
+      };
+      if (typeof data?.clientId === 'string' && data.clientId) {
+        setGoogleClientId(data.clientId);
+      }
+      if (res.ok && data?.user?.email) {
+        setCurrentUser({
+          email: normalizeLocalOwnerKey(data.user.email),
+          displayName: data.user.displayName || data.user.email,
+        });
+        setCanEdit(true);
+        setAuthStatus('authenticated');
+      } else {
+        handleUnauthorized();
+      }
+    } catch {
+      handleUnauthorized();
+    }
+  }, [handleUnauthorized]);
+
+  useEffect(() => {
+    void checkAuthSession();
+  }, [checkAuthSession]);
+
   const loadKnowledge = useCallback(async () => {
+    if (authStatus !== 'authenticated' || !ownerKey) return;
     setKnowledgeLoading(true);
     try {
       const qs = new URLSearchParams();
       if (knowledgeQuery.trim()) qs.set('q', knowledgeQuery.trim());
       const res = await fetch(`/api/ai-knowledge?${qs.toString()}`, { cache: 'no-store' });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = (await res.json()) as {
         items?: KnowledgeEntry[];
         counts?: typeof counts;
@@ -428,22 +532,32 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     } finally {
       setKnowledgeLoading(false);
     }
-  }, [knowledgeQuery]);
+  }, [authStatus, ownerKey, knowledgeQuery, handleUnauthorized]);
 
   const loadPlannerHistory = useCallback(async () => {
+    if (authStatus !== 'authenticated' || !ownerKey) return;
     setHistoryLoading(true);
     try {
       const res = await fetch('/api/ai-planner', { cache: 'no-store' });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = (await res.json()) as {
         aiReady?: boolean;
         canEdit?: boolean;
         plans?: SavedPlanRecord[];
+        customKeywords?: string[] | null;
         warehouseMaterials?: WarehouseMaterialLite[];
       };
       if (res.ok) {
         setAiReady(Boolean(data.aiReady));
         setCanEdit(Boolean(data.canEdit));
         setHistoryPlans(data.plans || []);
+        if (Array.isArray(data.customKeywords)) {
+          setSavedKeywords(data.customKeywords);
+          saveLocalCustomKeywords(data.customKeywords, ownerKey);
+        }
         if (Array.isArray(data.warehouseMaterials)) {
           setWarehouseMaterials(data.warehouseMaterials);
         }
@@ -451,11 +565,16 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     } finally {
       setHistoryLoading(false);
     }
-  }, []);
+  }, [authStatus, ownerKey, handleUnauthorized]);
 
   const loadParkMap = useCallback(async () => {
+    if (authStatus !== 'authenticated' || !ownerKey) return;
     try {
       const res = await fetch('/api/ai-knowledge/park-map', { cache: 'no-store' });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = (await res.json()) as { parkMap?: ParkMapData | null };
       if (res.ok && data.parkMap) {
         setParkMap(data.parkMap);
@@ -465,36 +584,40 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     } catch {
       // ignore
     }
-  }, []);
+  }, [authStatus, ownerKey, handleUnauthorized]);
 
   const loadRouteTemplates = useCallback(async () => {
-    const localFallback = readLocalRouteTemplates();
+    if (authStatus !== 'authenticated' || !ownerKey) return;
+    const localFallback = readLocalRouteTemplates(ownerKey);
     if (localFallback.length > 0) {
       setRouteTemplates(localFallback);
     }
     try {
       const res = await fetch('/api/ai-knowledge/route-templates', { cache: 'no-store' });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = (await res.json()) as {
         ok?: boolean;
         templates?: ParkRouteTemplate[];
       };
       if (res.ok && Array.isArray(data.templates)) {
-        if (data.templates.length > 0 || localFallback.length === 0) {
-          setRouteTemplates(data.templates);
-          saveLocalRouteTemplates(data.templates);
-        }
+        setRouteTemplates(data.templates);
+        saveLocalRouteTemplates(data.templates, ownerKey);
       }
     } catch {
-      // 保留本地缓存模板
+      // 保留当前账号的本地缓存模板
     }
-  }, []);
+  }, [authStatus, ownerKey, handleUnauthorized]);
 
   useEffect(() => {
+    if (authStatus !== 'authenticated' || !ownerKey) return;
     void loadKnowledge();
     void loadPlannerHistory();
     void loadParkMap();
     void loadRouteTemplates();
-  }, [loadKnowledge, loadPlannerHistory, loadParkMap, loadRouteTemplates]);
+  }, [authStatus, ownerKey, loadKnowledge, loadPlannerHistory, loadParkMap, loadRouteTemplates]);
 
   // 接收浏览器「小红书研学剪藏插件」一键传回的图文数据
   useEffect(() => {
@@ -864,7 +987,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       setRouteLayer('sunny');
       setCheckedMaterials({});
       setRouteDirty(false);
-      savePlanToLocalDraft(generatedPlan);
+      savePlanToLocalDraft(generatedPlan, ownerKey);
       if (data.saved) {
         setRouteLastSavedAt(new Date().toTimeString().slice(0, 8));
       }
@@ -1032,24 +1155,38 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     }
   };
 
-  // 页面加载时从本地缓存恢复最近一次编辑的方案与常用关键词库
+  // 登录成功后，仅从当前账号隔离的本地缓存恢复最近一次编辑的方案与常用关键词库
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    setSavedKeywords(readLocalCustomKeywords());
-    try {
-      const raw = window.localStorage.getItem(LOCAL_DRAFT_PLAN_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as OfficialStudyPlan | null;
-      if (parsed && parsed.docTitle) {
-        setCurrentPlan((prev) => prev ?? parsed);
-      }
-    } catch {
-      // 忽略损坏的本地草稿
+    if (typeof window === 'undefined' || authStatus !== 'authenticated' || !ownerKey) return;
+    setSavedKeywords(readLocalCustomKeywords(ownerKey));
+    const draft = readPlanFromLocalDraft(ownerKey);
+    if (draft) {
+      setCurrentPlan((prev) => prev ?? draft);
     }
-  }, []);
+  }, [authStatus, ownerKey]);
+
+  const syncCustomKeywordsToServer = useCallback(
+    async (keywords: string[]) => {
+      if (authStatus !== 'authenticated' || !ownerKey) return;
+      try {
+        await fetch('/api/ai-planner', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'save_custom_keywords',
+            keywords,
+          }),
+        });
+      } catch {
+        // 本地缓存已保存，忽略网络同步瞬断
+      }
+    },
+    [authStatus, ownerKey]
+  );
 
   const handleImportKeywordsText = useCallback(
     (rawText: string) => {
+      if (!ownerKey) return;
       const parsed = parseImportedKeywords(rawText);
       if (parsed.length === 0) return;
 
@@ -1061,7 +1198,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           }
         }
         const trimmed = merged.slice(0, 50);
-        saveLocalCustomKeywords(trimmed);
+        saveLocalCustomKeywords(trimmed, ownerKey);
+        void syncCustomKeywordsToServer(trimmed);
         return trimmed;
       });
 
@@ -1080,7 +1218,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         text: `已导入并勾选 ${parsed.length} 个关键词：${parsed.slice(0, 5).join('、')}${parsed.length > 5 ? '…' : ''}`,
       });
     },
-    []
+    [ownerKey, syncCustomKeywordsToServer]
   );
 
   const handleImportKeywordsFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1096,9 +1234,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   };
 
   const handleRemoveSavedKeyword = (kw: string) => {
+    if (!ownerKey) return;
     setSavedKeywords((prev) => {
       const next = prev.filter((item) => item !== kw);
-      saveLocalCustomKeywords(next);
+      saveLocalCustomKeywords(next, ownerKey);
+      void syncCustomKeywordsToServer(next);
       return next;
     });
     setDemand((prev) => ({
@@ -1109,16 +1249,16 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
   const handleSavePlanRoute = useCallback(
     async (planToSave: OfficialStudyPlan | null, silent = false) => {
-      if (!planToSave) return;
-      savePlanToLocalDraft(planToSave);
+      if (!planToSave || !ownerKey) return;
+      savePlanToLocalDraft(planToSave, ownerKey);
 
       if (!canEdit) {
         setRouteDirty(false);
         setRouteLastSavedAt(new Date().toTimeString().slice(0, 8));
         if (!silent) {
           setFeedback({
-            type: 'success',
-            text: '当前路线已暂存至本机浏览器，刷新页面不会丢失；如需同步到「历史生成档案」，请先登录授权账号。',
+            type: 'error',
+            text: '当前登录态失效，请重新登录后再保存。',
           });
         }
         return;
@@ -1142,6 +1282,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
             rainyMapRouteStyle: planToSave.rainyMapRouteStyle,
           }),
         });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
         const data = (await res.json()) as {
           ok?: boolean;
           id?: string;
@@ -1161,7 +1305,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         setCurrentPlan((prev) =>
           prev ? { ...prev, id: savedId, mapRouteMarkers: savedPlan.mapRouteMarkers, mapRouteStyle: savedPlan.mapRouteStyle } : prev
         );
-        savePlanToLocalDraft(savedPlan);
+        savePlanToLocalDraft(savedPlan, ownerKey);
         setRouteDirty(false);
         setRouteLastSavedAt(savedAtLabel);
 
@@ -1208,13 +1352,13 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         setSavingRoute(false);
       }
     },
-    [canEdit]
+    [canEdit, ownerKey, handleUnauthorized]
   );
 
-  // 调整路线后 1.5 秒自动保存（已登录且已归档的方案自动同步到云端，未登录则同步到本地草稿）
+  // 调整路线后 1.5 秒自动保存至当前操作账号
   useEffect(() => {
-    if (!routeDirty || !currentPlan) return;
-    savePlanToLocalDraft(currentPlan);
+    if (!routeDirty || !currentPlan || !ownerKey) return;
+    savePlanToLocalDraft(currentPlan, ownerKey);
     if (!canEdit || !currentPlan.id) return;
     if (routeAutoSaveTimerRef.current) {
       clearTimeout(routeAutoSaveTimerRef.current);
@@ -1227,10 +1371,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         clearTimeout(routeAutoSaveTimerRef.current);
       }
     };
-  }, [routeDirty, currentPlan, canEdit, handleSavePlanRoute]);
+  }, [routeDirty, currentPlan, canEdit, ownerKey, handleSavePlanRoute]);
 
   const handleSyncMarkersToSchedule = useCallback(() => {
-    if (!currentPlan) return;
+    if (!currentPlan || !ownerKey) return;
     const markers =
       currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
         ? currentPlan.mapRouteMarkers
@@ -1253,17 +1397,12 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     setCurrentPlan(updatedPlan);
     setEditingSchedule(false);
     setRouteDirty(true);
-    savePlanToLocalDraft(updatedPlan);
+    savePlanToLocalDraft(updatedPlan, ownerKey);
 
     if (canEdit) {
       void handleSavePlanRoute(updatedPlan, false);
-    } else {
-      setFeedback({
-        type: 'success',
-        text: `已将地图上的 ${markers.length} 个点位同步更新至方案时间轴、Word 正文与排程表（已暂存本地）。`,
-      });
     }
-  }, [currentPlan, parkMap, canEdit, handleSavePlanRoute]);
+  }, [currentPlan, parkMap, canEdit, ownerKey, handleSavePlanRoute]);
 
   const startEditingSchedule = useCallback(() => {
     if (!currentPlan) return;
@@ -1273,7 +1412,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   }, [currentPlan]);
 
   const handleSaveEditedSchedule = useCallback(() => {
-    if (!currentPlan) return;
+    if (!currentPlan || !ownerKey) return;
     const cleanedDraft = scheduleDraft
       .map((s) => ({
         timeRange: (s.timeRange || '').trim() || '待定',
@@ -1299,7 +1438,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     setCurrentPlan(updatedPlan);
     setEditingSchedule(false);
     setRouteDirty(true);
-    savePlanToLocalDraft(updatedPlan);
+    savePlanToLocalDraft(updatedPlan, ownerKey);
 
     if (canEdit) {
       void handleSavePlanRoute(updatedPlan, false);
@@ -1608,23 +1747,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       }
 
       const routeStyle = currentPlan.mapRouteStyle ?? 'polyline';
-      if (!canEdit) {
-        const localTpl: ParkRouteTemplate = {
-          id: `tpl-${Date.now()}`,
-          name,
-          description,
-          routeStyle,
-          markers,
-          updatedAt: new Date().toISOString(),
-        };
-        const nextList = [localTpl, ...routeTemplates].slice(0, 30);
-        setRouteTemplates(nextList);
-        saveLocalRouteTemplates(nextList);
-        setFeedback({
-          type: 'success',
-          text: `已将「${name}」暂存为本机路线模板（登录后可同步至团队云端模板库）。`,
-        });
-        return true;
+      if (!canEdit || !ownerKey) {
+        setFeedback({ type: 'error', text: '请先登录后再保存路线模板' });
+        return false;
       }
 
       setSavingTemplate(true);
@@ -1639,6 +1764,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
             markers,
           }),
         });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return false;
+        }
         const data = (await res.json()) as {
           ok?: boolean;
           templates?: ParkRouteTemplate[];
@@ -1650,7 +1779,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         }
         const nextList = data.templates || [];
         setRouteTemplates(nextList);
-        saveLocalRouteTemplates(nextList);
+        saveLocalRouteTemplates(nextList, ownerKey);
         setFeedback({
           type: 'success',
           text: `已保存园区路线模板「${name}」，后续新建方案可一键整线套用或仅套用折线！`,
@@ -1663,14 +1792,14 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         setSavingTemplate(false);
       }
     },
-    [currentPlan, parkMap, canEdit, routeTemplates]
+    [currentPlan, parkMap, canEdit, ownerKey, handleUnauthorized]
   );
 
   const handleSaveRoadEdgesFromMarkers = useCallback(
     async (markers: PlanMapMarker[]) => {
       if (!parkMap) return;
       if (!canEdit) {
-        setFeedback({ type: 'error', text: '请先使用管理员或编辑人员账号登录后保存园区路网' });
+        setFeedback({ type: 'error', text: '请先登录后再保存园区路网' });
         return;
       }
       setSavingRoadEdges(true);
@@ -1701,6 +1830,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
             autoImportZones: false,
           }),
         });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
         const data = (await res.json()) as {
           ok?: boolean;
           parkMap?: ParkMapData;
@@ -1721,15 +1854,13 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         setSavingRoadEdges(false);
       }
     },
-    [parkMap, canEdit]
+    [parkMap, canEdit, handleUnauthorized]
   );
 
   const handleDeleteRouteTemplate = useCallback(
     async (id: string) => {
-      if (!canEdit) {
-        const nextList = routeTemplates.filter((t) => t.id !== id);
-        setRouteTemplates(nextList);
-        saveLocalRouteTemplates(nextList);
+      if (!canEdit || !ownerKey) {
+        setFeedback({ type: 'error', text: '请先登录后再删除路线模板' });
         return;
       }
       try {
@@ -1737,19 +1868,23 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           `/api/ai-knowledge/route-templates?id=${encodeURIComponent(id)}`,
           { method: 'DELETE' }
         );
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
         const data = (await res.json()) as {
           ok?: boolean;
           templates?: ParkRouteTemplate[];
         };
         if (res.ok && data.ok && Array.isArray(data.templates)) {
           setRouteTemplates(data.templates);
-          saveLocalRouteTemplates(data.templates);
+          saveLocalRouteTemplates(data.templates, ownerKey);
         }
       } catch {
         setFeedback({ type: 'error', text: '删除路线模板失败' });
       }
     },
-    [canEdit, routeTemplates]
+    [canEdit, ownerKey, handleUnauthorized]
   );
 
   const handleGenerateWechatPoster = useCallback(async () => {
@@ -2610,6 +2745,53 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const scopedItems = knowledgeItems.filter((item) => item.scope === activeScope);
   const scopeInfo = SCOPE_META[activeScope];
 
+  if (authStatus === 'loading') {
+    return (
+      <div className="bg-white rounded-2xl border border-[#e5d5c3] p-10 text-center space-y-3">
+        <RefreshCw className="w-6 h-6 animate-spin text-[#183325] mx-auto" />
+        <p className="text-sm font-bold text-[#121212]">正在校验当前操作账号登录状态…</p>
+        <p className="text-xs text-[#7e7e7d]">已开启账号数据隔离，仅登录后可加载个人知识库与历史策划方案</p>
+      </div>
+    );
+  }
+
+  if (authStatus === 'unauthenticated' || !currentUser) {
+    return (
+      <div className="bg-white rounded-2xl border border-[#e5d5c3] p-6 sm:p-10 max-w-2xl mx-auto text-center space-y-5 shadow-sm">
+        <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center mx-auto">
+          <Lock className="w-6 h-6 text-amber-700" />
+        </div>
+        <div className="space-y-2">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-stone-100 text-stone-700 text-xs font-bold">
+            <span>仅限已登录账号使用 · 按账号独立保存数据</span>
+          </div>
+          <h2 className="text-xl font-extrabold text-[#121212]">
+            请先登录账号后再使用 AI 研学知识库与线路策划台
+          </h2>
+          <p className="text-xs sm:text-sm text-[#474645] leading-relaxed">
+            未登录访客无法查看或使用该区域的知识库、园区地图、路线模板、已生成方案及历史档案。
+            登录后，您配置与保存的全部内容将独立保存在您自己的操作账号中，与其他成员互不干扰。
+          </p>
+        </div>
+
+        <div className="pt-2 flex flex-col items-center gap-3">
+          {googleClientId ? (
+            <GoogleSignIn
+              clientId={googleClientId}
+              onSuccess={() => {
+                window.location.reload();
+              }}
+            />
+          ) : (
+            <p className="text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-4 py-2 rounded-xl">
+              请点击页面右上角「Google 登录」完成身份验证后刷新即可使用
+            </p>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       {/* 顶部标题与标签切换 */}
@@ -2667,11 +2849,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           })}
         </div>
 
-        {!canEdit && (
-          <span className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 px-3 py-1 rounded-full font-semibold">
-            当前为只读预览；如需修改知识库或存档，请先用管理员 Google 账号登录
-          </span>
-        )}
+        <span className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full font-semibold">
+          当前操作账号：{currentUser.email} · 数据独立保存
+        </span>
       </div>
 
       {feedback && (
@@ -4801,7 +4981,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                             setCurrentPlan(nextPlan);
                             setEditingSchedule(false);
                             setRouteDirty(false);
-                            savePlanToLocalDraft(nextPlan);
+                            savePlanToLocalDraft(nextPlan, ownerKey);
                             setPreviewMode('structured');
                             setMainTab('planner');
                           }}

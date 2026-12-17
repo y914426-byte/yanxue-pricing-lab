@@ -1,10 +1,14 @@
 import { env } from 'cloudflare:workers';
 import { getDb } from '@/db';
 import { authReply, getGoogleUser, sameOrigin } from '@/lib/google-auth';
-import { checkCalendarUserRole } from '@/lib/calendar-auth';
-import { ensureAdminSchema, isAdminGoogleUser } from '@/lib/admin-auth';
+import { ensureAdminSchema } from '@/lib/admin-auth';
 import { callOpenAIJson } from '@/lib/ai/openai';
-import { ensureKnowledgeSchema } from '@/lib/ai-planner';
+import {
+  ensureKnowledgeSchema,
+  isLegacyOwnerEmail,
+  normalizeOwnerEmail,
+  parkMapSettingKey,
+} from '@/lib/ai-planner';
 import {
   inferIndoorOutdoorFromResource,
   mergeParkResourcesIntoMapZones,
@@ -174,28 +178,48 @@ function normalizeParkMapRecord(raw: unknown): ParkMapRecord | null {
   };
 }
 
-export async function readParkMapRecord(db: D1Database): Promise<ParkMapRecord | null> {
+export async function readParkMapRecord(
+  db: D1Database,
+  ownerEmail: string
+): Promise<ParkMapRecord | null> {
   await ensureAdminSchema(db);
-  const row = await db
+  const normalizedOwner = normalizeOwnerEmail(ownerEmail);
+  const scopedKey = parkMapSettingKey(normalizedOwner);
+  let row = await db
     .prepare('SELECT value, updated_by, updated_at FROM site_settings WHERE key = ?')
-    .bind(PARK_MAP_SETTING_KEY)
+    .bind(scopedKey)
     .first<{ value: string; updated_by: string; updated_at: string }>();
+
+  let migratedFromLegacy = false;
+  if (!row?.value && isLegacyOwnerEmail(normalizedOwner)) {
+    row = await db
+      .prepare('SELECT value, updated_by, updated_at FROM site_settings WHERE key = ?')
+      .bind(PARK_MAP_SETTING_KEY)
+      .first<{ value: string; updated_by: string; updated_at: string }>();
+    migratedFromLegacy = Boolean(row?.value);
+  }
 
   if (!row?.value) return null;
   try {
     const parsed = JSON.parse(row.value) as Record<string, unknown>;
-    return normalizeParkMapRecord({
+    const normalized = normalizeParkMapRecord({
       ...parsed,
       updatedBy: parsed.updatedBy || row.updated_by,
       updatedAt: parsed.updatedAt || row.updated_at,
     });
+    if (normalized && migratedFromLegacy) {
+      await writeParkMapRecord(db, normalized, normalizedOwner);
+    }
+    return normalized;
   } catch {
     return null;
   }
 }
 
-async function writeParkMapRecord(db: D1Database, record: ParkMapRecord, userEmail: string) {
+async function writeParkMapRecord(db: D1Database, record: ParkMapRecord, ownerEmail: string) {
   await ensureAdminSchema(db);
+  const normalizedOwner = normalizeOwnerEmail(ownerEmail);
+  const scopedKey = parkMapSettingKey(normalizedOwner);
   const serialized = JSON.stringify(record);
   if (serialized.length > 1_800_000) {
     throw new Error('园区地图图片体积过大，请压缩至 1MB 以内再上传');
@@ -209,30 +233,32 @@ async function writeParkMapRecord(db: D1Database, record: ParkMapRecord, userEma
          updated_by = excluded.updated_by,
          updated_at = excluded.updated_at`
     )
-    .bind(PARK_MAP_SETTING_KEY, serialized, userEmail, record.updatedAt)
+    .bind(scopedKey, serialized, normalizedOwner, record.updatedAt)
     .run();
 }
 
-async function requireEditorOrAdmin(request: Request) {
+async function requireSignedInUser(request: Request) {
   const db = getDb();
   const user = await getGoogleUser(request, () => db);
   if (!user) return null;
-  if (isAdminGoogleUser(user)) return { user, db };
-  const role = await checkCalendarUserRole(db, user.email);
-  if (!role.canEdit && !role.isAdmin) return null;
-  return { user, db };
+  return { user, ownerEmail: normalizeOwnerEmail(user.email), db };
 }
 
-async function readActiveParkResourceItems(db: D1Database): Promise<ParkResourceSyncItem[]> {
+async function readActiveParkResourceItems(
+  db: D1Database,
+  ownerEmail: string
+): Promise<ParkResourceSyncItem[]> {
   await ensureKnowledgeSchema(db);
+  const normalizedOwner = normalizeOwnerEmail(ownerEmail);
   const res = await db
     .prepare(
       `SELECT id, title, category, tags, capacity, duration_hint, season_hint, content, updated_at
        FROM knowledge_entries
-       WHERE scope = 'park_resource' AND is_active = 1
+       WHERE owner_email = ? AND scope = 'park_resource' AND is_active = 1
        ORDER BY updated_at DESC
        LIMIT 200`
     )
+    .bind(normalizedOwner)
     .all<{
       id: string;
       title: string;
@@ -273,10 +299,12 @@ export async function syncParkResourceToParkMap(
     seasonHint?: string;
     content?: string;
   },
-  userEmail: string
+  ownerEmail: string
 ): Promise<void> {
   try {
-    const existingMap = await readParkMapRecord(db);
+    const normalizedOwner = normalizeOwnerEmail(ownerEmail);
+    if (!normalizedOwner) return;
+    const existingMap = await readParkMapRecord(db, normalizedOwner);
     if (!existingMap) return;
 
     const targetTitle = String(payload.title || '').trim().slice(0, 80);
@@ -351,22 +379,27 @@ export async function syncParkResourceToParkMap(
       zones: nextZones,
       roadEdges: sanitizeRoadEdges(nextRoadEdges),
       updatedAt: new Date().toISOString(),
-      updatedBy: userEmail || existingMap.updatedBy,
+      updatedBy: normalizedOwner || existingMap.updatedBy,
     };
-    await writeParkMapRecord(db, updatedRecord, userEmail || existingMap.updatedBy);
+    await writeParkMapRecord(db, updatedRecord, normalizedOwner);
   } catch {
     // 双向同步辅助异常不阻断知识库主保存流程
   }
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
-    const db = getDb();
-    const parkMap = await readParkMapRecord(db);
+    const auth = await requireSignedInUser(request);
+    if (!auth) {
+      return authReply({ error: '请先登录后再查看园区地图' }, 401);
+    }
+
+    const { db, ownerEmail } = auth;
+    const parkMap = await readParkMapRecord(db, ownerEmail);
     if (!parkMap) {
       return authReply({ ok: true, parkMap: null });
     }
-    const resources = await readActiveParkResourceItems(db);
+    const resources = await readActiveParkResourceItems(db, ownerEmail);
     const merged = mergeParkResourcesIntoMapZones(parkMap.zones, resources);
     return authReply({
       ok: true,
@@ -387,15 +420,15 @@ export async function POST(request: Request) {
   if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
 
   try {
-    const auth = await requireEditorOrAdmin(request);
+    const auth = await requireSignedInUser(request);
     if (!auth) {
       return authReply(
-        { error: '请先使用管理员或编辑人员 Google 账号登录后再操作园区地图' },
-        403
+        { error: '请先登录后再操作园区地图' },
+        401
       );
     }
 
-    const { db, user } = auth;
+    const { db, ownerEmail } = auth;
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body) return authReply({ error: '请求参数无效' }, 400);
 
@@ -404,11 +437,14 @@ export async function POST(request: Request) {
 
     if (action === 'delete') {
       await ensureAdminSchema(db);
-      await db.prepare('DELETE FROM site_settings WHERE key = ?').bind(PARK_MAP_SETTING_KEY).run();
+      await db.prepare('DELETE FROM site_settings WHERE key = ?').bind(parkMapSettingKey(ownerEmail)).run();
+      if (isLegacyOwnerEmail(ownerEmail)) {
+        await db.prepare('DELETE FROM site_settings WHERE key = ?').bind(PARK_MAP_SETTING_KEY).run();
+      }
       return authReply({ ok: true, parkMap: null });
     }
 
-    const existing = await readParkMapRecord(db);
+    const existing = await readParkMapRecord(db, ownerEmail);
 
     if (action === 'recognize') {
       const imageDataUrl = String(body.imageDataUrl || existing?.imageDataUrl || '').trim();
@@ -431,11 +467,11 @@ export async function POST(request: Request) {
         zones: existing?.zones || [],
         roadEdges: existing?.roadEdges || [],
         updatedAt: now,
-        updatedBy: user.email,
+        updatedBy: ownerEmail,
       };
 
       // 先确保地图图片已持久化到数据库，即使视觉识别失败也不丢失地图
-      await writeParkMapRecord(db, record, user.email);
+      await writeParkMapRecord(db, record, ownerEmail);
 
       const envObj = env as unknown as Record<string, unknown>;
       const apiKey = typeof envObj.OPENAI_API_KEY === 'string' ? envObj.OPENAI_API_KEY.trim() : '';
@@ -523,10 +559,10 @@ export async function POST(request: Request) {
           zones: parsedZones.length > 0 ? parsedZones : record.zones,
           roadEdges: parsedRoadEdges.length > 0 ? parsedRoadEdges : record.roadEdges,
           updatedAt: new Date().toISOString(),
-          updatedBy: user.email,
+          updatedBy: ownerEmail,
         };
 
-        await writeParkMapRecord(db, record, user.email);
+        await writeParkMapRecord(db, record, ownerEmail);
 
         return authReply({
           ok: true,
@@ -586,10 +622,10 @@ export async function POST(request: Request) {
       zones,
       roadEdges,
       updatedAt: now,
-      updatedBy: user.email,
+      updatedBy: ownerEmail,
     };
 
-    await writeParkMapRecord(db, record, user.email);
+    await writeParkMapRecord(db, record, ownerEmail);
 
     let importedCount = 0;
     let updatedCount = 0;
@@ -606,7 +642,8 @@ export async function POST(request: Request) {
         : zones;
 
       const existingRes = await db
-        .prepare("SELECT id, title FROM knowledge_entries WHERE scope = 'park_resource'")
+        .prepare("SELECT id, title FROM knowledge_entries WHERE owner_email = ? AND scope = 'park_resource'")
+        .bind(ownerEmail)
         .all<{ id: string; title: string }>();
       const existingByTitle = new Map<string, string>();
       for (const row of existingRes.results || []) {
@@ -654,7 +691,7 @@ export async function POST(request: Request) {
                 `UPDATE knowledge_entries
                  SET category = ?, tags = ?, capacity = ?, duration_hint = ?, season_hint = ?,
                      content = ?, source_name = ?, is_active = 1, updated_at = ?
-                 WHERE id = ?`
+                 WHERE id = ? AND owner_email = ?`
               )
               .bind(
                 z.category,
@@ -665,7 +702,8 @@ export async function POST(request: Request) {
                 enrichedContent.slice(0, 18000),
                 `园区地图识别：${record.mapName}`,
                 now,
-                existingId
+                existingId,
+                ownerEmail
               )
           );
         } else {
@@ -674,11 +712,12 @@ export async function POST(request: Request) {
             db
               .prepare(
                 `INSERT INTO knowledge_entries
-                 (id, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, is_active, created_by, created_at, updated_at)
-                 VALUES (?, 'park_resource', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+                 (id, owner_email, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, is_active, created_by, created_at, updated_at)
+                 VALUES (?, ?, 'park_resource', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
               )
               .bind(
                 crypto.randomUUID(),
+                ownerEmail,
                 z.title,
                 z.category,
                 tags,
@@ -687,7 +726,7 @@ export async function POST(request: Request) {
                 z.seasonHint,
                 enrichedContent.slice(0, 18000),
                 `园区地图识别：${record.mapName}`,
-                user.email,
+                ownerEmail,
                 now,
                 now
               )

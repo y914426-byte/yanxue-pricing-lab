@@ -71,6 +71,28 @@ export type PlannerDemandInput = {
 
 let knowledgeSchemaReady: Promise<void> | undefined;
 
+export const LEGACY_AI_PLANNER_OWNER_EMAIL = 'y914426@gmail.com';
+
+export function normalizeOwnerEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function isLegacyOwnerEmail(email: string): boolean {
+  return normalizeOwnerEmail(email) === LEGACY_AI_PLANNER_OWNER_EMAIL;
+}
+
+export function parkMapSettingKey(ownerEmail: string): string {
+  return `park_map_data:${normalizeOwnerEmail(ownerEmail)}`;
+}
+
+export function routeTemplatesSettingKey(ownerEmail: string): string {
+  return `park_route_templates:${normalizeOwnerEmail(ownerEmail)}`;
+}
+
+export function customKeywordsSettingKey(ownerEmail: string): string {
+  return `planner_custom_keywords:${normalizeOwnerEmail(ownerEmail)}`;
+}
+
 export async function ensureKnowledgeSchema(db: D1Database): Promise<void> {
   if (!knowledgeSchemaReady) {
     knowledgeSchemaReady = (async () => {
@@ -78,6 +100,7 @@ export async function ensureKnowledgeSchema(db: D1Database): Promise<void> {
         .prepare(
           `CREATE TABLE IF NOT EXISTS knowledge_entries (
             id TEXT PRIMARY KEY NOT NULL,
+            owner_email TEXT NOT NULL DEFAULT '',
             scope TEXT NOT NULL,
             title TEXT NOT NULL,
             category TEXT NOT NULL DEFAULT '通用',
@@ -104,6 +127,14 @@ export async function ensureKnowledgeSchema(db: D1Database): Promise<void> {
         // 列已存在时忽略
       }
 
+      try {
+        await db
+          .prepare("ALTER TABLE knowledge_entries ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''")
+          .run();
+      } catch {
+        // 列已存在时忽略
+      }
+
       await db
         .prepare(
           'CREATE INDEX IF NOT EXISTS idx_knowledge_entries_scope_active ON knowledge_entries(scope, is_active, updated_at)'
@@ -112,8 +143,15 @@ export async function ensureKnowledgeSchema(db: D1Database): Promise<void> {
 
       await db
         .prepare(
+          'CREATE INDEX IF NOT EXISTS idx_knowledge_entries_owner_scope_active ON knowledge_entries(owner_email, scope, is_active, updated_at)'
+        )
+        .run();
+
+      await db
+        .prepare(
           `CREATE TABLE IF NOT EXISTS ai_generated_plans (
             id TEXT PRIMARY KEY NOT NULL,
+            owner_email TEXT NOT NULL DEFAULT '',
             title TEXT NOT NULL,
             demand_json TEXT NOT NULL,
             plan_json TEXT NOT NULL,
@@ -126,111 +164,47 @@ export async function ensureKnowledgeSchema(db: D1Database): Promise<void> {
         )
         .run();
 
+      try {
+        await db
+          .prepare("ALTER TABLE ai_generated_plans ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''")
+          .run();
+      } catch {
+        // 列已存在时忽略
+      }
+
       await db
         .prepare(
           'CREATE INDEX IF NOT EXISTS idx_ai_generated_plans_created ON ai_generated_plans(created_at)'
         )
         .run();
 
-      const countRow = await db
-        .prepare('SELECT COUNT(*) AS cnt FROM knowledge_entries')
-        .first<{ cnt: number }>();
+      await db
+        .prepare(
+          'CREATE INDEX IF NOT EXISTS idx_ai_generated_plans_owner_created ON ai_generated_plans(owner_email, updated_at, created_at)'
+        )
+        .run();
 
-      if (Number(countRow?.cnt ?? 0) === 0) {
-        const now = new Date().toISOString();
-        const seeds: Omit<KnowledgeEntry, 'isActive' | 'createdBy' | 'createdAt' | 'updatedAt'>[] = [
-          {
-            id: 'seed-park-rice-field',
-            scope: 'park_resource',
-            title: '核心水稻农耕体验区与稻田餐厅',
-            category: '园区实景场地',
-            tags: '水稻,插秧,割稻,稻田餐厅,农家餐,耕作',
-            capacity: '单批可容纳 120 人（可分 3 个小组轮转）',
-            durationHint: '60-120 分钟',
-            seasonHint: '春夏插秧 / 秋季收割 / 全年田间观察',
-            content:
-              '园区核心水田面积约 30 亩，紧邻稻田餐厅仓库，配有灌溉水渠、田埂安全步道、洗脚池与遮阳休息亭。稻田餐厅可同时保障 120 人农家生态餐及雨天室内备选课堂。',
-            sourceName: '园区实景基建档案',
-          },
-          {
-            id: 'seed-park-workshop',
-            scope: 'park_resource',
-            title: '农具工坊与非遗手作教室（小森林营地旁）',
-            category: '室内/半室内工坊',
-            tags: '石磨,草木染,拓印,花束,手工,雨天备选,非遗',
-            capacity: '室内长桌区可同时容纳 80 人',
-            durationHint: '45-90 分钟',
-            seasonHint: '全年可用（不受雨雪天气影响）',
-            content:
-              '配备传统石磨 6 台、谷风车 2 台、植物拓印敲染长桌 14 张、无线扩音设备及洗手台，适合开展米食制作、植物蓝晒/拓印、二十四节气手账等室内外联动课程，同时作为高温或雨天转场空间。',
-            sourceName: '园区工坊资产清单',
-          },
-          {
-            id: 'seed-park-ferris-forest',
-            scope: 'park_resource',
-            title: '小森林营地与摩天轮自然观察带',
-            category: '户外生态探索区',
-            tags: '森林,自然探索,植物科普,定向寻宝,团队拓展',
-            capacity: '可容纳 150 人分组定向',
-            durationHint: '45-90 分钟',
-            seasonHint: '四季皆宜',
-            content:
-              '依托小森林营地仓库及摩天轮周边草坪林带，设有昆虫旅馆、节气植物标识牌、开营破冰大草坪，适合开展自然观察笔记、植物寻宝、团队破冰与结营颁证仪式。',
-            sourceName: '园区户外动线规划',
-          },
-          {
-            id: 'seed-internal-autumn-rice',
-            scope: 'internal_case',
-            title: '秋收稻田研学标准半日/全日动线复盘',
-            category: '内部精品案例',
-            tags: '水稻,秋收,割稻,石磨,小学生,亲子',
-            capacity: '40-80 人最佳',
-            durationHint: '半天 3.5 小时 / 全天 6 小时',
-            seasonHint: '9-11 月',
-            content:
-              '成熟落地经验：1）30人以上务必拆分为A/B双线轮转（A线先下田体验农具，B线先做石磨/拓印，45分钟后交叉轮换），避免水田窄埂拥堵；2）安全镰刀须导师集中发放并在下田前做5分钟动作示范；3）低龄段（1-3年级）稻草人扎束比纯割稻参与感更强。',
-            sourceName: '内部历史执行复盘',
-          },
-          {
-            id: 'seed-external-steam-pbl',
-            scope: 'external_reference',
-            title: '【外部参考】PBL 项目制研学任务单设计法',
-            category: '外部课程方法论',
-            tags: 'PBL,探究任务,观察笔记,科学实验,STEAM',
-            capacity: '通用方法论',
-            durationHint: '可嵌入任意 2-6 小时课程',
-            seasonHint: '全年通用',
-            content:
-              '外部优秀研学机构经验：将传统“老师讲+学生听”改为“带着问题去田野”，例如设置3个通关任务卡（测一测土壤湿度、数一数每穗稻谷粒数、对比传统与现代农具省力原理），每完成一关盖节气印章。注意：落地本园时需替换为我园现有田块与工坊实物。',
-            sourceName: '外部公开研学教研案例',
-          },
-        ];
+      await db
+        .prepare(
+          `UPDATE knowledge_entries
+           SET owner_email = CASE
+             WHEN instr(created_by, '@') > 0 THEN LOWER(TRIM(created_by))
+             ELSE '${LEGACY_AI_PLANNER_OWNER_EMAIL}'
+           END
+           WHERE owner_email = ''`
+        )
+        .run();
 
-        await db.batch(
-          seeds.map((s) =>
-            db
-              .prepare(
-                `INSERT INTO knowledge_entries
-                 (id, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, is_active, created_by, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'system-seed', ?, ?)`
-              )
-              .bind(
-                s.id,
-                s.scope,
-                s.title,
-                s.category,
-                s.tags,
-                s.capacity,
-                s.durationHint,
-                s.seasonHint,
-                s.content,
-                s.sourceName,
-                now,
-                now
-              )
-          )
-        );
-      }
+      await db
+        .prepare(
+          `UPDATE ai_generated_plans
+           SET owner_email = CASE
+             WHEN instr(created_by, '@') > 0 THEN LOWER(TRIM(created_by))
+             ELSE '${LEGACY_AI_PLANNER_OWNER_EMAIL}'
+           END
+           WHERE owner_email = ''`
+        )
+        .run();
     })();
   }
   try {
@@ -340,7 +314,8 @@ export type PriceLibraryItemLite = {
 
 export async function retrieveKnowledgeContext(
   db: D1Database,
-  demand: PlannerDemandInput
+  demand: PlannerDemandInput,
+  owner: { email: string; userId?: string }
 ): Promise<{
   parkResources: KnowledgeEntry[];
   internalCases: KnowledgeEntry[];
@@ -375,9 +350,13 @@ export async function retrieveKnowledgeContext(
   } | null;
 }> {
   await ensureKnowledgeSchema(db);
+  const ownerEmail = normalizeOwnerEmail(owner.email);
 
   const res = await db
-    .prepare('SELECT * FROM knowledge_entries WHERE is_active = 1 ORDER BY updated_at DESC LIMIT 300')
+    .prepare(
+      'SELECT * FROM knowledge_entries WHERE owner_email = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 300'
+    )
+    .bind(ownerEmail)
     .all<DbKnowledgeRow>();
   const all = (res.results || []).map(mapKnowledgeRow);
 
@@ -420,10 +399,11 @@ export async function retrieveKnowledgeContext(
         `SELECT pi.name, pi.category, pi.group_type, pi.mode, pi.amount, pi.capacity, pi.note
          FROM price_items pi
          JOIN price_catalogs pc ON pi.catalog_id = pc.id
-         WHERE pc.is_active = 1
+         WHERE pc.is_active = 1 AND (pc.owner_id IS NULL OR pc.owner_id = ?)
          ORDER BY pi.sort_order ASC
          LIMIT 100`
       )
+      .bind(owner.userId || '')
       .all<{
         name: string;
         category: string;
@@ -518,9 +498,16 @@ export async function retrieveKnowledgeContext(
     }[];
   } | null = null;
   try {
-    const mapRow = await db
-      .prepare("SELECT value FROM site_settings WHERE key = 'park_map_data'")
+    const scopedKey = parkMapSettingKey(ownerEmail);
+    let mapRow = await db
+      .prepare('SELECT value FROM site_settings WHERE key = ?')
+      .bind(scopedKey)
       .first<{ value: string }>();
+    if (!mapRow?.value && isLegacyOwnerEmail(ownerEmail)) {
+      mapRow = await db
+        .prepare("SELECT value FROM site_settings WHERE key = 'park_map_data'")
+        .first<{ value: string }>();
+    }
     if (mapRow?.value) {
       const parsed = JSON.parse(mapRow.value) as Record<string, unknown>;
       const rawZones = Array.isArray(parsed.zones) ? parsed.zones : [];
@@ -1326,9 +1313,10 @@ export async function generateLandingStudyPlan(
     apiKey?: string;
     model?: string;
     baseUrl?: string;
-  }
+  },
+  owner: { email: string; userId?: string }
 ): Promise<{ plan: OfficialStudyPlan; usedKnowledgeIds: string[] }> {
-  const ctx = await retrieveKnowledgeContext(db, demand);
+  const ctx = await retrieveKnowledgeContext(db, demand, owner);
   const usedKnowledgeIds = [
     ...ctx.parkResources.map((x) => x.id),
     ...ctx.internalCases.map((x) => x.id),

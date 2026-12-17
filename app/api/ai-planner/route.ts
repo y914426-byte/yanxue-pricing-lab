@@ -1,12 +1,13 @@
 import { env } from 'cloudflare:workers';
 import { getDb } from '@/db';
 import { authReply, getGoogleUser, sameOrigin } from '@/lib/google-auth';
-import { checkCalendarUserRole } from '@/lib/calendar-auth';
-import { isAdminGoogleUser } from '@/lib/admin-auth';
+import { ensureAdminSchema } from '@/lib/admin-auth';
 import {
+  customKeywordsSettingKey,
   ensureKnowledgeSchema,
   extractDemandFieldsWithAI,
   generateLandingStudyPlan,
+  normalizeOwnerEmail,
   type PlannerDemandInput,
 } from '@/lib/ai-planner';
 import { extractDemandFieldsFromText } from '@/lib/demand-auto-extract';
@@ -27,62 +28,87 @@ type DbPlanRow = {
   updated_at: string;
 };
 
-async function getUserEditPermission(db: D1Database, request: Request) {
+async function requireSignedInUser(request: Request) {
+  const db = getDb();
   const user = await getGoogleUser(request, () => db);
-  if (!user) return { user: null, canEdit: false };
-  if (isAdminGoogleUser(user)) return { user, canEdit: true };
-  const role = await checkCalendarUserRole(db, user.email);
-  return { user, canEdit: role.canEdit || role.isAdmin };
+  if (!user) return null;
+  return { user, ownerEmail: normalizeOwnerEmail(user.email), db };
+}
+
+function sanitizeCustomKeywords(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const dedup = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, 24);
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (dedup.has(key)) continue;
+    dedup.add(key);
+    out.push(trimmed);
+    if (out.length >= 50) break;
+  }
+  return out;
 }
 
 export async function GET(request: Request) {
   try {
-    const db = getDb();
+    const auth = await requireSignedInUser(request);
+    if (!auth) {
+      return authReply({ error: '请先登录后再使用 AI 研学策划功能' }, 401);
+    }
+
+    const { db, ownerEmail } = auth;
     await ensureKnowledgeSchema(db);
-    const { user, canEdit } = await getUserEditPermission(db, request);
+    await ensureAdminSchema(db);
 
     const envObj = env as unknown as Record<string, unknown>;
     const hasOpenAI =
       typeof envObj.OPENAI_API_KEY === 'string' && envObj.OPENAI_API_KEY.trim().length > 0;
 
-    let plans: {
-      id: string;
-      title: string;
-      demand: PlannerDemandInput | null;
-      plan: OfficialStudyPlan | null;
-      generationMode: string;
-      createdBy: string;
-      createdAt: string;
-      updatedAt: string;
-    }[] = [];
+    const res = await db
+      .prepare(
+        'SELECT * FROM ai_generated_plans WHERE owner_email = ? ORDER BY updated_at DESC, created_at DESC LIMIT 50'
+      )
+      .bind(ownerEmail)
+      .all<DbPlanRow>();
 
-    if (user) {
-      const res = await db
-        .prepare('SELECT * FROM ai_generated_plans ORDER BY updated_at DESC, created_at DESC LIMIT 50')
-        .all<DbPlanRow>();
-      plans = (res.results || []).map((r) => {
-        let demand: PlannerDemandInput | null = null;
-        let plan: OfficialStudyPlan | null = null;
-        try {
-          demand = JSON.parse(r.demand_json) as PlannerDemandInput;
-        } catch {}
-        try {
-          plan = JSON.parse(r.plan_json) as OfficialStudyPlan;
-        } catch {}
-        if (plan && !plan.id) {
-          plan = { ...plan, id: r.id };
-        }
-        return {
-          id: r.id,
-          title: r.title,
-          demand,
-          plan,
-          generationMode: r.generation_mode,
-          createdBy: r.created_by,
-          createdAt: r.created_at,
-          updatedAt: r.updated_at || r.created_at,
-        };
-      });
+    const plans = (res.results || []).map((r) => {
+      let demand: PlannerDemandInput | null = null;
+      let plan: OfficialStudyPlan | null = null;
+      try {
+        demand = JSON.parse(r.demand_json) as PlannerDemandInput;
+      } catch {}
+      try {
+        plan = JSON.parse(r.plan_json) as OfficialStudyPlan;
+      } catch {}
+      if (plan && !plan.id) {
+        plan = { ...plan, id: r.id };
+      }
+      return {
+        id: r.id,
+        title: r.title,
+        demand,
+        plan,
+        generationMode: r.generation_mode,
+        createdBy: r.created_by,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at || r.created_at,
+      };
+    });
+
+    let customKeywords: string[] | null = null;
+    try {
+      const kwRow = await db
+        .prepare('SELECT value FROM site_settings WHERE key = ? LIMIT 1')
+        .bind(customKeywordsSettingKey(ownerEmail))
+        .first<{ value: string }>();
+      if (kwRow?.value) {
+        customKeywords = sanitizeCustomKeywords(JSON.parse(kwRow.value));
+      }
+    } catch {
+      customKeywords = null;
     }
 
     let warehouseMaterials: WarehouseMaterialLite[] = [];
@@ -109,8 +135,10 @@ export async function GET(request: Request) {
 
     return authReply({
       aiReady: hasOpenAI,
-      canEdit,
+      canEdit: true,
+      userEmail: ownerEmail,
       plans,
+      customKeywords,
       warehouseMaterials,
     });
   } catch (err) {
@@ -124,6 +152,12 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
   try {
+    const auth = await requireSignedInUser(request);
+    if (!auth) {
+      return authReply({ error: '请先登录后再使用 AI 研学策划功能' }, 401);
+    }
+
+    const { db, user, ownerEmail } = auth;
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body) return authReply({ error: '请求格式无效' }, 400);
 
@@ -142,15 +176,29 @@ export async function POST(request: Request) {
       return authReply({ ok: true, fields, mode });
     }
 
-    const db = getDb();
-    await ensureKnowledgeSchema(db);
-    const { user, canEdit } = await getUserEditPermission(db, request);
+    // 动作0.5：保存当前操作账号的自定义关键词库
+    if (body.action === 'save_custom_keywords') {
+      await ensureAdminSchema(db);
+      const customKeywords = sanitizeCustomKeywords(body.keywords);
+      const now = new Date().toISOString();
+      await db
+        .prepare(
+          `INSERT INTO site_settings (key, value, updated_by, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value = excluded.value,
+             updated_by = excluded.updated_by,
+             updated_at = excluded.updated_at`
+        )
+        .bind(customKeywordsSettingKey(ownerEmail), JSON.stringify(customKeywords), ownerEmail, now)
+        .run();
+      return authReply({ ok: true, customKeywords });
+    }
 
-    // 动作1：将已生成的方案一键沉淀到内部案例库
+    await ensureKnowledgeSchema(db);
+
+    // 动作1：将已生成的方案一键沉淀到当前账号的内部案例库
     if (body.action === 'save_to_knowledge') {
-      if (!user || !canEdit) {
-        return authReply({ error: '请先使用管理员或编辑人员账号登录后再沉淀内部案例' }, 403);
-      }
       const plan = body.plan as OfficialStudyPlan | undefined;
       if (!plan || !plan.docTitle) {
         return authReply({ error: '缺少有效的方案数据' }, 400);
@@ -173,17 +221,18 @@ export async function POST(request: Request) {
       await db
         .prepare(
           `INSERT INTO knowledge_entries
-           (id, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, is_active, created_by, created_at, updated_at)
-           VALUES (?, 'internal_case', ?, 'AI沉淀案例', 'AI沉淀,可落地线路', ?, ?, ?, ?, 'AI 策划方案沉淀', 1, ?, ?, ?)`
+           (id, owner_email, scope, title, category, tags, capacity, duration_hint, season_hint, content, source_name, is_active, created_by, created_at, updated_at)
+           VALUES (?, ?, 'internal_case', ?, 'AI沉淀案例', 'AI沉淀,可落地线路', ?, ?, ?, ?, 'AI 策划方案沉淀', 1, ?, ?, ?)`
         )
         .bind(
           id,
+          ownerEmail,
           plan.docTitle.slice(0, 120),
           `${plan.meta?.peopleCount || 40} 人`,
           plan.meta?.totalDuration || '',
           plan.meta?.seasonOrDate || '',
           summaryText.slice(0, 18000),
-          user.email,
+          ownerEmail,
           now,
           now
         )
@@ -275,42 +324,44 @@ export async function POST(request: Request) {
     };
 
     const envObj = env as unknown as Record<string, unknown>;
-    const { plan, usedKnowledgeIds } = await generateLandingStudyPlan(db, demand, {
-      apiKey: typeof envObj.OPENAI_API_KEY === 'string' ? envObj.OPENAI_API_KEY : undefined,
-      model: typeof envObj.AI_ANALYSIS_MODEL === 'string' ? envObj.AI_ANALYSIS_MODEL : undefined,
-      baseUrl: typeof envObj.OPENAI_API_BASE === 'string' ? envObj.OPENAI_API_BASE : undefined,
-    });
+    const { plan, usedKnowledgeIds } = await generateLandingStudyPlan(
+      db,
+      demand,
+      {
+        apiKey: typeof envObj.OPENAI_API_KEY === 'string' ? envObj.OPENAI_API_KEY : undefined,
+        model: typeof envObj.AI_ANALYSIS_MODEL === 'string' ? envObj.AI_ANALYSIS_MODEL : undefined,
+        baseUrl: typeof envObj.OPENAI_API_BASE === 'string' ? envObj.OPENAI_API_BASE : undefined,
+      },
+      { email: ownerEmail, userId: user.userId }
+    );
 
     const planId = crypto.randomUUID();
     plan.id = planId;
     const now = new Date().toISOString();
-    let saved = false;
 
-    if (user && canEdit) {
-      await db
-        .prepare(
-          `INSERT INTO ai_generated_plans
-           (id, title, demand_json, plan_json, generation_mode, used_knowledge_ids, created_by, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          planId,
-          plan.docTitle.slice(0, 120),
-          JSON.stringify(demand),
-          JSON.stringify(plan),
-          plan.generationMode || 'smart_engine',
-          JSON.stringify(usedKnowledgeIds),
-          user.email,
-          now,
-          now
-        )
-        .run();
-      saved = true;
-    }
+    await db
+      .prepare(
+        `INSERT INTO ai_generated_plans
+         (id, owner_email, title, demand_json, plan_json, generation_mode, used_knowledge_ids, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        planId,
+        ownerEmail,
+        plan.docTitle.slice(0, 120),
+        JSON.stringify(demand),
+        JSON.stringify(plan),
+        plan.generationMode || 'smart_engine',
+        JSON.stringify(usedKnowledgeIds),
+        ownerEmail,
+        now,
+        now
+      )
+      .run();
 
     return authReply({
       ok: true,
-      saved,
+      saved: true,
       plan,
       demand,
     });
@@ -325,12 +376,13 @@ export async function POST(request: Request) {
 export async function PATCH(request: Request) {
   if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
   try {
-    const db = getDb();
-    await ensureKnowledgeSchema(db);
-    const { user, canEdit } = await getUserEditPermission(db, request);
-    if (!user || !canEdit) {
-      return authReply({ error: '请先使用管理员或授权编辑者账号登录后再保存路线' }, 403);
+    const auth = await requireSignedInUser(request);
+    if (!auth) {
+      return authReply({ error: '请先登录后再保存路线' }, 401);
     }
+
+    const { db, ownerEmail } = auth;
+    await ensureKnowledgeSchema(db);
 
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body) return authReply({ error: '请求格式无效' }, 400);
@@ -356,8 +408,8 @@ export async function PATCH(request: Request) {
 
     if (rawId) {
       const existing = await db
-        .prepare('SELECT * FROM ai_generated_plans WHERE id = ? LIMIT 1')
-        .bind(rawId)
+        .prepare('SELECT * FROM ai_generated_plans WHERE id = ? AND owner_email = ? LIMIT 1')
+        .bind(rawId, ownerEmail)
         .first<DbPlanRow>();
 
       if (existing) {
@@ -385,13 +437,14 @@ export async function PATCH(request: Request) {
           .prepare(
             `UPDATE ai_generated_plans
              SET title = ?, plan_json = ?, updated_at = ?
-             WHERE id = ?`
+             WHERE id = ? AND owner_email = ?`
           )
           .bind(
             (updatedPlan.docTitle || existing.title).slice(0, 120),
             JSON.stringify(updatedPlan),
             now,
-            rawId
+            rawId,
+            ownerEmail
           )
           .run();
 
@@ -408,7 +461,7 @@ export async function PATCH(request: Request) {
       return authReply({ error: '缺少可保存的方案数据' }, 400);
     }
 
-    const newId = rawId || crypto.randomUUID();
+    const newId = crypto.randomUUID();
     const savedPlan: OfficialStudyPlan = {
       ...incomingPlan,
       id: newId,
@@ -422,16 +475,17 @@ export async function PATCH(request: Request) {
     await db
       .prepare(
         `INSERT INTO ai_generated_plans
-         (id, title, demand_json, plan_json, generation_mode, used_knowledge_ids, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?)`
+         (id, owner_email, title, demand_json, plan_json, generation_mode, used_knowledge_ids, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)`
       )
       .bind(
         newId,
+        ownerEmail,
         savedPlan.docTitle.slice(0, 120),
         demandJson,
         JSON.stringify(savedPlan),
         savedPlan.generationMode || 'smart_engine',
-        user.email,
+        ownerEmail,
         now,
         now
       )
@@ -454,17 +508,20 @@ export async function PATCH(request: Request) {
 export async function DELETE(request: Request) {
   if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
   try {
-    const db = getDb();
-    const { user, canEdit } = await getUserEditPermission(db, request);
-    if (!user || !canEdit) {
-      return authReply({ error: '仅管理员或授权编辑者可删除历史方案' }, 403);
+    const auth = await requireSignedInUser(request);
+    if (!auth) {
+      return authReply({ error: '请先登录后再删除历史方案' }, 401);
     }
 
+    const { db, ownerEmail } = auth;
     const url = new URL(request.url);
     const id = (url.searchParams.get('id') || '').trim();
     if (!id) return authReply({ error: '缺少方案 ID' }, 400);
 
-    await db.prepare('DELETE FROM ai_generated_plans WHERE id = ?').bind(id).run();
+    await db
+      .prepare('DELETE FROM ai_generated_plans WHERE id = ? AND owner_email = ?')
+      .bind(id, ownerEmail)
+      .run();
     return authReply({ ok: true });
   } catch (err) {
     return authReply(
