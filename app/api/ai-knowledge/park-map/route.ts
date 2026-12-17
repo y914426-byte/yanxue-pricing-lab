@@ -17,6 +17,7 @@ import {
   type ParkMapRoadEdge,
   type ParkResourceSyncItem,
 } from '@/lib/park-map-route';
+import { generateParkRoadNetworkEdges } from '@/lib/park-road-backbone';
 import { DEFAULT_AI_ANALYSIS_MODEL, DEFAULT_OPENAI_API_BASE } from '@/lib/scheme-analyzer';
 
 export const dynamic = 'force-dynamic';
@@ -650,22 +651,41 @@ export async function POST(request: Request) {
         existingByTitle.set(row.title.trim().toLowerCase(), row.id);
       }
 
+      const completedRoadEdges =
+        zones.length >= 2
+          ? generateParkRoadNetworkEdges(zones, roadEdges).roadEdges
+          : roadEdges;
+
+      const formatRoadHint = (e: ParkMapRoadEdge, zoneTitle: string) => {
+        const peer =
+          e.fromZone.trim().toLowerCase() === zoneTitle.trim().toLowerCase()
+            ? e.toZone
+            : e.fromZone;
+        const kind = e.pathType === 'bridge' ? '过桥' : e.pathType === 'indoor' ? '室内' : '步行';
+        return `${peer}(${kind}${e.walkingMinutes}分)`;
+      };
+
       const statements: D1PreparedStatement[] = [];
       for (const z of targetZones) {
-        const linkedRoadHints = roadEdges
+        const zKey = z.title.trim().toLowerCase();
+        const manualHints = roadEdges
           .filter(
             (e) =>
-              e.fromZone.trim().toLowerCase() === z.title.trim().toLowerCase() ||
-              e.toZone.trim().toLowerCase() === z.title.trim().toLowerCase()
+              e.fromZone.trim().toLowerCase() === zKey ||
+              e.toZone.trim().toLowerCase() === zKey
           )
-          .map((e) => {
-            const peer =
-              e.fromZone.trim().toLowerCase() === z.title.trim().toLowerCase()
-                ? e.toZone
-                : e.fromZone;
-            const kind = e.pathType === 'bridge' ? '过桥' : e.pathType === 'indoor' ? '室内' : '步行';
-            return `${peer}(${kind}${e.walkingMinutes}分)`;
-          });
+          .map((e) => formatRoadHint(e, z.title));
+
+        const backboneHints = completedRoadEdges
+          .filter(
+            (e) =>
+              (e.fromZone.trim().toLowerCase() === zKey ||
+                e.toZone.trim().toLowerCase() === zKey) &&
+              String(e.id || '').startsWith('backbone-')
+          )
+          .map((e) => formatRoadHint(e, z.title));
+
+        const linkedRoadHints = Array.from(new Set([...manualHints, ...backboneHints])).slice(0, 14);
 
         const cleanBody = stripZoneAttributeHeader(z.content).cleanContent;
         const enrichedContent = [

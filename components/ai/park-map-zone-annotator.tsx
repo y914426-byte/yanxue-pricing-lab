@@ -21,6 +21,7 @@ import {
   Minus,
   Crosshair,
   Move,
+  Sparkles,
 } from 'lucide-react';
 import {
   buildSvgPathD,
@@ -30,6 +31,12 @@ import {
   type ParkMapRoadPathType,
   type Point2D,
 } from '@/lib/park-map-route';
+import {
+  JIANGNAN_FARM_PARK_BACKBONE,
+  calibrateMinutesPerUnit,
+  generateParkRoadNetworkEdges,
+  routeAlongBackbone,
+} from '@/lib/park-road-backbone';
 
 export type ParkMapZoneEditable = {
   title: string;
@@ -157,6 +164,8 @@ export function ParkMapZoneAnnotator({
   const [showRoadDurationBadges, setShowRoadDurationBadges] = useState<boolean>(true);
   const [allowDragPinsInRoadTab, setAllowDragPinsInRoadTab] = useState<boolean>(false);
   const [showLabelsInPinTab, setShowLabelsInPinTab] = useState<boolean>(true);
+  const [showBackboneSkeleton, setShowBackboneSkeleton] = useState<boolean>(true);
+  const [backboneSyncTip, setBackboneSyncTip] = useState<string>('');
 
   // 下拉快速新建道路表单状态
   const [newRoadFromIdx, setNewRoadFromIdx] = useState<number>(0);
@@ -211,6 +220,31 @@ export function ParkMapZoneAnnotator({
     });
     return map;
   }, [zones]);
+
+  const calibratedMinutesPerUnit = useMemo(
+    () => calibrateMinutesPerUnit(zones, roadEdges),
+    [zones, roadEdges]
+  );
+
+  const backboneNodeMap = useMemo(
+    () => new Map(JIANGNAN_FARM_PARK_BACKBONE.nodes.map((n) => [n.id, n])),
+    []
+  );
+
+  useEffect(() => {
+    if (
+      activeTab === 'roads' &&
+      newRoadFromIdx !== newRoadToIdx &&
+      zoneCoords[newRoadFromIdx] &&
+      zoneCoords[newRoadToIdx]
+    ) {
+      const routed = routeAlongBackbone(zoneCoords[newRoadFromIdx], zoneCoords[newRoadToIdx], {
+        minutesPerUnit: calibratedMinutesPerUnit,
+      });
+      setNewRoadMinutes(routed.walkingMinutes);
+      setNewRoadType(routed.pathType);
+    }
+  }, [activeTab, newRoadFromIdx, newRoadToIdx, zoneCoords, calibratedMinutesPerUnit]);
 
   const getRelativePct = (clientX: number, clientY: number, container: HTMLDivElement): Point2D => {
     const rect = container.getBoundingClientRect();
@@ -281,22 +315,42 @@ export function ParkMapZoneAnnotator({
       return;
     }
 
+    const routed = routeAlongBackbone(zoneCoords[idxA], zoneCoords[idxB], {
+      minutesPerUnit: calibratedMinutesPerUnit,
+    });
     const estMins =
       minutes && Number.isFinite(minutes)
         ? Math.max(1, Math.min(60, Math.round(minutes)))
-        : computeDistanceMinutes(zoneCoords[idxA], zoneCoords[idxB]);
+        : routed.walkingMinutes || computeDistanceMinutes(zoneCoords[idxA], zoneCoords[idxB], routed.waypoints);
+    const resolvedType: ParkMapRoadPathType =
+      pathType !== 'road' ? pathType : routed.pathType;
+    const autoNote =
+      routed.bridgeNotes.length > 0
+        ? `沿主干道（${routed.bridgeNotes.slice(0, 2).join('；')}）`
+        : '';
     const newEdge: ParkMapRoadEdge = {
       id: `road-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       fromZone: zA.title.trim(),
       toZone: zB.title.trim(),
       walkingMinutes: estMins,
-      pathType,
-      note: '',
-      waypoints: [],
+      pathType: resolvedType,
+      note: autoNote,
+      waypoints: routed.waypoints,
     };
     onRoadEdgesChange([...roadEdges, newEdge]);
     setSelectedEdgeId(newEdge.id);
     setSelectedZoneIdx(null);
+  };
+
+  const handleAutoCompleteBackboneRoads = () => {
+    const generated = generateParkRoadNetworkEdges(zones, roadEdges);
+    onRoadEdgesChange(generated.roadEdges);
+    setBackboneSyncTip(
+      `已保留 ${generated.preservedCount} 条实测道路，按蓝色主干道与实测步速补全 ${generated.addedCount} 条道路/过桥连接与耗时（需点击底部「保存地图并同步至园区设施库」生效）`
+    );
+    if (generated.roadEdges.length > 0 && !selectedEdgeId) {
+      setSelectedEdgeId(generated.roadEdges[0].id);
+    }
   };
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -657,6 +711,19 @@ export function ParkMapZoneAnnotator({
                 <Clock className="w-3.5 h-3.5" />
                 <span>{showRoadDurationBadges ? '隐藏分钟标签' : '显示分钟标签'}</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setShowBackboneSkeleton((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-lg font-bold inline-flex items-center gap-1 border ${
+                  showBackboneSkeleton
+                    ? 'bg-sky-600 text-white border-sky-600'
+                    : 'bg-white text-sky-800 border-sky-200 hover:bg-sky-50'
+                }`}
+                title="叠加显示已沉淀的蓝色主干道与过桥骨架参考线，避开水面"
+              >
+                <RouteIcon className="w-3.5 h-3.5" />
+                <span>{showBackboneSkeleton ? '隐藏主干道骨架' : '显示主干道骨架'}</span>
+              </button>
             </>
           )}
 
@@ -759,6 +826,27 @@ export function ParkMapZoneAnnotator({
               preserveAspectRatio="none"
               className="absolute inset-0 w-full h-full z-10 pointer-events-none"
             >
+              {activeTab === 'roads' &&
+                showBackboneSkeleton &&
+                JIANGNAN_FARM_PARK_BACKBONE.segments.map((seg, segIdx) => {
+                  const nA = backboneNodeMap.get(seg.from);
+                  const nB = backboneNodeMap.get(seg.to);
+                  if (!nA || !nB) return null;
+                  return (
+                    <line
+                      key={`backbone-${segIdx}`}
+                      x1={nA.x}
+                      y1={nA.y}
+                      x2={nB.x}
+                      y2={nB.y}
+                      stroke={seg.pathType === 'bridge' ? '#f59e0b' : '#0284c7'}
+                      strokeOpacity={seg.pathType === 'bridge' ? 0.45 : 0.34}
+                      strokeWidth={seg.pathType === 'bridge' ? 0.55 : 0.48}
+                      strokeDasharray={seg.pathType === 'bridge' ? '1.3 0.9' : '1.8 1.0'}
+                      strokeLinecap="round"
+                    />
+                  );
+                })}
               {roadEdges.map((edge) => {
                 const idxA = zoneIndexByTitle.get(normalizeZoneKey(edge.fromZone));
                 const idxB = zoneIndexByTitle.get(normalizeZoneKey(edge.toZone));
@@ -1079,6 +1167,37 @@ export function ParkMapZoneAnnotator({
         >
           {activeTab === 'roads' ? (
             <div className="space-y-3">
+              {/* 0. 蓝色主干道骨架网与耗时自动补全 */}
+              <div className="p-2.5 rounded-xl bg-sky-50/80 border border-sky-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-extrabold text-sky-950 text-xs flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-sky-700" />
+                    <span>主干道防穿水路网与耗时自动标定</span>
+                  </div>
+                  <span className="text-[10px] font-bold text-sky-800 bg-white border border-sky-200 px-1.5 py-0.5 rounded-full">
+                    步速 {calibratedMinutesPerUnit.toFixed(3)} 分/%
+                  </span>
+                </div>
+                <p className="text-[11px] text-sky-900/90 leading-relaxed">
+                  已内置园区蓝色主干道与过桥拓扑（不跨天鹅湖/水池水面）。点击下方按钮将完整保留您已录入的{' '}
+                  <strong>{roadEdges.length}</strong> 条实测道路与分钟数，并按实测步速自动补全其余点位间的真实道路与预计分钟数。
+                </p>
+                <button
+                  type="button"
+                  disabled={zones.length < 2}
+                  onClick={handleAutoCompleteBackboneRoads}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>按蓝色主干道一键补全点位路网与耗时</span>
+                </button>
+                {backboneSyncTip && (
+                  <p className="text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1">
+                    {backboneSyncTip}
+                  </p>
+                )}
+              </div>
+
               {/* 1. 下拉快速创建真实道路（不遮挡也能秒建） */}
               <div className="p-2.5 rounded-xl bg-teal-50/70 border border-teal-200 space-y-2">
                 <div className="font-extrabold text-teal-950 text-xs flex items-center gap-1.5">

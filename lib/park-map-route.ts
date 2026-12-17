@@ -8,6 +8,7 @@ import type {
   PlanMapWaypoint,
   PlanScheduleStep,
 } from '@/lib/official-doc-export';
+import { calibrateMinutesPerUnit, routeAlongBackbone } from './park-road-backbone';
 
 export type Point2D = {
   x: number;
@@ -283,8 +284,8 @@ export function buildInitialMapMarkersFromPlan(
     });
   }
 
-  // 若园区配置了真实道路网络，按 Dijkstra 最短步行路网自动沿道路/桥梁填充折点
-  if (parkMap?.roadEdges && parkMap.roadEdges.length > 0 && markers.length >= 2) {
+  // 只要已配置园区地图（含已有 roadEdges 或内置蓝色主干道骨架），自动沿真实道路/桥梁填充折点避免穿湖直线
+  if (parkMap && markers.length >= 2) {
     return reindexMarkers(applyRoadNetworkWaypointsToMarkers(markers, parkMap, matchedTitles));
   }
 
@@ -773,7 +774,7 @@ export function buildInitialRainyMarkersFromPlan(
           })
         );
 
-  if (parkMap?.roadEdges && parkMap.roadEdges.length > 0 && result.length >= 2) {
+  if (parkMap && result.length >= 2) {
     return reindexMarkers(applyRoadNetworkWaypointsToMarkers(result, parkMap));
   }
   return result;
@@ -1977,6 +1978,11 @@ export function syncMarkersFromSchedule(
     return { ...m, waypointsToNext: undefined };
   });
 
+  if (parkMap && cleaned.length >= 2) {
+    const routed = applyRoadNetworkWaypointsToMarkers(cleaned, parkMap, undefined, true);
+    return reindexMarkers(routed);
+  }
+
   return reindexMarkers(cleaned);
 }
 
@@ -2000,14 +2006,14 @@ function resolveCanonicalZoneTitle(rawName: string, zones: ParkMapZoneCoord[]): 
 }
 
 /**
- * 清洗并规范化园区真实道路连线数据（限制 80 条、折点坐标限制在 2..98）
+ * 清洗并规范化园区真实道路连线数据（限制 120 条、折点坐标限制在 2..98）
  */
 export function sanitizeRoadEdges(raw: unknown): ParkMapRoadEdge[] {
   if (!Array.isArray(raw)) return [];
   const result: ParkMapRoadEdge[] = [];
   const seenKeys = new Set<string>();
 
-  for (let i = 0; i < raw.length && result.length < 80; i += 1) {
+  for (let i = 0; i < raw.length && result.length < 120; i += 1) {
     const item = raw[i] as Partial<ParkMapRoadEdge> | null | undefined;
     if (!item || typeof item !== 'object') continue;
     const fromZone = String(item.fromZone || '').trim().slice(0, 80);
@@ -2073,7 +2079,6 @@ export function findParkRoadPath(
   matchedEdges: ParkMapRoadEdge[];
 } | null {
   const edges = parkMap?.roadEdges || [];
-  if (!edges.length) return null;
   const zones = parkMap?.zones || [];
 
   const canonicalStart = resolveCanonicalZoneTitle(fromZoneTitle, zones);
@@ -2098,6 +2103,40 @@ export function findParkRoadPath(
     coordByNode.set(key, inferZoneCoordinates(z, idx, zones.length));
   });
 
+  const startKey = normalizeZoneKey(canonicalStart);
+  const endKey = normalizeZoneKey(canonicalEnd);
+  const minutesPerUnit = calibrateMinutesPerUnit(zones, edges);
+
+  const buildBackboneFallback = () => {
+    const startCoord = coordByNode.get(startKey);
+    const endCoord = coordByNode.get(endKey);
+    if (!startCoord || !endCoord) return null;
+    const backboneRoute = routeAlongBackbone(startCoord, endCoord, { minutesPerUnit });
+    const note =
+      backboneRoute.bridgeNotes.length > 0
+        ? `沿主干道（${backboneRoute.bridgeNotes.slice(0, 2).join('；')}）`
+        : '沿园区蓝色主干道绕行（不跨水面）';
+    const syntheticEdge: ParkMapRoadEdge = {
+      id: `backbone-${startKey}-${endKey}`,
+      fromZone: canonicalStart,
+      toZone: canonicalEnd,
+      walkingMinutes: backboneRoute.walkingMinutes,
+      pathType: backboneRoute.pathType,
+      note,
+      waypoints: backboneRoute.waypoints,
+    };
+    return {
+      waypoints: backboneRoute.waypoints,
+      walkingMinutes: backboneRoute.walkingMinutes,
+      viaZones: [] as string[],
+      matchedEdges: [syntheticEdge],
+    };
+  };
+
+  if (!edges.length) {
+    return buildBackboneFallback();
+  }
+
   for (const edge of edges) {
     const fromCanonical = resolveCanonicalZoneTitle(edge.fromZone, zones);
     const toCanonical = resolveCanonicalZoneTitle(edge.toZone, zones);
@@ -2117,9 +2156,9 @@ export function findParkRoadPath(
     adj.set(toKey, listB);
   }
 
-  const startKey = normalizeZoneKey(canonicalStart);
-  const endKey = normalizeZoneKey(canonicalEnd);
-  if (!adj.has(startKey) || !adj.has(endKey)) return null;
+  if (!adj.has(startKey) || !adj.has(endKey)) {
+    return buildBackboneFallback();
+  }
 
   const dist = new Map<string, number>();
   const prev = new Map<string, { from: string; item: AdjItem }>();
@@ -2148,7 +2187,9 @@ export function findParkRoadPath(
     }
   }
 
-  if (!prev.has(endKey)) return null;
+  if (!prev.has(endKey)) {
+    return buildBackboneFallback();
+  }
 
   const steps: { from: string; item: AdjItem }[] = [];
   let cursor = endKey;
@@ -2187,6 +2228,14 @@ export function findParkRoadPath(
     }
   }
 
+  // 若已有 roadEdges 仅为单边放射状连线，需要多跳大幅绕回（如必须经北门绕行），则优先改走蓝色主干道近路
+  if (steps.length >= 2) {
+    const backboneFallback = buildBackboneFallback();
+    if (backboneFallback && backboneFallback.walkingMinutes < totalMinutes * 0.78) {
+      return backboneFallback;
+    }
+  }
+
   return {
     waypoints,
     walkingMinutes: totalMinutes,
@@ -2198,11 +2247,16 @@ export function findParkRoadPath(
 function applyRoadNetworkWaypointsToMarkers(
   markers: PlanMapMarker[],
   parkMap: ParkMapSource,
-  preferredZoneTitles?: string[]
+  preferredZoneTitles?: string[],
+  onlyFillMissing = false
 ): PlanMapMarker[] {
   const zones = parkMap.zones || [];
+  const minutesPerUnit = calibrateMinutesPerUnit(zones, parkMap.roadEdges || []);
   return markers.map((m, idx) => {
     if (idx >= markers.length - 1) return { ...m, waypointsToNext: undefined };
+    if (onlyFillMissing && m.waypointsToNext && m.waypointsToNext.length > 0) {
+      return m;
+    }
     const next = markers[idx + 1];
     const fromTitle =
       preferredZoneTitles?.[idx] ||
@@ -2214,11 +2268,19 @@ function applyRoadNetworkWaypointsToMarkers(
       next.location;
 
     const found = findParkRoadPath(fromTitle, toTitle, parkMap);
-    if (!found || found.waypoints.length === 0) return m;
+    const resolvedWaypoints =
+      found && found.waypoints.length > 0
+        ? found.waypoints
+        : !found
+          ? routeAlongBackbone({ x: m.x, y: m.y }, { x: next.x, y: next.y }, { minutesPerUnit })
+              .waypoints
+          : [];
+
+    if (resolvedWaypoints.length === 0) return m;
 
     return {
       ...m,
-      waypointsToNext: found.waypoints.map((pt, wIdx) => ({
+      waypointsToNext: resolvedWaypoints.map((pt, wIdx) => ({
         id: `${m.id}-road-wp-${wIdx + 1}`,
         x: clampCoord(pt.x, 2, 98),
         y: clampCoord(pt.y, 2, 98),

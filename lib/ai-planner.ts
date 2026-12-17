@@ -25,6 +25,8 @@ import {
   AUDIENCE_PROFILES,
   synthesizeCleanStudyPlanTitle,
 } from '@/lib/demand-resource-match';
+import { sanitizeRoadEdges, type ParkMapRoadEdge } from './park-map-route';
+import { generateParkRoadNetworkEdges } from './park-road-backbone';
 
 export type KnowledgeScope =
   | 'park_resource'
@@ -530,24 +532,19 @@ export async function retrieveKnowledgeContext(
           };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null);
-      const rawEdges = Array.isArray(parsed.roadEdges) ? parsed.roadEdges : [];
-      const roadEdges = rawEdges
-        .map((e) => {
-          const item = (e && typeof e === 'object' ? e : {}) as Record<string, unknown>;
-          const fromZone = String(item.fromZone || '').trim();
-          const toZone = String(item.toZone || '').trim();
-          if (!fromZone || !toZone) return null;
-          const walkingMinutes = Math.max(1, Math.min(60, Number(item.walkingMinutes) || 4));
-          const note = String(item.note || '').trim().slice(0, 120);
-          return {
-            fromZone,
-            toZone,
-            walkingMinutes,
-            pathType: String(item.pathType || 'road'),
-            ...(note ? { note } : {}),
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => x !== null);
+      const sanitizedRawEdges: ParkMapRoadEdge[] = sanitizeRoadEdges(parsed.roadEdges);
+      const effectiveEdges: ParkMapRoadEdge[] =
+        zones.length >= 2
+          ? generateParkRoadNetworkEdges(zones, sanitizedRawEdges).roadEdges
+          : sanitizedRawEdges;
+
+      const roadEdges = effectiveEdges.map((e) => ({
+        fromZone: e.fromZone,
+        toZone: e.toZone,
+        walkingMinutes: e.walkingMinutes,
+        pathType: e.pathType || 'road',
+        ...(e.note ? { note: e.note.slice(0, 120) } : {}),
+      }));
 
       if (parsed.overallLayoutSummary || zones.length > 0 || roadEdges.length > 0) {
         parkMapSummary = {
@@ -1347,7 +1344,7 @@ export async function generateLandingStudyPlan(
 必须严格遵守以下硬性规则：
 1. 【园区物理落地、道路走向与防重复硬约束】
    - 所有活动地点与设施只能使用下方提供的【园区实景与设施】或【parkMapTopology 已识别分区】，严禁虚构园区不存在的场馆、水域或机械。
-   - 【严格按真实道路与点位实况规划】：必须认真阅读 parkMapTopology.zones 中每个分区的实况描述（content、capacity、indoorOutdoor）与 parkMapTopology.roadEdges（真实可步行道路/过桥通道及步行分钟数）。转场必须沿连通道路与桥梁推进，严禁隔湖/隔水跨区直连；并在 supportNotes 中写明具体转场步行分钟数、经由桥梁或主干道提示，以及雨天室内备选点位。
+   - 【严格按真实道路与点位实况规划】：必须认真阅读 parkMapTopology.zones 中每个分区的实况描述（content、capacity、indoorOutdoor）与 parkMapTopology.roadEdges（已按园区蓝色主干道、过桥通道及实测步速校准的各点位真实步行分钟数）。安排相邻环节转场时，优先串联步行 2–8 分钟内的顺路相邻点位，严格沿主干道与正规桥梁推进，严禁隔湖（天鹅湖）/隔水上乐园水面跨区直连；并在 supportNotes 中准确写明具体转场步行分钟数、经由桥梁或主干道提示，以及雨天室内备选点位。
    - 【严禁路线重复与折返跑（核心约束）】：schedule 必须沿着单向顺/逆时针环线或单线向前推进！不同时间段严禁重复访问同一个功能分区或绕回已走过的区域（例如不要第2步去作坊区、第3步去萌宠园、第4步又回到作坊区）。若参与人数（${demand.peopleCount}人）超出单个分区承载力需要 A/B 组轮换，必须合并在一个连续的大时间段内“同区双点位（如工坊内A做手工+B做石磨）同步交换完成”，不得把同一片区拆到不相邻的时段反复折返！
    - 最后一环「结营返程」应就近安排在末站邻近集散区或顺路出入口完成，不要从园区另一端长距离折回起点的开营点。
 2. 【群体差异化与方案方向】
