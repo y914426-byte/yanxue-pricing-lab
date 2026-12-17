@@ -8,6 +8,7 @@ import {
 } from '../lib/demand-resource-match.ts';
 import { renderOfficialDocHtml } from '../lib/official-doc-export.ts';
 import {
+  applyEditedScheduleToPlan,
   applyRouteTemplateFull,
   applyRouteTemplateWaypointsToMarkers,
   autoLayoutMarkerLabels,
@@ -30,6 +31,8 @@ import {
   removeWaypointFromSegment,
   samplePolylineAtFraction,
   sanitizeRouteMarkers,
+  syncMarkersFromSchedule,
+  syncPlanSectionsWithSchedule,
   syncScheduleFromMarkers,
   updateWaypointPosition,
 } from '../lib/park-map-route.ts';
@@ -743,5 +746,95 @@ const c2x = arranged[1].x + (arranged[1].labelOffsetX ?? 0);
 const c2y = arranged[1].y + (arranged[1].labelOffsetY ?? 0);
 const labelsTooClose = Math.abs(c1x - c2x) < 12 && Math.abs(c1y - c2y) < 5;
 assert.equal(labelsTooClose, false);
+
+// 18. 时间轴在线修改 -> Word 正文、排程表与地图点位全链路前后一致
+const planWithSections = {
+  ...samplePlan,
+  docTitle: '原研学方案标题',
+  sections: [
+    { level: 'h1', text: '一、活动总体思路' },
+    { level: 'body', text: '围绕江南农耕开展实践体验。' },
+    { level: 'h2', text: '（二）全流程分段线路安排' },
+    { level: 'h4', text: '（1）旧开营（09:00-09:30）：旧描述。' },
+    { level: 'h1', text: '三、物资保障与安全应急预案' },
+    { level: 'body', text: '配齐防护手套与医药箱。' },
+  ],
+  mapRouteMarkers: [
+    {
+      id: 'stop-1',
+      order: 1,
+      x: 52,
+      y: 18,
+      timeRange: '09:00-09:30',
+      duration: '30分钟',
+      activityName: '集合签到',
+      location: '北门主入口',
+      labelOffsetX: 12,
+      labelOffsetY: 0,
+      waypointsToNext: [{ id: 'wp-keep', x: 48, y: 35 }],
+    },
+    {
+      id: 'stop-2',
+      order: 2,
+      x: 38,
+      y: 64,
+      timeRange: '09:30-11:00',
+      duration: '90分钟',
+      activityName: '田间拔萝卜',
+      location: '稻田餐厅小菜地',
+    },
+  ],
+};
+
+const editedSchedule = [
+  {
+    timeRange: '09:00-09:45',
+    duration: '45分钟',
+    activityName: '开营仪式与分组破冰',
+    location: '北门主入口',
+    goalAndContent: '分组发放冬日暖艺任务卡并强调安全规范',
+    supportNotes: '主导师提前到岗',
+  },
+  {
+    timeRange: '09:45-12:00',
+    duration: '135分钟',
+    activityName: '石磨豆浆与干花相框轮转体验',
+    location: '稻田餐厅小菜地',
+    goalAndContent: 'AB组交替体验非遗石磨与植物标本干花相框',
+    supportNotes: '准备豆浆杯与相框材料包',
+  },
+];
+
+const syncedSections = syncPlanSectionsWithSchedule(planWithSections.sections, editedSchedule);
+assert.ok(syncedSections.some((n) => n.text.includes('开营仪式与分组破冰')));
+assert.ok(syncedSections.some((n) => n.text.includes('石磨豆浆与干花相框轮转体验')));
+assert.ok(!syncedSections.some((n) => n.text.includes('旧开营')));
+assert.ok(syncedSections.some((n) => n.text === '三、物资保障与安全应急预案'));
+
+const syncedMap = syncMarkersFromSchedule(
+  editedSchedule,
+  planWithSections.mapRouteMarkers,
+  null
+);
+assert.equal(syncedMap.length, 2);
+// 保留原有位置、标签偏移与未变动相邻点的折点
+assert.equal(syncedMap[0].x, 52);
+assert.equal(syncedMap[0].labelOffsetX, 12);
+assert.equal(syncedMap[0].waypointsToNext?.length, 1);
+assert.equal(syncedMap[1].activityName, '石磨豆浆与干花相框轮转体验');
+
+const fullyUpdatedPlan = applyEditedScheduleToPlan(
+  planWithSections,
+  editedSchedule,
+  null,
+  { docTitle: '更新后的冬季亲子研学方案' }
+);
+assert.equal(fullyUpdatedPlan.docTitle, '更新后的冬季亲子研学方案');
+assert.equal(fullyUpdatedPlan.meta.totalDuration, '3 小时');
+const updatedWordHtml = renderOfficialDocHtml(fullyUpdatedPlan, true, 'client').replace(/<[^>]+>/g, '');
+assert.ok(updatedWordHtml.includes('更新后的冬季亲子研学方案'));
+assert.ok(updatedWordHtml.includes('开营仪式与分组破冰'));
+assert.ok(updatedWordHtml.includes('AB组交替体验非遗石磨与植物标本干花相框'));
+assert.ok(!updatedWordHtml.includes('旧开营'));
 
 console.log('Passed: demand auto-extract, resource matching, audience profiles, dual-edition export & park-map route tests.');

@@ -50,8 +50,10 @@ import {
   type OfficialStudyPlan,
   type PlanExportVariant,
   type PlanMapMarker,
+  type PlanScheduleStep,
 } from '@/lib/official-doc-export';
 import {
+  applyEditedScheduleToPlan,
   buildCalendarEventPayloadFromPlan,
   buildInitialMapMarkersFromPlan,
   buildInitialRainyMarkersFromPlan,
@@ -59,6 +61,7 @@ import {
   isMarkersOutOfSyncWithSchedule,
   renderAnnotatedMapToDataUrl,
   renderPlanWechatPosterToDataUrl,
+  syncPlanSectionsWithSchedule,
   syncScheduleFromMarkers,
   type ParkRouteTemplate,
 } from '@/lib/park-map-route';
@@ -341,6 +344,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [checkingScheduleConflicts, setCheckingScheduleConflicts] = useState(false);
   const [pushingSchedule, setPushingSchedule] = useState(false);
   const [checkedMaterials, setCheckedMaterials] = useState<Record<string, boolean>>({});
+  const [editingSchedule, setEditingSchedule] = useState(false);
+  const [scheduleDraft, setScheduleDraft] = useState<PlanScheduleStep[]>([]);
+  const [titleDraft, setTitleDraft] = useState('');
   const [routeDirty, setRouteDirty] = useState(false);
   const [savingRoute, setSavingRoute] = useState(false);
   const [routeLastSavedAt, setRouteLastSavedAt] = useState<string>('');
@@ -809,6 +815,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           : data.plan.mapRouteMarkers,
       };
       setCurrentPlan(generatedPlan);
+      setEditingSchedule(false);
       setRouteLayer('sunny');
       setCheckedMaterials({});
       setRouteDirty(false);
@@ -1128,12 +1135,18 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     if (markers.length === 0) return;
 
     const nextSchedule = syncScheduleFromMarkers(markers, currentPlan.schedule || []);
+    const nextSections = syncPlanSectionsWithSchedule(
+      currentPlan.sections || [],
+      nextSchedule
+    );
     const updatedPlan: OfficialStudyPlan = {
       ...currentPlan,
       mapRouteMarkers: markers,
       schedule: nextSchedule,
+      sections: nextSections,
     };
     setCurrentPlan(updatedPlan);
+    setEditingSchedule(false);
     setRouteDirty(true);
     savePlanToLocalDraft(updatedPlan);
 
@@ -1142,10 +1155,338 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     } else {
       setFeedback({
         type: 'success',
-        text: `已将地图上的 ${markers.length} 个点位同步更新至方案时间轴与 Word 排程表（已暂存本地）。`,
+        text: `已将地图上的 ${markers.length} 个点位同步更新至方案时间轴、Word 正文与排程表（已暂存本地）。`,
       });
     }
   }, [currentPlan, parkMap, canEdit, handleSavePlanRoute]);
+
+  const startEditingSchedule = useCallback(() => {
+    if (!currentPlan) return;
+    setTitleDraft(currentPlan.docTitle || '');
+    setScheduleDraft((currentPlan.schedule || []).map((s) => ({ ...s })));
+    setEditingSchedule(true);
+  }, [currentPlan]);
+
+  const handleSaveEditedSchedule = useCallback(() => {
+    if (!currentPlan) return;
+    const cleanedDraft = scheduleDraft
+      .map((s) => ({
+        timeRange: (s.timeRange || '').trim() || '待定',
+        duration: (s.duration || '').trim() || '30分钟',
+        activityName: (s.activityName || '').trim() || '研学体验环节',
+        location: (s.location || '').trim() || '园区点位',
+        goalAndContent: (s.goalAndContent || '').trim() || '开展现场体验与主题研学引导。',
+        supportNotes: (s.supportNotes || '').trim() || '导师提前清点人数，做好转场安全提示。',
+      }))
+      .filter((s) => s.activityName || s.location);
+
+    if (cleanedDraft.length === 0) {
+      setFeedback({ type: 'error', text: '请至少保留一个活动环节后再保存' });
+      return;
+    }
+
+    const updatedPlan = applyEditedScheduleToPlan(
+      currentPlan,
+      cleanedDraft,
+      parkMap,
+      { docTitle: titleDraft }
+    );
+    setCurrentPlan(updatedPlan);
+    setEditingSchedule(false);
+    setRouteDirty(true);
+    savePlanToLocalDraft(updatedPlan);
+
+    if (canEdit) {
+      void handleSavePlanRoute(updatedPlan, false);
+    }
+    setFeedback({
+      type: 'success',
+      text: '方案修改已保存！Word 公文正文、附件排程表、地图点位与微信长图已全部同步一致。',
+    });
+  }, [currentPlan, scheduleDraft, titleDraft, parkMap, canEdit, handleSavePlanRoute]);
+
+  const renderTimelineSection = (isStaffView: boolean) => {
+    if (!currentPlan) return null;
+    const zoneNames = (parkMap?.zones || []).map((z) => z.title).filter(Boolean);
+
+    return (
+      <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-bold text-stone-900">
+            <Clock className="w-4 h-4 text-[#183325]" />
+            <span>
+              {isStaffView ? '全流程执行时间轴' : '活动实施时间轴与园区落地安排'}（
+              {currentPlan.meta.totalDuration}）
+            </span>
+          </div>
+
+          {!editingSchedule ? (
+            <button
+              type="button"
+              onClick={startEditingSchedule}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold transition-colors"
+              title="直接修改方案标题与各环节内容，保存后自动同步更新 Word 正文、排程表与地图点位"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>修改方案（同步 Word）</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingSchedule(false)}
+                className="px-3 py-1.5 rounded-xl border border-stone-200 bg-white hover:bg-stone-50 text-stone-600 text-xs font-semibold"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveEditedSchedule}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#183325] hover:bg-[#234935] text-white text-xs font-bold shadow-xs"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>保存并同步 Word</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {editingSchedule ? (
+          <div className="space-y-3 pt-1">
+            <div className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200 text-xs space-y-1.5">
+              <label className="block font-bold text-emerald-950">
+                方案 / 公文主标题（修改后同步更新 Word 封面与公文标题）
+              </label>
+              <input
+                type="text"
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                className="w-full px-3 py-1.5 rounded-lg border border-emerald-200 bg-white font-bold text-stone-900"
+              />
+            </div>
+
+            {zoneNames.length > 0 && (
+              <datalist id="timeline-zone-datalist">
+                {zoneNames.map((name, i) => (
+                  <option key={`${name}-${i}`} value={name} />
+                ))}
+              </datalist>
+            )}
+
+            <div className="space-y-2.5">
+              {scheduleDraft.map((step, idx) => (
+                <div
+                  key={idx}
+                  className="p-3.5 rounded-xl border border-stone-200 bg-stone-50/70 space-y-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="w-5 h-5 rounded-full bg-[#183325] text-white font-mono text-[10px] font-black flex items-center justify-center shrink-0">
+                      {idx + 1}
+                    </span>
+                    <input
+                      type="text"
+                      value={step.timeRange}
+                      onChange={(e) =>
+                        setScheduleDraft((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, timeRange: e.target.value } : item
+                          )
+                        )
+                      }
+                      placeholder="时段 (如 09:30-10:15)"
+                      className="w-32 px-2.5 py-1 rounded-lg border border-stone-200 bg-white font-mono text-[11px]"
+                    />
+                    <input
+                      type="text"
+                      value={step.duration}
+                      onChange={(e) =>
+                        setScheduleDraft((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, duration: e.target.value } : item
+                          )
+                        )
+                      }
+                      placeholder="时长 (如 45分钟)"
+                      className="w-24 px-2.5 py-1 rounded-lg border border-stone-200 bg-white text-[11px]"
+                    />
+                    <input
+                      type="text"
+                      list={zoneNames.length > 0 ? 'timeline-zone-datalist' : undefined}
+                      value={step.location}
+                      onChange={(e) =>
+                        setScheduleDraft((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, location: e.target.value } : item
+                          )
+                        )
+                      }
+                      placeholder="园区落地场地"
+                      className="w-44 px-2.5 py-1 rounded-lg border border-stone-200 bg-white font-semibold text-[11px]"
+                    />
+                    <input
+                      type="text"
+                      value={step.activityName}
+                      onChange={(e) =>
+                        setScheduleDraft((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, activityName: e.target.value } : item
+                          )
+                        )
+                      }
+                      placeholder="环节与活动名称"
+                      className="flex-1 min-w-[160px] px-2.5 py-1 rounded-lg border border-stone-200 bg-white font-bold text-[11px]"
+                    />
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() =>
+                          setScheduleDraft((prev) => {
+                            if (idx <= 0) return prev;
+                            const next = [...prev];
+                            [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                            return next;
+                          })
+                        }
+                        className="p-1 text-stone-400 hover:text-stone-800 disabled:opacity-30"
+                        title="上移"
+                      >
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === scheduleDraft.length - 1}
+                        onClick={() =>
+                          setScheduleDraft((prev) => {
+                            if (idx >= prev.length - 1) return prev;
+                            const next = [...prev];
+                            [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                            return next;
+                          })
+                        }
+                        className="p-1 text-stone-400 hover:text-stone-800 disabled:opacity-30"
+                        title="下移"
+                      >
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setScheduleDraft((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="p-1 text-stone-400 hover:text-red-600"
+                        title="删除该环节"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-600 mb-1">
+                      活动内容与教学安排（将同步写入 Word 正文与排程表）
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={step.goalAndContent}
+                      onChange={(e) =>
+                        setScheduleDraft((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, goalAndContent: e.target.value } : item
+                          )
+                        )
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white text-xs leading-relaxed"
+                    />
+                  </div>
+
+                  {isStaffView && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-amber-800 mb-1">
+                        导师执行与安全保障备注（同步写入执行版 Word）
+                      </label>
+                      <input
+                        type="text"
+                        value={step.supportNotes}
+                        onChange={(e) =>
+                          setScheduleDraft((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, supportNotes: e.target.value } : item
+                            )
+                          )
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-amber-200 bg-white text-xs"
+                      />
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  setScheduleDraft((prev) => [
+                    ...prev,
+                    {
+                      timeRange: '待定',
+                      duration: '30分钟',
+                      activityName: `新增环节 ${prev.length + 1}`,
+                      location: zoneNames[0] || '园区点位',
+                      goalAndContent: '组织开展主题研学观察与动手体验。',
+                      supportNotes: '导师提前清点人数，做好转场安全引导。',
+                    },
+                  ])
+                }
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-xs font-bold text-stone-700"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>新增环节</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSaveEditedSchedule}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#183325] hover:bg-[#234935] text-white text-xs font-bold shadow-xs"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>保存并同步 Word</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="divide-y divide-stone-100">
+            {currentPlan.schedule.map((step, idx) => (
+              <div key={idx} className="py-3 flex flex-col sm:flex-row gap-3 text-xs">
+                <div className="sm:w-32 flex-shrink-0">
+                  <div className="font-mono font-extrabold text-[#183325]">
+                    {step.timeRange}
+                  </div>
+                  <div className="text-[11px] text-stone-400">{step.duration}</div>
+                </div>
+                <div className="flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong className="text-sm text-stone-900">{step.activityName}</strong>
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-stone-100 text-stone-700 text-[11px] font-semibold">
+                      <MapPin className="w-3 h-3 text-emerald-700" />
+                      {step.location}
+                    </span>
+                  </div>
+                  <p className="text-stone-600 leading-relaxed">{step.goalAndContent}</p>
+                  {isStaffView && step.supportNotes && (
+                    <p className="text-[11px] text-amber-800/90">
+                      执行保障：{step.supportNotes}
+                    </p>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    );
+  };
 
   const handleSaveRouteTemplate = useCallback(
     async ({ name, description }: { name: string; description: string }) => {
@@ -3468,34 +3809,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     )}
 
                     {/* 活动实施时间轴与园区落地安排 */}
-                    <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-3">
-                      <div className="flex items-center gap-2 text-sm font-bold text-stone-900">
-                        <Clock className="w-4 h-4 text-[#183325]" />
-                        <span>活动实施时间轴与园区落地安排（{currentPlan.meta.totalDuration}）</span>
-                      </div>
-                      <div className="divide-y divide-stone-100">
-                        {currentPlan.schedule.map((step, idx) => (
-                          <div key={idx} className="py-3 flex flex-col sm:flex-row gap-3 text-xs">
-                            <div className="sm:w-32 flex-shrink-0">
-                              <div className="font-mono font-extrabold text-[#183325]">
-                                {step.timeRange}
-                              </div>
-                              <div className="text-[11px] text-stone-400">{step.duration}</div>
-                            </div>
-                            <div className="flex-1 space-y-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <strong className="text-sm text-stone-900">{step.activityName}</strong>
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-stone-100 text-stone-700 text-[11px] font-semibold">
-                                  <MapPin className="w-3 h-3 text-emerald-700" />
-                                  {step.location}
-                                </span>
-                              </div>
-                              <p className="text-stone-600 leading-relaxed">{step.goalAndContent}</p>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
+                    {renderTimelineSection(false)}
 
                     {/* 备选方案与天气预案 */}
                     <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-3">
@@ -3688,35 +4002,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     {parkMap?.imageDataUrl && renderPlanMapRouteEditor()}
 
                     {/* 实施时间轴 */}
-                    <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-3">
-                      <div className="flex items-center gap-2 text-sm font-bold text-stone-900">
-                        <Clock className="w-4 h-4 text-[#183325]" />
-                        <span>全流程执行时间轴（{currentPlan.meta.totalDuration}）</span>
-                      </div>
-                      <div className="divide-y divide-stone-100">
-                        {currentPlan.schedule.map((step, idx) => (
-                          <div key={idx} className="py-3 flex flex-col sm:flex-row gap-3 text-xs">
-                            <div className="sm:w-32 flex-shrink-0">
-                              <div className="font-mono font-extrabold text-[#183325]">
-                                {step.timeRange}
-                              </div>
-                              <div className="text-[11px] text-stone-400">{step.duration}</div>
-                            </div>
-                            <div className="flex-1 space-y-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <strong className="text-sm text-stone-900">{step.activityName}</strong>
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-stone-100 text-stone-700 text-[11px] font-semibold">
-                                  <MapPin className="w-3 h-3 text-emerald-700" />
-                                  {step.location}
-                                </span>
-                              </div>
-                              <p className="text-stone-600 leading-relaxed">{step.goalAndContent}</p>
-                              <p className="text-[11px] text-amber-800/90">执行保障：{step.supportNotes}</p>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
+                    {renderTimelineSection(true)}
 
                     {/* 物资清单与安全预案 */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -4226,6 +4512,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                           onClick={() => {
                             const nextPlan = { ...rec.plan!, id: rec.plan!.id || rec.id };
                             setCurrentPlan(nextPlan);
+                            setEditingSchedule(false);
                             setRouteDirty(false);
                             savePlanToLocalDraft(nextPlan);
                             setPreviewMode('structured');

@@ -1,4 +1,5 @@
 import type {
+  DocParagraphNode,
   OfficialStudyPlan,
   PlanExportVariant,
   PlanMapLabelPosition,
@@ -1757,4 +1758,234 @@ export function detectCalendarDateConflicts(
     );
     return `同日已有排期：${ev.startTime || '09:00'}「${ev.name || '未命名活动'}」（${ev.people || '人数未知'} · ${ev.place || '园区'}）${overlapLoc ? ` — 点位「${overlapLoc}」可能撞车，请注意错峰` : ''}`;
   });
+}
+
+function parseDurationMinutes(raw: string): number | null {
+  const s = (raw || '').trim();
+  if (!s) return null;
+  let total = 0;
+  let matched = false;
+  const hourMatch = s.match(/(\d+(?:\.\d+)?)\s*(?:小时|h|hr)/i);
+  if (hourMatch) {
+    total += Number(hourMatch[1]) * 60;
+    matched = true;
+  }
+  const minMatch = s.match(/(\d+(?:\.\d+)?)\s*(?:分钟|分|min|m(?![a-z]))/i);
+  if (minMatch) {
+    total += Number(minMatch[1]);
+    matched = true;
+  }
+  if (!matched && /^\d+$/.test(s)) {
+    total = Number(s);
+    matched = true;
+  }
+  return matched && total > 0 ? Math.round(total) : null;
+}
+
+function formatTotalDurationText(schedule: PlanScheduleStep[], fallback: string): string {
+  if (!schedule.length) return fallback;
+  let sum = 0;
+  for (const step of schedule) {
+    const mins = parseDurationMinutes(step.duration);
+    if (mins === null) return fallback;
+    sum += mins;
+  }
+  if (sum <= 0) return fallback;
+  if (sum < 60) return `${sum} 分钟`;
+  const hours = Math.round((sum / 60) * 10) / 10;
+  return `${hours} 小时`;
+}
+
+/**
+ * 将修改后的时间轴同步更新到 Word 公文正文段落（sections）的分段线路安排节点，确保正文与附件排程表前后一致
+ */
+export function syncPlanSectionsWithSchedule(
+  sections: DocParagraphNode[],
+  schedule: PlanScheduleStep[]
+): DocParagraphNode[] {
+  const source = Array.isArray(sections) ? [...sections] : [];
+  const stepNodes: DocParagraphNode[] = (schedule || []).map((step, idx) => {
+    const timePart = [step.timeRange?.trim(), step.duration?.trim()].filter(Boolean).join('，');
+    const loc = step.location?.trim() || '园区点位';
+    const act = step.activityName?.trim() || `环节 ${idx + 1}`;
+    const desc = (step.goalAndContent || '').trim().replace(/[。；;]+$/, '');
+    return {
+      level: 'h4',
+      text: `（${idx + 1}）${act}${timePart ? `（${timePart}）` : ''}：在${loc}开展${desc ? `，${desc}` : ''}。`,
+    };
+  });
+
+  const headingIdx = source.findIndex(
+    (s) =>
+      (s.level === 'h2' || s.level === 'h3') &&
+      /分段线路|行程安排|流程安排|线路安排|时间轴|实施步骤/.test(s.text)
+  );
+
+  if (headingIdx >= 0) {
+    const headingLevel = source[headingIdx].level;
+    let endIdx = source.length;
+    for (let i = headingIdx + 1; i < source.length; i += 1) {
+      const lv = source[i].level;
+      if (lv === 'h1' || lv === 'h2' || (headingLevel === 'h3' && lv === 'h3')) {
+        endIdx = i;
+        break;
+      }
+    }
+    return [...source.slice(0, headingIdx + 1), ...stepNodes, ...source.slice(endIdx)];
+  }
+
+  const insertBefore = source.findIndex(
+    (s) => s.level === 'h1' && /物资|保障|安全/.test(s.text)
+  );
+  const idx = insertBefore >= 0 ? insertBefore : source.length;
+  const headingNode: DocParagraphNode = { level: 'h2', text: '（二）全流程分段线路安排' };
+  return [...source.slice(0, idx), headingNode, ...stepNodes, ...source.slice(idx)];
+}
+
+/**
+ * 将编辑后的方案时间轴同步回园区地图点位，保留原有位置、标签偏移与未改端点的折线拐点
+ */
+export function syncMarkersFromSchedule(
+  nextSchedule: PlanScheduleStep[],
+  currentMarkers: PlanMapMarker[],
+  parkMap: ParkMapSource | null
+): PlanMapMarker[] {
+  const oldList = Array.isArray(currentMarkers) ? currentMarkers : [];
+  const zones = parkMap?.zones || [];
+  const usedOldIndices = new Set<number>();
+
+  const oldNextIdMap = new Map<string, string | null>();
+  for (let i = 0; i < oldList.length; i += 1) {
+    oldNextIdMap.set(oldList[i].id, i + 1 < oldList.length ? oldList[i + 1].id : null);
+  }
+
+  const matchedOldIndices: number[] = nextSchedule.map((step, idx) => {
+    if (idx < oldList.length && !usedOldIndices.has(idx)) {
+      const sameIdxScore =
+        textOverlapScore(step.activityName, oldList[idx].activityName || '') +
+        textOverlapScore(step.location, oldList[idx].location || '');
+      if (sameIdxScore >= 10) {
+        usedOldIndices.add(idx);
+        return idx;
+      }
+    }
+
+    let bestIdx = -1;
+    let bestScore = 0;
+    for (let j = 0; j < oldList.length; j += 1) {
+      if (usedOldIndices.has(j)) continue;
+      const score =
+        textOverlapScore(step.activityName, oldList[j].activityName || '') * 2 +
+        textOverlapScore(step.location, oldList[j].location || '');
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = j;
+      }
+    }
+    if (bestIdx >= 0 && bestScore >= 15) {
+      usedOldIndices.add(bestIdx);
+      return bestIdx;
+    }
+    return -1;
+  });
+
+  const draftMarkers: PlanMapMarker[] = nextSchedule.map((step, idx) => {
+    const oldIdx = matchedOldIndices[idx];
+    const oldMarker = oldIdx >= 0 ? oldList[oldIdx] : null;
+    const zoneMatch = matchBestZone(step.location || '', step.activityName || '', zones);
+
+    let x = oldMarker?.x ?? 50;
+    let y = oldMarker?.y ?? 50;
+
+    if (!oldMarker) {
+      if (zoneMatch) {
+        const coords = inferZoneCoordinates(zoneMatch.zone, zoneMatch.index, zones.length);
+        x = coords.x;
+        y = coords.y;
+      } else {
+        const coords = inferZoneCoordinates(
+          { title: step.location || `点位${idx + 1}` },
+          idx,
+          Math.max(1, nextSchedule.length)
+        );
+        x = coords.x;
+        y = coords.y;
+      }
+    } else if (
+      zoneMatch &&
+      textOverlapScore(step.location, oldMarker.location || '') < 20
+    ) {
+      // 用户修改了点位名称并匹配到新园区区域时，自动挪到新区域坐标
+      const coords = inferZoneCoordinates(zoneMatch.zone, zoneMatch.index, zones.length);
+      x = coords.x;
+      y = coords.y;
+    }
+
+    return {
+      id: oldMarker?.id || createId(`stop-${idx + 1}`),
+      order: idx + 1,
+      x: clampCoord(x, 3, 97),
+      y: clampCoord(y, 4, 96),
+      timeRange: step.timeRange || '',
+      duration: step.duration || '',
+      activityName: step.activityName || `环节 ${idx + 1}`,
+      location: step.location || zoneMatch?.zone.title || '园区点位',
+      note: oldMarker?.note || '',
+      labelPos: oldMarker?.labelPos,
+      labelOffsetX: oldMarker?.labelOffsetX,
+      labelOffsetY: oldMarker?.labelOffsetY,
+      waypointsToNext: oldMarker?.waypointsToNext,
+    };
+  });
+
+  // 仅当相邻点位前后顺序关系未发生变化时保留原折线拐点
+  const cleaned = draftMarkers.map((m, idx) => {
+    if (idx >= draftMarkers.length - 1) return { ...m, waypointsToNext: undefined };
+    const nextId = draftMarkers[idx + 1].id;
+    const expectedOldNextId = oldNextIdMap.get(m.id) ?? null;
+    if (expectedOldNextId && expectedOldNextId === nextId) {
+      return m;
+    }
+    return { ...m, waypointsToNext: undefined };
+  });
+
+  return reindexMarkers(cleaned);
+}
+
+/**
+ * 将在线修改后的方案（标题/副标题/时间轴）全链路同步至正文段落、Word 排程表与地图点位
+ */
+export function applyEditedScheduleToPlan(
+  plan: OfficialStudyPlan,
+  nextSchedule: PlanScheduleStep[],
+  parkMap: ParkMapSource | null,
+  titlePatch?: { docTitle?: string; subtitle?: string }
+): OfficialStudyPlan {
+  const cleanTitle = titlePatch?.docTitle?.trim() || plan.docTitle;
+  const cleanSubtitle =
+    titlePatch?.subtitle !== undefined ? titlePatch.subtitle.trim() : plan.subtitle;
+  const nextTotalDuration = formatTotalDurationText(
+    nextSchedule,
+    plan.meta?.totalDuration || '半天'
+  );
+  const nextSections = syncPlanSectionsWithSchedule(plan.sections || [], nextSchedule);
+  const shouldSyncMarkers =
+    (plan.mapRouteMarkers && plan.mapRouteMarkers.length > 0) ||
+    Boolean(parkMap?.imageDataUrl);
+  const nextMarkers = shouldSyncMarkers
+    ? syncMarkersFromSchedule(nextSchedule, plan.mapRouteMarkers || [], parkMap)
+    : plan.mapRouteMarkers;
+
+  return {
+    ...plan,
+    docTitle: cleanTitle,
+    subtitle: cleanSubtitle,
+    meta: {
+      ...plan.meta,
+      totalDuration: nextTotalDuration,
+    },
+    schedule: nextSchedule,
+    sections: nextSections,
+    ...(nextMarkers ? { mapRouteMarkers: nextMarkers } : {}),
+  };
 }
