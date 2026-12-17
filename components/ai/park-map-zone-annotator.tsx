@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   MapPin,
   Plus,
@@ -14,6 +14,12 @@ import {
   Clock,
   Footprints,
   X,
+  Eye,
+  EyeOff,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Crosshair,
 } from 'lucide-react';
 import {
   buildSvgPathD,
@@ -44,11 +50,13 @@ type ParkMapZoneAnnotatorProps = {
   mapName: string;
   zones: ParkMapZoneEditable[];
   roadEdges: ParkMapRoadEdge[];
+  initialTab?: 'pins' | 'roads';
   onZonesChange: (nextZones: ParkMapZoneEditable[]) => void;
   onRoadEdgesChange: (nextEdges: ParkMapRoadEdge[]) => void;
 };
 
-type AnnotatorMode = 'move' | 'add_pin' | 'draw_road';
+type WorkspaceTab = 'pins' | 'roads';
+type PinMode = 'move' | 'add_pin';
 
 type DragState =
   | {
@@ -101,18 +109,18 @@ const ROAD_STYLE_META: Record<
   { label: string; stroke: string; dash?: string; badgeBg: string }
 > = {
   road: {
-    label: '园区主干道/步道',
+    label: '园路主干道',
     stroke: '#0d9488',
     badgeBg: 'bg-teal-600 text-white',
   },
   bridge: {
-    label: '过桥/涉水绕行通道',
+    label: '过桥通道',
     stroke: '#d97706',
     dash: '4.5 2.5',
     badgeBg: 'bg-amber-600 text-white',
   },
   indoor: {
-    label: '室内连廊/檐下通道',
+    label: '室内连廊',
     stroke: '#2563eb',
     dash: '2.5 2',
     badgeBg: 'bg-blue-600 text-white',
@@ -124,16 +132,34 @@ export function ParkMapZoneAnnotator({
   mapName,
   zones,
   roadEdges,
+  initialTab = 'pins',
   onZonesChange,
   onRoadEdgesChange,
 }: ParkMapZoneAnnotatorProps) {
-  const [mode, setMode] = useState<AnnotatorMode>('move');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialTab);
+  const [pinMode, setPinMode] = useState<PinMode>('move');
   const [zoomPct, setZoomPct] = useState<number>(100);
+  const [isExpanded, setIsExpanded] = useState<boolean>(false);
+
   const [selectedZoneIdx, setSelectedZoneIdx] = useState<number | null>(
     zones.length > 0 ? 0 : null
   );
-  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(
+    roadEdges[0]?.id ?? null
+  );
   const [roadFromZoneIdx, setRoadFromZoneIdx] = useState<number | null>(null);
+  const [hoveredZoneIdx, setHoveredZoneIdx] = useState<number | null>(null);
+
+  // 专属「真实道路连接」区块显隐与聚焦控制
+  const [showAllLabelsInRoadTab, setShowAllLabelsInRoadTab] = useState<boolean>(false);
+  const [focusActiveRoad, setFocusActiveRoad] = useState<boolean>(true);
+
+  // 下拉快速新建道路表单状态
+  const [newRoadFromIdx, setNewRoadFromIdx] = useState<number>(0);
+  const [newRoadToIdx, setNewRoadToIdx] = useState<number>(zones.length > 1 ? 1 : 0);
+  const [newRoadMinutes, setNewRoadMinutes] = useState<number>(4);
+  const [newRoadType, setNewRoadType] = useState<ParkMapRoadPathType>('road');
+
   const [aspectRatio, setAspectRatio] = useState<number>(1.35);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -143,7 +169,18 @@ export function ParkMapZoneAnnotator({
   const roadEdgesRef = useRef(roadEdges);
   roadEdgesRef.current = roadEdges;
 
-  // 计算每个分区的显示坐标（若缺少坐标则用方位推断，确保所有点位都能可视化展示）
+  useEffect(() => {
+    setActiveTab(initialTab);
+    setRoadFromZoneIdx(null);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (zones.length > 0) {
+      if (newRoadFromIdx >= zones.length) setNewRoadFromIdx(0);
+      if (newRoadToIdx >= zones.length) setNewRoadToIdx(zones.length > 1 ? 1 : 0);
+    }
+  }, [zones.length, newRoadFromIdx, newRoadToIdx]);
+
   const zoneCoords = useMemo(() => {
     return zones.map((z, idx) => inferZoneCoordinates(z, idx, zones.length));
   }, [zones]);
@@ -171,7 +208,6 @@ export function ParkMapZoneAnnotator({
     const next = zonesRef.current.map((z, i) => (i === idx ? { ...z, ...patch } : z));
     onZonesChange(next);
 
-    // 若重命名了分区，同步更新关联的道路节点名
     if (
       patch.title !== undefined &&
       oldZone &&
@@ -200,13 +236,58 @@ export function ParkMapZoneAnnotator({
     );
   };
 
+  const createOrSelectRoadBetween = (
+    idxA: number,
+    idxB: number,
+    minutes?: number,
+    pathType: ParkMapRoadPathType = 'road'
+  ) => {
+    if (idxA < 0 || idxB < 0 || idxA >= zones.length || idxB >= zones.length || idxA === idxB) {
+      return;
+    }
+    const zA = zones[idxA];
+    const zB = zones[idxB];
+    const k1 = normalizeZoneKey(zA.title);
+    const k2 = normalizeZoneKey(zB.title);
+    if (!k1 || !k2 || k1 === k2) return;
+
+    const existing = roadEdges.find((edge) => {
+      const ek1 = normalizeZoneKey(edge.fromZone);
+      const ek2 = normalizeZoneKey(edge.toZone);
+      return (ek1 === k1 && ek2 === k2) || (ek1 === k2 && ek2 === k1);
+    });
+
+    if (existing) {
+      setSelectedEdgeId(existing.id);
+      setSelectedZoneIdx(null);
+      return;
+    }
+
+    const estMins =
+      minutes && Number.isFinite(minutes)
+        ? Math.max(1, Math.min(60, Math.round(minutes)))
+        : computeDistanceMinutes(zoneCoords[idxA], zoneCoords[idxB]);
+    const newEdge: ParkMapRoadEdge = {
+      id: `road-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      fromZone: zA.title.trim(),
+      toZone: zB.title.trim(),
+      walkingMinutes: estMins,
+      pathType,
+      note: '',
+      waypoints: [],
+    };
+    onRoadEdgesChange([...roadEdges, newEdge]);
+    setSelectedEdgeId(newEdge.id);
+    setSelectedZoneIdx(null);
+  };
+
   const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!canvasRef.current) return;
     if ((e.target as HTMLElement).closest('[data-annotator-interactive="true"]')) {
       return;
     }
 
-    if (mode === 'add_pin') {
+    if (activeTab === 'pins' && pinMode === 'add_pin') {
       const pt = getRelativePct(e.clientX, e.clientY, canvasRef.current);
       const newIdx = zones.length;
       const newZone: ParkMapZoneEditable = {
@@ -229,21 +310,26 @@ export function ParkMapZoneAnnotator({
       return;
     }
 
-    // 在选中某条道路的情况下点击地图道路区域或线条时：仅当直接点击线段才插点，否则取消空点击
-    if (mode === 'draw_road' && roadFromZoneIdx !== null) {
+    if (activeTab === 'roads' && roadFromZoneIdx !== null) {
       setRoadFromZoneIdx(null);
     }
   };
 
   const handleClickEdgePath = (e: React.MouseEvent<SVGElement>, edge: ParkMapRoadEdge) => {
     e.stopPropagation();
+    if (activeTab !== 'roads') {
+      setActiveTab('roads');
+      setSelectedEdgeId(edge.id);
+      setSelectedZoneIdx(null);
+      return;
+    }
+
     if (selectedEdgeId !== edge.id || !canvasRef.current) {
       setSelectedEdgeId(edge.id);
       setSelectedZoneIdx(null);
       return;
     }
 
-    // 已选中道路时点击线条：在该处插入道路折点以沿真实园路/桥梁绕行
     const fromIdx = zoneIndexByTitle.get(normalizeZoneKey(edge.fromZone));
     const toIdx = zoneIndexByTitle.get(normalizeZoneKey(edge.toZone));
     if (fromIdx === undefined || toIdx === undefined) return;
@@ -267,49 +353,18 @@ export function ParkMapZoneAnnotator({
 
   const handleZonePinPointerDown = (e: React.PointerEvent<HTMLButtonElement>, idx: number) => {
     e.stopPropagation();
-    if (mode === 'draw_road') {
+    if (activeTab === 'roads') {
       if (roadFromZoneIdx === null) {
         setRoadFromZoneIdx(idx);
-        setSelectedZoneIdx(idx);
-        setSelectedEdgeId(null);
       } else if (roadFromZoneIdx === idx) {
         setRoadFromZoneIdx(null);
       } else {
-        const fromZone = zones[roadFromZoneIdx];
-        const toZone = zones[idx];
-        const k1 = normalizeZoneKey(fromZone.title);
-        const k2 = normalizeZoneKey(toZone.title);
-
-        const existing = roadEdges.find((edge) => {
-          const ek1 = normalizeZoneKey(edge.fromZone);
-          const ek2 = normalizeZoneKey(edge.toZone);
-          return (ek1 === k1 && ek2 === k2) || (ek1 === k2 && ek2 === k1);
-        });
-
-        if (existing) {
-          setSelectedEdgeId(existing.id);
-          setSelectedZoneIdx(null);
-        } else {
-          const mins = computeDistanceMinutes(zoneCoords[roadFromZoneIdx], zoneCoords[idx]);
-          const newEdge: ParkMapRoadEdge = {
-            id: `road-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-            fromZone: fromZone.title.trim(),
-            toZone: toZone.title.trim(),
-            walkingMinutes: mins,
-            pathType: 'road',
-            note: '',
-            waypoints: [],
-          };
-          onRoadEdgesChange([...roadEdges, newEdge]);
-          setSelectedEdgeId(newEdge.id);
-          setSelectedZoneIdx(null);
-        }
+        createOrSelectRoadBetween(roadFromZoneIdx, idx);
         setRoadFromZoneIdx(null);
       }
       return;
     }
 
-    // 拖拽调整点位坐标
     setSelectedZoneIdx(idx);
     setSelectedEdgeId(null);
     if (!canvasRef.current) return;
@@ -405,70 +460,145 @@ export function ParkMapZoneAnnotator({
     ? roadEdges.find((e) => e.id === selectedEdgeId) || null
     : null;
 
-  return (
-    <div className="rounded-2xl border border-emerald-200 bg-emerald-50/30 p-3 space-y-3">
-      {/* 顶部可视化打点与路网工具栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
+  const activeEdgeEndKeys = useMemo(() => {
+    if (!activeEdge) return new Set<string>();
+    return new Set([
+      normalizeZoneKey(activeEdge.fromZone),
+      normalizeZoneKey(activeEdge.toZone),
+    ]);
+  }, [activeEdge]);
+
+  const content = (
+    <div
+      className={`rounded-2xl border border-emerald-200 bg-emerald-50/30 p-3 space-y-3 ${
+        isExpanded ? 'h-full flex flex-col bg-white' : ''
+      }`}
+    >
+      {/* 顶部双区块切换：点位打点与实况 vs 专门真实道路连接区块 */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-emerald-200/70">
+        <div className="inline-flex rounded-xl bg-white border border-stone-200 p-1 gap-1 shadow-2xs">
           <button
             type="button"
             onClick={() => {
-              setMode('move');
+              setActiveTab('pins');
               setRoadFromZoneIdx(null);
             }}
-            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 border transition-colors ${
-              mode === 'move'
-                ? 'bg-[#183325] text-white border-[#183325]'
-                : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
+            className={`px-3 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors ${
+              activeTab === 'pins'
+                ? 'bg-[#183325] text-white shadow-xs'
+                : 'text-stone-600 hover:bg-stone-50'
             }`}
           >
-            <MousePointerClick className="w-3.5 h-3.5" />
-            <span>拖拽点位与实况</span>
+            <MapPin className="w-3.5 h-3.5" />
+            <span>1. 点位打点与实况</span>
+            <span
+              className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+                activeTab === 'pins'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-stone-100 text-stone-600'
+              }`}
+            >
+              {zones.length}
+            </span>
           </button>
 
           <button
             type="button"
             onClick={() => {
-              setMode('add_pin');
+              setActiveTab('roads');
               setRoadFromZoneIdx(null);
             }}
-            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 border transition-colors ${
-              mode === 'add_pin'
-                ? 'bg-emerald-700 text-white border-emerald-700'
-                : 'bg-white text-emerald-800 border-emerald-200 hover:bg-emerald-50'
-            }`}
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>点击地图打点</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setMode('draw_road');
-              setRoadFromZoneIdx(null);
-            }}
-            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 border transition-colors ${
-              mode === 'draw_road'
-                ? 'bg-teal-700 text-white border-teal-700'
-                : 'bg-white text-teal-800 border-teal-200 hover:bg-teal-50'
+            className={`px-3 py-1.5 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 transition-colors ${
+              activeTab === 'roads'
+                ? 'bg-teal-700 text-white shadow-xs'
+                : 'text-teal-800 hover:bg-teal-50'
             }`}
           >
             <RouteIcon className="w-3.5 h-3.5" />
-            <span>连线真实道路</span>
+            <span>2. 真实道路连接（清爽去遮挡）</span>
+            <span
+              className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+                activeTab === 'roads'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-teal-100 text-teal-800'
+              }`}
+            >
+              {roadEdges.length}
+            </span>
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          <span className="px-2 py-1 rounded-lg bg-white border border-stone-200 font-semibold text-stone-600">
-            {zones.length} 个点位 · {roadEdges.length} 条道路
-          </span>
+        {/* 右侧工具条（按当前区块动态显示） */}
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          {activeTab === 'pins' ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setPinMode('move')}
+                className={`px-2.5 py-1.5 rounded-lg font-bold inline-flex items-center gap-1 border ${
+                  pinMode === 'move'
+                    ? 'bg-emerald-700 text-white border-emerald-700'
+                    : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
+                }`}
+              >
+                <MousePointerClick className="w-3.5 h-3.5" />
+                <span>拖拽点位</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPinMode('add_pin')}
+                className={`px-2.5 py-1.5 rounded-lg font-bold inline-flex items-center gap-1 border ${
+                  pinMode === 'add_pin'
+                    ? 'bg-emerald-700 text-white border-emerald-700'
+                    : 'bg-white text-emerald-800 border-emerald-200 hover:bg-emerald-50'
+                }`}
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>点击地图加点</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowAllLabelsInRoadTab((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-lg font-bold inline-flex items-center gap-1 border ${
+                  showAllLabelsInRoadTab
+                    ? 'bg-teal-700 text-white border-teal-700'
+                    : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
+                }`}
+                title="默认收起大标签避免遮挡园路与桥梁；开启可查看所有名称"
+              >
+                {showAllLabelsInRoadTab ? (
+                  <Eye className="w-3.5 h-3.5" />
+                ) : (
+                  <EyeOff className="w-3.5 h-3.5" />
+                )}
+                <span>{showAllLabelsInRoadTab ? '隐藏文字标签' : '显示全部点位名'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFocusActiveRoad((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-lg font-bold inline-flex items-center gap-1 border ${
+                  focusActiveRoad
+                    ? 'bg-orange-600 text-white border-orange-600'
+                    : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
+                }`}
+                title="选中某条道路时淡化无关点位和道路，方便专心沿园路折线"
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span>聚焦当前道路</span>
+              </button>
+            </>
+          )}
+
+          {/* 缩放与全屏放大 */}
           <div className="inline-flex items-center rounded-lg border border-stone-200 bg-white overflow-hidden">
             <button
               type="button"
               onClick={() => setZoomPct((z) => Math.max(100, z - 25))}
               disabled={zoomPct <= 100}
-              className="px-2 py-1 text-stone-600 hover:bg-stone-50 disabled:opacity-40"
+              className="px-2 py-1.5 text-stone-600 hover:bg-stone-50 disabled:opacity-40"
               title="缩小画布"
             >
               <ZoomOut className="w-3.5 h-3.5" />
@@ -476,44 +606,60 @@ export function ParkMapZoneAnnotator({
             <span className="px-2 font-mono font-bold text-stone-700">{zoomPct}%</span>
             <button
               type="button"
-              onClick={() => setZoomPct((z) => Math.min(225, z + 25))}
-              disabled={zoomPct >= 225}
-              className="px-2 py-1 text-stone-600 hover:bg-stone-50 disabled:opacity-40"
-              title="放大画布便于精准打点与沿路弯折"
+              onClick={() => setZoomPct((z) => Math.min(250, z + 25))}
+              disabled={zoomPct >= 250}
+              className="px-2 py-1.5 text-stone-600 hover:bg-stone-50 disabled:opacity-40"
+              title="放大画布看清园路和桥梁"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setIsExpanded((v) => !v)}
+            className="px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 text-stone-700 font-bold inline-flex items-center gap-1"
+            title={isExpanded ? '退出全屏画布' : '放大画布精准连线与弯折'}
+          >
+            {isExpanded ? (
+              <>
+                <Minimize2 className="w-3.5 h-3.5" />
+                <span>收起大图</span>
+              </>
+            ) : (
+              <>
+                <Maximize2 className="w-3.5 h-3.5" />
+                <span>放大画布</span>
+              </>
+            )}
+          </button>
         </div>
       </div>
 
-      {/* 操作提示条 */}
-      <div className="px-3 py-1.5 rounded-xl bg-white/90 border border-stone-200 text-[11px] text-stone-600 flex flex-wrap items-center justify-between gap-2">
+      {/* 区块说明横幅 */}
+      <div className="px-3 py-1.5 rounded-xl bg-white/95 border border-stone-200 text-[11px] text-stone-600 flex flex-wrap items-center justify-between gap-2">
         <span>
-          {mode === 'add_pin'
-            ? '👆 请直接在下方地图上点击任意空白处打下新分区点位，随后在右侧完善容量与实地情况。'
-            : mode === 'draw_road'
-              ? roadFromZoneIdx !== null
-                ? `🛣️ 已选起点「${zones[roadFromZoneIdx]?.title}」，请点击地图上另一个点位建立真实步行道路。`
-                : '🛣️ 请依次点击地图上的两个分区点位以连接真实可行道路；点击已有道路可拖动中点「+」沿园路与桥梁绕行。'
-              : '📍 拖动编号圆点可校准点位坐标；点击道路线可弯折绕过湖泊/建筑并标定步行分钟数。'}
-        </span>
-        <span className="flex items-center gap-2 text-[10px] text-stone-500 shrink-0">
-          <span className="inline-flex items-center gap-1">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 inline-block" /> 户外
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <span className="w-2.5 h-2.5 rounded-full bg-blue-600 inline-block" /> 室内
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <span className="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block" /> 半室内
-          </span>
+          {activeTab === 'roads'
+            ? roadFromZoneIdx !== null
+              ? `🛣️ 已选起点「${zones[roadFromZoneIdx]?.title}」：请点击图上另一个小圆点即可连线（或直接用右侧下拉框选起终点）。`
+              : '🛣️ 专属道路连接视图：大标签已隐藏以露出完整园路与桥梁！可在右侧下拉直接选起点/终点建路，或在图上点两个小圆点建路，再拖动橙线上的「+」沿真实道路弯折。'
+            : pinMode === 'add_pin'
+              ? '👆 请直接在地图空白处点击打下新分区点位，随后在右侧完善容量与实地情况。'
+              : '📍 拖动编号圆点校准点位坐标；右侧顶部可快速切换包括「设施库同步」在内的全部点位。'}
         </span>
       </div>
 
-      {/* 主工作区：左侧可缩放地图画布 + 右侧点位/道路实况编辑面板 */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
-        <div className="lg:col-span-7 rounded-xl border border-stone-200 bg-stone-100 overflow-auto max-h-[540px]">
+      {/* 主工作区：左侧可缩放地图画布 + 右侧专属管理面板 */}
+      <div
+        className={`grid grid-cols-1 lg:grid-cols-12 gap-3 items-start ${
+          isExpanded ? 'flex-1 min-h-0' : ''
+        }`}
+      >
+        <div
+          className={`lg:col-span-7 rounded-xl border border-stone-200 bg-stone-100 overflow-auto ${
+            isExpanded ? 'h-full max-h-[75vh]' : 'max-h-[540px]'
+          }`}
+        >
           <div
             ref={canvasRef}
             onClick={handleCanvasClick}
@@ -521,7 +667,7 @@ export function ParkMapZoneAnnotator({
             onPointerUp={handlePointerUp}
             style={{ width: `${zoomPct}%` }}
             className={`relative select-none origin-top-left ${
-              mode === 'add_pin' ? 'cursor-crosshair' : 'cursor-default'
+              activeTab === 'pins' && pinMode === 'add_pin' ? 'cursor-crosshair' : 'cursor-default'
             }`}
           >
             <img
@@ -552,16 +698,24 @@ export function ParkMapZoneAnnotator({
                 const pts = [pA, ...(edge.waypoints || []), pB];
                 const d = buildSvgPathD(pts, 'polyline');
                 const meta = ROAD_STYLE_META[edge.pathType || 'road'] || ROAD_STYLE_META.road;
-                const isSelected = selectedEdgeId === edge.id;
+                const isSelected = activeTab === 'roads' && selectedEdgeId === edge.id;
+                const dimmed =
+                  activeTab === 'roads' &&
+                  focusActiveRoad &&
+                  Boolean(activeEdge) &&
+                  !isSelected;
 
                 return (
-                  <g key={edge.id} data-annotator-interactive="true">
-                    {/* 透明加宽点击热区 */}
+                  <g
+                    key={edge.id}
+                    data-annotator-interactive="true"
+                    style={{ opacity: dimmed ? 0.25 : 1 }}
+                  >
                     <path
                       d={d}
                       fill="none"
                       stroke="transparent"
-                      strokeWidth={3.2}
+                      strokeWidth={3.4}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       className="pointer-events-auto cursor-pointer"
@@ -570,8 +724,8 @@ export function ParkMapZoneAnnotator({
                     <path
                       d={d}
                       fill="none"
-                      stroke={isSelected ? '#ffffff' : 'rgba(255,255,255,0.85)'}
-                      strokeWidth={isSelected ? 1.8 : 1.15}
+                      stroke={isSelected ? '#ffffff' : 'rgba(255,255,255,0.88)'}
+                      strokeWidth={isSelected ? 1.9 : 1.1}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
@@ -579,7 +733,7 @@ export function ParkMapZoneAnnotator({
                       d={d}
                       fill="none"
                       stroke={isSelected ? '#ea580c' : meta.stroke}
-                      strokeWidth={isSelected ? 1.05 : 0.65}
+                      strokeWidth={isSelected ? 1.15 : 0.65}
                       strokeDasharray={meta.dash}
                       strokeLinecap="round"
                       strokeLinejoin="round"
@@ -601,7 +755,12 @@ export function ParkMapZoneAnnotator({
               const pts = [pA, ...(edge.waypoints || []), pB];
               const sample = samplePolylineAtFraction(pts, 0.5, aspectRatio);
               const meta = ROAD_STYLE_META[edge.pathType || 'road'] || ROAD_STYLE_META.road;
-              const isSelected = selectedEdgeId === edge.id;
+              const isSelected = activeTab === 'roads' && selectedEdgeId === edge.id;
+              const dimmed =
+                activeTab === 'roads' &&
+                focusActiveRoad &&
+                Boolean(activeEdge) &&
+                !isSelected;
 
               return (
                 <React.Fragment key={`overlay-${edge.id}`}>
@@ -611,22 +770,26 @@ export function ParkMapZoneAnnotator({
                       data-annotator-interactive="true"
                       onClick={(ev) => {
                         ev.stopPropagation();
+                        setActiveTab('roads');
                         setSelectedEdgeId(edge.id);
                         setSelectedZoneIdx(null);
                       }}
-                      style={{ left: `${sample.x}%`, top: `${sample.y}%` }}
+                      style={{
+                        left: `${sample.x}%`,
+                        top: `${sample.y}%`,
+                        opacity: dimmed ? 0.3 : 1,
+                      }}
                       className={`absolute -translate-x-1/2 -translate-y-1/2 z-20 px-1.5 py-0.5 rounded-full text-[9px] font-bold shadow border border-white transition-transform ${
                         isSelected
                           ? 'bg-orange-600 text-white scale-110 ring-2 ring-orange-200'
                           : meta.badgeBg
                       }`}
-                      title={`${edge.fromZone} ↔ ${edge.toZone}：步行约 ${edge.walkingMinutes} 分钟（点击编辑道路）`}
+                      title={`${edge.fromZone} ↔ ${edge.toZone}：步行约 ${edge.walkingMinutes} 分钟`}
                     >
                       {edge.walkingMinutes}分
                     </button>
                   )}
 
-                  {/* 选中道路时显示可拖动折点与中点 + */}
                   {isSelected &&
                     pts.slice(0, -1).map((pt, segIdx) => {
                       const nextPt = pts[segIdx + 1];
@@ -644,7 +807,7 @@ export function ParkMapZoneAnnotator({
                             })
                           }
                           style={{ left: `${midX}%`, top: `${midY}%` }}
-                          className="absolute -translate-x-1/2 -translate-y-1/2 z-25 w-4 h-4 rounded-full bg-white text-orange-600 border border-orange-500 shadow flex items-center justify-center text-[10px] font-black hover:scale-125 cursor-grab"
+                          className="absolute -translate-x-1/2 -translate-y-1/2 z-35 w-4 h-4 rounded-full bg-white text-orange-600 border border-orange-500 shadow flex items-center justify-center text-[10px] font-black hover:scale-125 cursor-grab"
                           title="按住拖动或点击添加道路折点，沿园路/桥梁绕行"
                         >
                           +
@@ -673,7 +836,7 @@ export function ParkMapZoneAnnotator({
                           });
                         }}
                         style={{ left: `${wp.x}%`, top: `${wp.y}%` }}
-                        className="absolute -translate-x-1/2 -translate-y-1/2 z-30 w-3.5 h-3.5 rounded-full bg-orange-500 border-2 border-white shadow cursor-move hover:scale-125"
+                        className="absolute -translate-x-1/2 -translate-y-1/2 z-40 w-3.5 h-3.5 rounded-full bg-orange-500 border-2 border-white shadow cursor-move hover:scale-125"
                         title="拖动调整折点位置；双击或右键删除"
                       />
                     ))}
@@ -681,11 +844,14 @@ export function ParkMapZoneAnnotator({
               );
             })}
 
-            {/* 分区点位圆点与名称胶囊层 */}
+            {/* 分区点位图层：在「真实道路连接」模式下大幅缩小成极简节点避免遮挡园路 */}
             {zones.map((z, idx) => {
               const coord = zoneCoords[idx];
-              const isSelected = selectedZoneIdx === idx;
-              const isRoadStart = mode === 'draw_road' && roadFromZoneIdx === idx;
+              const isSelected = activeTab === 'pins' && selectedZoneIdx === idx;
+              const isRoadStart = activeTab === 'roads' && roadFromZoneIdx === idx;
+              const isActiveRoadEndpoint =
+                activeTab === 'roads' &&
+                activeEdgeEndKeys.has(normalizeZoneKey(z.title));
               const needsCalibration = z.x === undefined || z.y === undefined;
               const pinColor =
                 z.indoorOutdoor === '室内'
@@ -694,13 +860,70 @@ export function ParkMapZoneAnnotator({
                     ? 'bg-amber-500'
                     : 'bg-emerald-600';
 
+              if (activeTab === 'roads') {
+                const isHovered = hoveredZoneIdx === idx;
+                const showName =
+                  showAllLabelsInRoadTab || isRoadStart || isActiveRoadEndpoint || isHovered;
+                const dimmedPin =
+                  focusActiveRoad &&
+                  Boolean(activeEdge) &&
+                  !isActiveRoadEndpoint &&
+                  !isRoadStart &&
+                  !isHovered;
+
+                return (
+                  <div
+                    key={`zone-mini-${idx}`}
+                    data-annotator-interactive="true"
+                    onMouseEnter={() => setHoveredZoneIdx(idx)}
+                    onMouseLeave={() => setHoveredZoneIdx((v) => (v === idx ? null : v))}
+                    style={{
+                      left: `${coord.x}%`,
+                      top: `${coord.y}%`,
+                      opacity: dimmedPin ? 0.35 : 1,
+                    }}
+                    className={`absolute -translate-x-1/2 -translate-y-1/2 ${
+                      isRoadStart || isActiveRoadEndpoint || isHovered ? 'z-40' : 'z-25'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onPointerDown={(ev) => handleZonePinPointerDown(ev, idx)}
+                      className={`rounded-full border-2 border-white shadow transition-transform cursor-crosshair flex items-center justify-center ${
+                        isRoadStart
+                          ? 'w-5 h-5 bg-teal-600 text-white text-[9px] font-black ring-4 ring-teal-300 scale-125'
+                          : isActiveRoadEndpoint
+                            ? 'w-4.5 h-4.5 bg-orange-600 text-white text-[8px] font-black ring-2 ring-orange-200 scale-115'
+                            : `w-3.5 h-3.5 ${pinColor} hover:scale-150`
+                      }`}
+                      title={`点击连线：${idx + 1}. ${z.title}`}
+                    >
+                      {(isRoadStart || isActiveRoadEndpoint) && <span>{idx + 1}</span>}
+                    </button>
+                    {showName && (
+                      <div
+                        className={`mt-0.5 px-1.5 py-0.5 rounded text-[9px] font-bold whitespace-nowrap shadow-xs -translate-x-1/2 left-1/2 relative pointer-events-none ${
+                          isRoadStart
+                            ? 'bg-teal-700 text-white'
+                            : isActiveRoadEndpoint
+                              ? 'bg-orange-600 text-white'
+                              : 'bg-white/95 text-stone-800 border border-stone-200'
+                        }`}
+                      >
+                        {idx + 1}.{z.title}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
               return (
                 <div
                   key={`zone-pin-${idx}`}
                   data-annotator-interactive="true"
                   style={{ left: `${coord.x}%`, top: `${coord.y}%` }}
                   className={`absolute -translate-x-1/2 -translate-y-1/2 ${
-                    isSelected || isRoadStart ? 'z-40' : 'z-30'
+                    isSelected ? 'z-40' : 'z-30'
                   }`}
                 >
                   {needsCalibration && (
@@ -712,13 +935,9 @@ export function ParkMapZoneAnnotator({
                   <button
                     type="button"
                     onPointerDown={(ev) => handleZonePinPointerDown(ev, idx)}
-                    className={`w-6 h-6 rounded-full text-white text-[11px] font-black border-2 border-white shadow-md flex items-center justify-center transition-transform ${pinColor} ${
-                      isRoadStart
-                        ? 'ring-4 ring-teal-300 scale-125'
-                        : isSelected
-                          ? 'ring-4 ring-amber-300 scale-115'
-                          : 'hover:scale-110'
-                    } ${mode === 'draw_road' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}`}
+                    className={`w-6 h-6 rounded-full text-white text-[11px] font-black border-2 border-white shadow-md flex items-center justify-center transition-transform cursor-grab active:cursor-grabbing ${pinColor} ${
+                      isSelected ? 'ring-4 ring-amber-300 scale-115' : 'hover:scale-110'
+                    }`}
                     title={`${z.title}（${z.indoorOutdoor} · ${z.capacity}${needsCalibration ? ' · 待拖动校准坐标' : ''}）`}
                   >
                     {idx + 1}
@@ -749,422 +968,508 @@ export function ParkMapZoneAnnotator({
           </div>
         </div>
 
-        {/* 右侧：点位/道路实地实况编辑面板 */}
-        <div className="lg:col-span-5 rounded-xl border border-stone-200 bg-white p-3 space-y-3 max-h-[540px] overflow-y-auto">
-          {zones.length > 0 && (
-            <div className="pb-2 border-b border-stone-100 space-y-1.5">
-              <div className="flex items-center justify-between text-[10px] font-bold text-stone-500">
-                <span>全部点位快速切换（含设施库同步，{zones.length} 个）</span>
-                {zones.some((z) => z.x === undefined || z.y === undefined) && (
-                  <span className="text-amber-700">橙点为待拖动校准坐标</span>
+        {/* 右侧面板：按所属区块独立呈现 */}
+        <div
+          className={`lg:col-span-5 rounded-xl border border-stone-200 bg-white p-3 space-y-3 overflow-y-auto ${
+            isExpanded ? 'h-full max-h-[75vh]' : 'max-h-[540px]'
+          }`}
+        >
+          {activeTab === 'roads' ? (
+            <div className="space-y-3">
+              {/* 1. 下拉快速创建真实道路（不遮挡也能秒建） */}
+              <div className="p-2.5 rounded-xl bg-teal-50/70 border border-teal-200 space-y-2">
+                <div className="font-extrabold text-teal-950 text-xs flex items-center gap-1.5">
+                  <Plus className="w-3.5 h-3.5 text-teal-700" />
+                  <span>快速选择起终点建立真实道路</span>
+                </div>
+                {zones.length < 2 ? (
+                  <p className="text-[11px] text-stone-500">请先至少保留 2 个功能分区再连接道路。</p>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <div>
+                        <label className="block text-[10px] font-bold text-stone-600 mb-0.5">
+                          起点分区
+                        </label>
+                        <select
+                          value={newRoadFromIdx}
+                          onChange={(e) => setNewRoadFromIdx(Number(e.target.value))}
+                          className="w-full px-2 py-1.5 rounded-lg border border-stone-200 bg-white text-[11px] font-semibold"
+                        >
+                          {zones.map((z, i) => (
+                            <option key={i} value={i}>
+                              {i + 1}. {z.title}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-stone-600 mb-0.5">
+                          终点分区
+                        </label>
+                        <select
+                          value={newRoadToIdx}
+                          onChange={(e) => setNewRoadToIdx(Number(e.target.value))}
+                          className="w-full px-2 py-1.5 rounded-lg border border-stone-200 bg-white text-[11px] font-semibold"
+                        >
+                          {zones.map((z, i) => (
+                            <option key={i} value={i}>
+                              {i + 1}. {z.title}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-12 gap-1.5 items-end">
+                      <div className="col-span-4">
+                        <label className="block text-[10px] font-bold text-stone-600 mb-0.5">
+                          步行(分钟)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={60}
+                          value={newRoadMinutes}
+                          onChange={(e) =>
+                            setNewRoadMinutes(Math.max(1, Math.min(60, Number(e.target.value) || 1)))
+                          }
+                          className="w-full px-2 py-1.5 rounded-lg border border-stone-200 bg-white text-[11px] font-bold text-center"
+                        />
+                      </div>
+                      <div className="col-span-4">
+                        <label className="block text-[10px] font-bold text-stone-600 mb-0.5">
+                          通道类型
+                        </label>
+                        <select
+                          value={newRoadType}
+                          onChange={(e) => setNewRoadType(e.target.value as ParkMapRoadPathType)}
+                          className="w-full px-1.5 py-1.5 rounded-lg border border-stone-200 bg-white text-[11px] font-semibold"
+                        >
+                          <option value="road">园路主干道</option>
+                          <option value="bridge">过桥通道</option>
+                          <option value="indoor">室内连廊</option>
+                        </select>
+                      </div>
+                      <div className="col-span-4">
+                        <button
+                          type="button"
+                          disabled={newRoadFromIdx === newRoadToIdx}
+                          onClick={() =>
+                            createOrSelectRoadBetween(
+                              newRoadFromIdx,
+                              newRoadToIdx,
+                              newRoadMinutes,
+                              newRoadType
+                            )
+                          }
+                          className="w-full px-2 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-[11px] font-bold disabled:opacity-40"
+                        >
+                          建立并弯折
+                        </button>
+                      </div>
+                    </div>
+                  </>
                 )}
               </div>
-              <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
-                {zones.map((z, idx) => {
-                  const isCurrent = selectedZoneIdx === idx && !activeEdge;
-                  const uncalibrated = z.x === undefined || z.y === undefined;
-                  return (
-                    <button
-                      key={`quick-zone-${idx}`}
-                      type="button"
-                      onClick={() => {
-                        setSelectedZoneIdx(idx);
-                        setSelectedEdgeId(null);
-                      }}
-                      className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold inline-flex items-center gap-1 transition-colors ${
-                        isCurrent
-                          ? 'bg-[#183325] text-white border-[#183325]'
-                          : uncalibrated
-                            ? 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
-                            : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-emerald-50'
-                      }`}
-                    >
-                      {uncalibrated && (
-                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
-                      )}
-                      <span>
-                        {idx + 1}. {z.title || `分区 ${idx + 1}`}
+
+              {/* 2. 当前选中道路精细编辑卡 */}
+              {activeEdge ? (
+                <div className="p-2.5 rounded-xl border border-orange-200 bg-orange-50/30 space-y-2.5">
+                  <div className="flex items-center justify-between border-b border-orange-100 pb-2">
+                    <div>
+                      <span className="text-[10px] font-bold text-orange-800 bg-orange-100 px-2 py-0.5 rounded-full">
+                        正在编辑道路
                       </span>
+                      <h5 className="text-xs font-extrabold text-stone-900 mt-1">
+                        {activeEdge.fromZone} ↔ {activeEdge.toZone}
+                      </h5>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedEdgeId(null)}
+                      className="p-1 text-stone-400 hover:text-stone-700"
+                      title="取消高亮"
+                    >
+                      <X className="w-4 h-4" />
                     </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+                  </div>
 
-          {activeEdge ? (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between border-b border-stone-100 pb-2">
-                <div>
-                  <span className="text-[10px] font-bold text-teal-700 bg-teal-50 px-2 py-0.5 rounded-full">
-                    真实道路设置
-                  </span>
-                  <h5 className="text-xs font-extrabold text-stone-900 mt-1">
-                    {activeEdge.fromZone} ↔ {activeEdge.toZone}
-                  </h5>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedEdgeId(null)}
-                  className="p-1 text-stone-400 hover:text-stone-700"
-                  title="返回概览"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
+                  <div>
+                    <label className="block font-bold text-stone-700 mb-1 flex items-center gap-1">
+                      <Clock className="w-3.5 h-3.5 text-teal-700" />
+                      <span>实际团队步行时间（分钟）</span>
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        max={60}
+                        value={activeEdge.walkingMinutes}
+                        onChange={(e) =>
+                          updateEdgeField(activeEdge.id, {
+                            walkingMinutes: Math.max(1, Math.min(60, Number(e.target.value) || 1)),
+                          })
+                        }
+                        className="w-20 px-2.5 py-1 rounded-lg border border-stone-200 bg-white font-bold text-center"
+                      />
+                      <div className="flex flex-wrap gap-1">
+                        {[2, 4, 6, 8, 12].map((mins) => (
+                          <button
+                            key={mins}
+                            type="button"
+                            onClick={() => updateEdgeField(activeEdge.id, { walkingMinutes: mins })}
+                            className={`px-2 py-1 rounded-md text-[10px] font-bold border ${
+                              activeEdge.walkingMinutes === mins
+                                ? 'bg-teal-700 text-white border-teal-700'
+                                : 'bg-white text-stone-600 border-stone-200 hover:bg-stone-50'
+                            }`}
+                          >
+                            {mins}分
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
 
-              <div>
-                <label className="block font-bold text-stone-700 mb-1 flex items-center gap-1">
-                  <Clock className="w-3.5 h-3.5 text-teal-700" />
-                  <span>实际团队步行时间（分钟）</span>
-                </label>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="number"
-                    min={1}
-                    max={60}
-                    value={activeEdge.walkingMinutes}
-                    onChange={(e) =>
-                      updateEdgeField(activeEdge.id, {
-                        walkingMinutes: Math.max(1, Math.min(60, Number(e.target.value) || 1)),
-                      })
-                    }
-                    className="w-20 px-2.5 py-1.5 rounded-lg border border-stone-200 font-bold text-center"
-                  />
-                  <div className="flex flex-wrap gap-1">
-                    {[2, 4, 6, 8, 12].map((mins) => (
+                  <div>
+                    <label className="block font-bold text-stone-700 mb-1">通道类型</label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(['road', 'bridge', 'indoor'] as ParkMapRoadPathType[]).map((pt) => (
+                        <button
+                          key={pt}
+                          type="button"
+                          onClick={() => updateEdgeField(activeEdge.id, { pathType: pt })}
+                          className={`px-2 py-1 rounded-lg border text-[11px] font-bold ${
+                            (activeEdge.pathType || 'road') === pt
+                              ? 'bg-teal-700 text-white border-teal-700'
+                              : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
+                          }`}
+                        >
+                          {ROAD_STYLE_META[pt].label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-stone-700 mb-1">
+                      实况路况与绕行备注
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={activeEdge.note || ''}
+                      onChange={(e) => updateEdgeField(activeEdge.id, { note: e.target.value })}
+                      placeholder="例如：沿妙丰公路侧步道绕湖向南过桥，不可直接穿湖"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-orange-100">
+                    <span className="text-[11px] text-stone-600">
+                      折点：<strong>{(activeEdge.waypoints || []).length}</strong> 个
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
-                        key={mins}
                         type="button"
-                        onClick={() => updateEdgeField(activeEdge.id, { walkingMinutes: mins })}
-                        className={`px-2 py-1 rounded-md text-[10px] font-bold border ${
-                          activeEdge.walkingMinutes === mins
-                            ? 'bg-teal-700 text-white border-teal-700'
-                            : 'bg-stone-50 text-stone-600 border-stone-200 hover:bg-stone-100'
-                        }`}
+                        disabled={(activeEdge.waypoints || []).length === 0}
+                        onClick={() =>
+                          updateEdgeField(activeEdge.id, {
+                            waypoints: (activeEdge.waypoints || []).slice(0, -1),
+                          })
+                        }
+                        className="px-2 py-1 rounded-lg border border-amber-200 bg-white text-amber-800 font-semibold hover:bg-amber-50 disabled:opacity-40 inline-flex items-center gap-0.5"
                       >
-                        {mins}分
+                        <Minus className="w-3 h-3" />
+                        <span>减折点</span>
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        disabled={(activeEdge.waypoints || []).length === 0}
+                        onClick={() => updateEdgeField(activeEdge.id, { waypoints: [] })}
+                        className="px-2 py-1 rounded-lg border border-stone-200 bg-white text-stone-600 font-semibold hover:bg-stone-50 disabled:opacity-40 inline-flex items-center gap-0.5"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>拉直</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onRoadEdgesChange(roadEdges.filter((e) => e.id !== activeEdge.id));
+                          setSelectedEdgeId(null);
+                        }}
+                        className="px-2 py-1 rounded-lg border border-red-200 bg-white text-red-600 font-bold hover:bg-red-50 inline-flex items-center gap-0.5"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>删路</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
-              </div>
+              ) : (
+                <div className="p-2.5 rounded-xl bg-stone-50 border border-stone-200 text-[11px] text-stone-600">
+                  在上方下拉建立道路，或直接在左侧地图点击两个小圆点建路，即可拖动白色「+」号沿园路和桥梁弯折。
+                </div>
+              )}
 
-              <div>
-                <label className="block font-bold text-stone-700 mb-1">通道类型</label>
-                <div className="grid grid-cols-3 gap-1.5">
-                  {(['road', 'bridge', 'indoor'] as ParkMapRoadPathType[]).map((pt) => (
-                    <button
-                      key={pt}
-                      type="button"
-                      onClick={() => updateEdgeField(activeEdge.id, { pathType: pt })}
-                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-bold ${
-                        (activeEdge.pathType || 'road') === pt
-                          ? 'bg-teal-700 text-white border-teal-700'
-                          : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
-                      }`}
-                    >
-                      {pt === 'road' ? '园路主干道' : pt === 'bridge' ? '过桥通道' : '室内连廊'}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-bold text-stone-700 mb-1">
-                  实况路况与绕行备注
-                </label>
-                <textarea
-                  rows={2}
-                  value={activeEdge.note || ''}
-                  onChange={(e) => updateEdgeField(activeEdge.id, { note: e.target.value })}
-                  placeholder="例如：沿西门外环湖步道向南过木桥，不可直接穿湖；路面平整可推婴儿车"
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200"
-                />
-              </div>
-
-              <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
-                当前该道路有 <strong>{(activeEdge.waypoints || []).length}</strong> 个折点。可直接点击地图上的橙色线段或拖动白色「+」号沿真实道路/桥梁弯折，双击折点可删除。
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-stone-100">
-                <button
-                  type="button"
-                  disabled={(activeEdge.waypoints || []).length === 0}
-                  onClick={() => updateEdgeField(activeEdge.id, { waypoints: [] })}
-                  className="px-2.5 py-1.5 rounded-lg border border-stone-200 text-stone-600 font-semibold hover:bg-stone-50 disabled:opacity-40 inline-flex items-center gap-1"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>拉直该路段</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onRoadEdgesChange(roadEdges.filter((e) => e.id !== activeEdge.id));
-                    setSelectedEdgeId(null);
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg border border-red-200 text-red-600 font-bold hover:bg-red-50 inline-flex items-center gap-1"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>删除道路</span>
-                </button>
-              </div>
-            </div>
-          ) : activeZone && selectedZoneIdx !== null ? (
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-stone-100 pb-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="w-5 h-5 rounded-full bg-emerald-700 text-white text-[10px] font-black flex items-center justify-center">
-                    {selectedZoneIdx + 1}
-                  </span>
-                  <span className="font-extrabold text-stone-900 text-xs">
-                    点位实况描述
-                  </span>
-                  {(activeZone.x === undefined || activeZone.y === undefined) ? (
-                    <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold">
-                      来自设施库 · 请拖动校准坐标
-                    </span>
-                  ) : (
-                    activeZoneCoord && (
-                      <span className="text-[10px] font-mono text-stone-400">
-                        ({activeZoneCoord.x}%, {activeZoneCoord.y}%)
-                      </span>
-                    )
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('draw_road');
-                    setRoadFromZoneIdx(selectedZoneIdx);
-                  }}
-                  className="px-2 py-1 rounded-lg bg-teal-50 text-teal-800 border border-teal-200 font-bold text-[10px] hover:bg-teal-100 inline-flex items-center gap-1"
-                >
-                  <CornerDownRight className="w-3 h-3" />
-                  <span>从此处连线道路</span>
-                </button>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div className="col-span-2">
-                  <label className="block font-bold text-stone-700 mb-0.5">点位/分区名称</label>
-                  <input
-                    type="text"
-                    value={activeZone.title}
-                    onChange={(e) => updateZoneField(selectedZoneIdx, { title: e.target.value })}
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 font-bold"
-                  />
-                </div>
-                <div>
-                  <label className="block font-bold text-stone-700 mb-0.5">空间属性</label>
-                  <select
-                    value={activeZone.indoorOutdoor}
-                    onChange={(e) =>
-                      updateZoneField(selectedZoneIdx, {
-                        indoorOutdoor: e.target.value as ParkMapZoneEditable['indoorOutdoor'],
-                      })
-                    }
-                    className="w-full px-2 py-1.5 rounded-lg border border-stone-200 bg-white font-semibold"
-                  >
-                    <option value="户外">户外</option>
-                    <option value="室内">室内（可避雨/避暑）</option>
-                    <option value="半室内">半室内（有顶棚）</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-bold text-stone-700 mb-0.5">单批承载人数</label>
-                  <input
-                    type="text"
-                    value={activeZone.capacity}
-                    onChange={(e) =>
-                      updateZoneField(selectedZoneIdx, { capacity: e.target.value })
-                    }
-                    placeholder="如：可容60-80人"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200"
-                  />
-                </div>
-                <div>
-                  <label className="block font-bold text-stone-700 mb-0.5">建议停留时长</label>
-                  <input
-                    type="text"
-                    value={activeZone.durationHint}
-                    onChange={(e) =>
-                      updateZoneField(selectedZoneIdx, { durationHint: e.target.value })
-                    }
-                    placeholder="如：45-60 分钟"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200"
-                  />
-                </div>
-                <div>
-                  <label className="block font-bold text-stone-700 mb-0.5">分区分类</label>
-                  <input
-                    type="text"
-                    value={activeZone.category}
-                    onChange={(e) =>
-                      updateZoneField(selectedZoneIdx, { category: e.target.value })
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200"
-                  />
-                </div>
-                <div className="col-span-2">
-                  <label className="block font-bold text-stone-700 mb-0.5">相邻直达分区</label>
-                  <input
-                    type="text"
-                    value={activeZone.adjacentZones}
-                    onChange={(e) =>
-                      updateZoneField(selectedZoneIdx, { adjacentZones: e.target.value })
-                    }
-                    placeholder="紧邻或可直达的周边分区名（英文/中文逗号分隔）"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200"
-                  />
-                </div>
-                <div className="col-span-2">
-                  <label className="block font-bold text-stone-700 mb-0.5">
-                    实际情况详细描述（供 AI 准确排期与避坑）
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={activeZone.content}
-                    onChange={(e) =>
-                      updateZoneField(selectedZoneIdx, { content: e.target.value })
-                    }
-                    placeholder="请填写真实情况：如遮阳避雨条件、桌椅/电源/洗手间配套、地面路况（泥泞/石板）、噪音/高峰期拥堵、不适合人群等"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200"
-                  />
-                </div>
-              </div>
-
-              {/* 该点位已连线的真实道路 */}
-              <div className="pt-2 border-t border-stone-100 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-stone-700 flex items-center gap-1">
+              {/* 3. 已建道路清单 */}
+              <div className="space-y-1.5">
+                <div className="font-bold text-stone-700 text-[11px] flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1">
                     <Footprints className="w-3.5 h-3.5 text-teal-700" />
-                    <span>该点位关联的真实道路</span>
+                    <span>已连线真实道路（{roadEdges.length} 条）</span>
                   </span>
                 </div>
-                {roadEdges.filter(
-                  (e) =>
-                    normalizeZoneKey(e.fromZone) === normalizeZoneKey(activeZone.title) ||
-                    normalizeZoneKey(e.toZone) === normalizeZoneKey(activeZone.title)
-                ).length === 0 ? (
-                  <p className="text-[11px] text-stone-400">
-                    暂无连线道路，可点击右上角「从此处连线道路」后再点击相邻点位建立道路。
+                {roadEdges.length === 0 ? (
+                  <p className="text-[11px] text-stone-400 py-2">
+                    暂无连线道路，请先使用上方下拉或点击地图小圆点建立第一条道路。
                   </p>
                 ) : (
-                  <div className="flex flex-wrap gap-1.5">
-                    {roadEdges
-                      .filter(
-                        (e) =>
-                          normalizeZoneKey(e.fromZone) === normalizeZoneKey(activeZone.title) ||
-                          normalizeZoneKey(e.toZone) === normalizeZoneKey(activeZone.title)
-                      )
-                      .map((edge) => {
-                        const peer =
-                          normalizeZoneKey(edge.fromZone) === normalizeZoneKey(activeZone.title)
-                            ? edge.toZone
-                            : edge.fromZone;
-                        return (
-                          <button
-                            key={edge.id}
-                            type="button"
-                            onClick={() => {
-                              setSelectedEdgeId(edge.id);
-                              setSelectedZoneIdx(null);
-                            }}
-                            className="px-2 py-1 rounded-lg bg-teal-50 border border-teal-200 text-teal-900 font-semibold text-[11px] hover:bg-teal-100"
-                          >
-                            → {peer}（{edge.walkingMinutes}分）
-                          </button>
-                        );
-                      })}
+                  <div className="space-y-1">
+                    {roadEdges.map((edge) => {
+                      const active = edge.id === selectedEdgeId;
+                      const meta = ROAD_STYLE_META[edge.pathType || 'road'] || ROAD_STYLE_META.road;
+                      return (
+                        <button
+                          key={edge.id}
+                          type="button"
+                          onClick={() => setSelectedEdgeId(edge.id)}
+                          className={`w-full text-left px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 transition-colors ${
+                            active
+                              ? 'bg-orange-50 border-orange-400 text-orange-950'
+                              : 'bg-stone-50/70 border-stone-200 hover:bg-teal-50/60'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold truncate">
+                              {edge.fromZone} ↔ {edge.toZone}
+                            </div>
+                            <div className="text-[10px] text-stone-500">
+                              {meta.label} · {(edge.waypoints || []).length} 个折点
+                            </div>
+                          </div>
+                          <span className="px-2 py-0.5 rounded-full bg-white border border-teal-200 text-teal-800 font-bold shrink-0">
+                            {edge.walkingMinutes}分
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
-              </div>
-
-              <div className="flex justify-end pt-1 border-t border-stone-100">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const removedTitle = activeZone.title;
-                    onZonesChange(zones.filter((_, i) => i !== selectedZoneIdx));
-                    onRoadEdgesChange(
-                      roadEdges.filter(
-                        (e) =>
-                          normalizeZoneKey(e.fromZone) !== normalizeZoneKey(removedTitle) &&
-                          normalizeZoneKey(e.toZone) !== normalizeZoneKey(removedTitle)
-                      )
-                    );
-                    setSelectedZoneIdx(zones.length > 1 ? 0 : null);
-                  }}
-                  className="px-2.5 py-1 rounded-lg text-red-600 hover:bg-red-50 font-semibold inline-flex items-center gap-1"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>移除该打点分区</span>
-                </button>
               </div>
             </div>
           ) : (
-            <div className="space-y-3">
-              <div className="p-3 rounded-xl bg-stone-50 border border-stone-200 text-stone-600 space-y-1">
-                <div className="font-bold text-stone-800 flex items-center gap-1.5">
-                  <MapPin className="w-4 h-4 text-emerald-700" />
-                  <span>园区实地打点与路网标定</span>
-                </div>
-                <p className="text-[11px]">
-                  点击左侧地图上的编号点位可编辑实况，或切换「点击地图打点」「连线真实道路」标注不可横跨水域的真实步行路线。
-                </p>
-              </div>
-
+            <>
               {zones.length > 0 && (
-                <div>
-                  <div className="font-bold text-stone-700 mb-1.5">快速定位点位</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {zones.map((z, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => {
-                          setSelectedZoneIdx(idx);
-                          setSelectedEdgeId(null);
-                        }}
-                        className="px-2 py-1 rounded-lg bg-stone-50 border border-stone-200 hover:bg-emerald-50 hover:border-emerald-200 font-semibold text-stone-700 text-[11px]"
-                      >
-                        {idx + 1}. {z.title}
-                      </button>
-                    ))}
+                <div className="pb-2 border-b border-stone-100 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-bold text-stone-500">
+                    <span>全部点位快速切换（含设施库同步，{zones.length} 个）</span>
+                    {zones.some((z) => z.x === undefined || z.y === undefined) && (
+                      <span className="text-amber-700">橙点为待拖动校准坐标</span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                    {zones.map((z, idx) => {
+                      const isCurrent = selectedZoneIdx === idx;
+                      const uncalibrated = z.x === undefined || z.y === undefined;
+                      return (
+                        <button
+                          key={`quick-zone-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            setSelectedZoneIdx(idx);
+                            setSelectedEdgeId(null);
+                          }}
+                          className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold inline-flex items-center gap-1 transition-colors ${
+                            isCurrent
+                              ? 'bg-[#183325] text-white border-[#183325]'
+                              : uncalibrated
+                                ? 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                                : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-emerald-50'
+                          }`}
+                        >
+                          {uncalibrated && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
+                          )}
+                          <span>
+                            {idx + 1}. {z.title || `分区 ${idx + 1}`}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}
 
-              {roadEdges.length > 0 && (
-                <div>
-                  <div className="font-bold text-stone-700 mb-1.5">已标定道路 ({roadEdges.length})</div>
-                  <div className="space-y-1">
-                    {roadEdges.map((edge) => (
-                      <button
-                        key={edge.id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedEdgeId(edge.id);
-                          setSelectedZoneIdx(null);
-                        }}
-                        className="w-full text-left px-2.5 py-1.5 rounded-lg bg-teal-50/50 border border-teal-200 hover:bg-teal-50 text-[11px] flex items-center justify-between"
+              {activeZone && selectedZoneIdx !== null ? (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-stone-100 pb-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="w-5 h-5 rounded-full bg-emerald-700 text-white text-[10px] font-black flex items-center justify-center">
+                        {selectedZoneIdx + 1}
+                      </span>
+                      <span className="font-extrabold text-stone-900 text-xs">点位实况描述</span>
+                      {activeZone.x === undefined || activeZone.y === undefined ? (
+                        <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold">
+                          来自设施库 · 请拖动校准坐标
+                        </span>
+                      ) : (
+                        activeZoneCoord && (
+                          <span className="text-[10px] font-mono text-stone-400">
+                            ({activeZoneCoord.x}%, {activeZoneCoord.y}%)
+                          </span>
+                        )
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('roads');
+                        setRoadFromZoneIdx(selectedZoneIdx);
+                        setNewRoadFromIdx(selectedZoneIdx);
+                      }}
+                      className="px-2 py-1 rounded-lg bg-teal-50 text-teal-800 border border-teal-200 font-bold text-[10px] hover:bg-teal-100 inline-flex items-center gap-1"
+                    >
+                      <CornerDownRight className="w-3 h-3" />
+                      <span>去连接真实道路</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="col-span-2">
+                      <label className="block font-bold text-stone-700 mb-0.5">点位/分区名称</label>
+                      <input
+                        type="text"
+                        value={activeZone.title}
+                        onChange={(e) => updateZoneField(selectedZoneIdx, { title: e.target.value })}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-stone-700 mb-0.5">空间属性</label>
+                      <select
+                        value={activeZone.indoorOutdoor}
+                        onChange={(e) =>
+                          updateZoneField(selectedZoneIdx, {
+                            indoorOutdoor: e.target.value as ParkMapZoneEditable['indoorOutdoor'],
+                          })
+                        }
+                        className="w-full px-2 py-1.5 rounded-lg border border-stone-200 bg-white font-semibold"
                       >
-                        <span className="font-bold text-stone-800 truncate">
-                          {edge.fromZone} ↔ {edge.toZone}
-                        </span>
-                        <span className="text-teal-800 font-bold shrink-0 ml-2">
-                          {edge.walkingMinutes} 分钟
-                        </span>
-                      </button>
-                    ))}
+                        <option value="户外">户外</option>
+                        <option value="室内">室内（可避雨/避暑）</option>
+                        <option value="半室内">半室内（有顶棚）</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-stone-700 mb-0.5">单批承载人数</label>
+                      <input
+                        type="text"
+                        value={activeZone.capacity}
+                        onChange={(e) =>
+                          updateZoneField(selectedZoneIdx, { capacity: e.target.value })
+                        }
+                        placeholder="如：可容60-80人"
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-stone-700 mb-0.5">建议停留时长</label>
+                      <input
+                        type="text"
+                        value={activeZone.durationHint}
+                        onChange={(e) =>
+                          updateZoneField(selectedZoneIdx, { durationHint: e.target.value })
+                        }
+                        placeholder="如：45-60 分钟"
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-stone-700 mb-0.5">分区分类</label>
+                      <input
+                        type="text"
+                        value={activeZone.category}
+                        onChange={(e) =>
+                          updateZoneField(selectedZoneIdx, { category: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200"
+                      />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block font-bold text-stone-700 mb-0.5">相邻直达分区</label>
+                      <input
+                        type="text"
+                        value={activeZone.adjacentZones}
+                        onChange={(e) =>
+                          updateZoneField(selectedZoneIdx, { adjacentZones: e.target.value })
+                        }
+                        placeholder="紧邻或可直达的周边分区名（逗号分隔）"
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200"
+                      />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block font-bold text-stone-700 mb-0.5">
+                        实际情况详细描述（供 AI 准确排期与避坑）
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={activeZone.content}
+                        onChange={(e) =>
+                          updateZoneField(selectedZoneIdx, { content: e.target.value })
+                        }
+                        placeholder="请填写真实情况：如遮阳避雨条件、桌椅/电源/洗手间配套、地面路况、高峰期拥堵等"
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end pt-1 border-t border-stone-100">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const removedTitle = activeZone.title;
+                        onZonesChange(zones.filter((_, i) => i !== selectedZoneIdx));
+                        onRoadEdgesChange(
+                          roadEdges.filter(
+                            (e) =>
+                              normalizeZoneKey(e.fromZone) !== normalizeZoneKey(removedTitle) &&
+                              normalizeZoneKey(e.toZone) !== normalizeZoneKey(removedTitle)
+                          )
+                        );
+                        setSelectedZoneIdx(zones.length > 1 ? 0 : null);
+                      }}
+                      className="px-2.5 py-1 rounded-lg text-red-600 hover:bg-red-50 font-semibold inline-flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>移除该打点分区</span>
+                    </button>
                   </div>
                 </div>
+              ) : (
+                <div className="p-3 rounded-xl bg-stone-50 border border-stone-200 text-stone-600 space-y-1">
+                  <div className="font-bold text-stone-800 flex items-center gap-1.5">
+                    <MapPin className="w-4 h-4 text-emerald-700" />
+                    <span>点位打点与实况说明</span>
+                  </div>
+                  <p className="text-[11px]">
+                    点击地图上的圆点或上方点位标签可编辑实地情况；如需连接园路与过桥通道，请切换到上方「2. 真实道路连接」区块。
+                  </p>
+                </div>
               )}
-            </div>
+            </>
           )}
         </div>
       </div>
     </div>
   );
+
+  if (isExpanded) {
+    return (
+      <div className="fixed inset-0 z-[70] bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+        <div className="w-full max-w-[95vw] h-[90vh] overflow-hidden">{content}</div>
+      </div>
+    );
+  }
+
+  return content;
 }

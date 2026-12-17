@@ -336,6 +336,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   // 园区地图识别与分区管理状态
   const [parkMap, setParkMap] = useState<ParkMapData | null>(null);
   const [showParkMapModal, setShowParkMapModal] = useState(false);
+  const [parkMapInitialTab, setParkMapInitialTab] = useState<'pins' | 'roads'>('pins');
   const [mapDraft, setMapDraft] = useState<ParkMapData>({
     mapName: '苏州江南农耕文化园平面图',
     imageDataUrl: '',
@@ -2396,9 +2397,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     }
   };
 
-  const openParkMapModal = () => {
+  const openParkMapModal = (initialTab: 'pins' | 'roads' = 'pins') => {
     setMapNotice(null);
     setMapPdfTextHint('');
+    setParkMapInitialTab(initialTab);
     const parkResources = knowledgeItems.filter(
       (k) => k.scope === 'park_resource' && k.isActive !== false
     );
@@ -4076,7 +4078,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         </span>
                         <button
                           type="button"
-                          onClick={openParkMapModal}
+                          onClick={() => openParkMapModal('pins')}
                           className="px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold hover:bg-emerald-100 shrink-0"
                         >
                           去上传园区地图 →
@@ -4400,7 +4402,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                 <div className="flex flex-wrap items-center gap-2 bg-stone-50 p-1.5 rounded-xl border border-stone-200/80">
                   <button
                     type="button"
-                    onClick={openParkMapModal}
+                    onClick={() => openParkMapModal('pins')}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold transition-colors"
                     title="上传园区平面图并 AI 自动识别功能分区与空间动线"
                   >
@@ -4500,7 +4502,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     src={parkMap.imageDataUrl}
                     alt={parkMap.mapName}
                     className="w-20 h-14 object-cover rounded-xl border border-emerald-200 bg-white flex-shrink-0 cursor-pointer"
-                    onClick={openParkMapModal}
+                    onClick={() => openParkMapModal('pins')}
                   />
                 )}
                 <div className="min-w-0 space-y-1">
@@ -4519,13 +4521,22 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                 </div>
               </div>
               {canEdit && (
-                <button
-                  type="button"
-                  onClick={openParkMapModal}
-                  className="px-3 py-1.5 rounded-xl bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-900 text-xs font-bold flex-shrink-0"
-                >
-                  地图打点 / 道路与分区管理
-                </button>
+                <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openParkMapModal('pins')}
+                    className="px-3 py-1.5 rounded-xl bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-900 text-xs font-bold"
+                  >
+                    地图打点 / 分区管理
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openParkMapModal('roads')}
+                    className="px-3 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold shadow-xs"
+                  >
+                    真实道路连接
+                  </button>
+                </div>
               )}
             </div>
           )}
@@ -5259,6 +5270,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     mapName={mapDraft.mapName}
                     zones={mapDraft.zones}
                     roadEdges={mapDraft.roadEdges || []}
+                    initialTab={parkMapInitialTab}
                     onZonesChange={(nextZones) =>
                       setMapDraft((prev) => ({ ...prev, zones: nextZones }))
                     }
