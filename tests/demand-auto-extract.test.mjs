@@ -702,4 +702,19 @@ const calConflicts = detectCalendarDateConflicts(
 assert.equal(calConflicts.length, 1);
 assert.ok(calConflicts[0].includes('点位「稻田餐厅小菜地」可能撞车'));
 
+// 16. 公文/Word 导出支持晴天主线 + 雨天室内线双图嵌入
+const htmlWithDualMaps = renderOfficialDocHtml(
+  {
+    ...samplePlan,
+    routeMapImageDataUrl: 'data:image/png;base64,SUNNYMAP',
+    rainyRouteMapImageDataUrl: 'data:image/png;base64,RAINYMAP',
+  },
+  true,
+  'client'
+);
+assert.ok(htmlWithDualMaps.includes('附图：园区研学路线与点位动线标注图'));
+assert.ok(htmlWithDualMaps.includes('data:image/png;base64,SUNNYMAP'));
+assert.ok(htmlWithDualMaps.includes('附图（雨天备选）：园区研学雨天室内动线标注图'));
+assert.ok(htmlWithDualMaps.includes('data:image/png;base64,RAINYMAP'));
+
 console.log('Passed: demand auto-extract, resource matching, audience profiles, dual-edition export & park-map route tests.');

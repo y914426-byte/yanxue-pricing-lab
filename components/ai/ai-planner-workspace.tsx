@@ -36,7 +36,6 @@ import {
   Coins,
   Users,
   ClipboardList,
-  Save,
   Smartphone,
   CalendarPlus,
   Image as ImageIcon,
@@ -167,7 +166,11 @@ function saveLocalRouteTemplates(templates: ParkRouteTemplate[]) {
 function savePlanToLocalDraft(plan: OfficialStudyPlan) {
   if (typeof window === 'undefined') return;
   try {
-    const slim: OfficialStudyPlan = { ...plan, routeMapImageDataUrl: undefined };
+    const slim: OfficialStudyPlan = {
+      ...plan,
+      routeMapImageDataUrl: undefined,
+      rainyRouteMapImageDataUrl: undefined,
+    };
     window.localStorage.setItem(LOCAL_DRAFT_PLAN_KEY, JSON.stringify(slim));
   } catch {
     // 忽略本地存储空间不足或隐私模式限制
@@ -323,6 +326,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [routeLayer, setRouteLayer] = useState<'sunny' | 'rainy'>('sunny');
   const [compactMapLabels, setCompactMapLabels] = useState(false);
   const [officialMapPreviewUrl, setOfficialMapPreviewUrl] = useState<string>('');
+  const [officialRainyMapPreviewUrl, setOfficialRainyMapPreviewUrl] = useState<string>('');
   const [exportingDoc, setExportingDoc] = useState(false);
   const [generatingPoster, setGeneratingPoster] = useState(false);
   const [posterPreviewUrl, setPosterPreviewUrl] = useState<string>('');
@@ -840,7 +844,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     );
   }, [currentPlan, parkMap]);
 
-  // 进入 A4 公文预览或现场带队视图时实时合成当前图层的路线标注附图
+  // 进入 A4 公文预览或现场带队视图时实时合成晴天主线与雨天室内线标注附图
   useEffect(() => {
     let cancelled = false;
     if (
@@ -849,38 +853,65 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       !parkMap?.imageDataUrl
     ) {
       setOfficialMapPreviewUrl('');
+      setOfficialRainyMapPreviewUrl('');
       return;
     }
-    const activeMarkers =
-      routeLayer === 'rainy'
-        ? currentPlan.rainyMapRouteMarkers && currentPlan.rainyMapRouteMarkers.length > 0
-          ? currentPlan.rainyMapRouteMarkers
-          : buildInitialRainyMarkersFromPlan(currentPlan, parkMap)
-        : currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
-          ? currentPlan.mapRouteMarkers
-          : buildInitialMapMarkersFromPlan(currentPlan, parkMap);
-    if (!activeMarkers.length) {
+
+    const sunnyMarkers =
+      currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
+        ? currentPlan.mapRouteMarkers
+        : buildInitialMapMarkersFromPlan(currentPlan, parkMap);
+
+    const rainyMarkers =
+      currentPlan.rainyMapRouteMarkers && currentPlan.rainyMapRouteMarkers.length > 0
+        ? currentPlan.rainyMapRouteMarkers
+        : previewMode === 'field' && routeLayer === 'rainy'
+          ? buildInitialRainyMarkersFromPlan(currentPlan, parkMap)
+          : [];
+
+    const renderTasks: Promise<void>[] = [];
+
+    if (sunnyMarkers.length > 0) {
+      renderTasks.push(
+        renderAnnotatedMapToDataUrl(
+          parkMap.imageDataUrl,
+          sunnyMarkers,
+          currentPlan.docTitle,
+          currentPlan.mapRouteStyle ?? 'polyline',
+          { compactLabels: compactMapLabels }
+        )
+          .then((url) => {
+            if (!cancelled) setOfficialMapPreviewUrl(url);
+          })
+          .catch(() => {
+            if (!cancelled) setOfficialMapPreviewUrl('');
+          })
+      );
+    } else {
       setOfficialMapPreviewUrl('');
-      return;
     }
-    const activeStyle =
-      routeLayer === 'rainy'
-        ? (currentPlan.rainyMapRouteStyle ?? 'polyline')
-        : (currentPlan.mapRouteStyle ?? 'polyline');
-    const titleSuffix = routeLayer === 'rainy' ? '（雨天室内备选线）' : '';
-    void renderAnnotatedMapToDataUrl(
-      parkMap.imageDataUrl,
-      activeMarkers,
-      `${currentPlan.docTitle}${titleSuffix}`,
-      activeStyle,
-      { compactLabels: compactMapLabels }
-    )
-      .then((url) => {
-        if (!cancelled) setOfficialMapPreviewUrl(url);
-      })
-      .catch(() => {
-        if (!cancelled) setOfficialMapPreviewUrl('');
-      });
+
+    if (rainyMarkers.length > 0) {
+      renderTasks.push(
+        renderAnnotatedMapToDataUrl(
+          parkMap.imageDataUrl,
+          rainyMarkers,
+          `${currentPlan.docTitle}（雨天室内备选线）`,
+          currentPlan.rainyMapRouteStyle ?? currentPlan.mapRouteStyle ?? 'polyline',
+          { compactLabels: compactMapLabels }
+        )
+          .then((url) => {
+            if (!cancelled) setOfficialRainyMapPreviewUrl(url);
+          })
+          .catch(() => {
+            if (!cancelled) setOfficialRainyMapPreviewUrl('');
+          })
+      );
+    } else {
+      setOfficialRainyMapPreviewUrl('');
+    }
+
+    void Promise.all(renderTasks);
     return () => {
       cancelled = true;
     };
@@ -888,27 +919,42 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
   const preparePlanWithRouteMap = async (plan: OfficialStudyPlan): Promise<OfficialStudyPlan> => {
     if (!parkMap?.imageDataUrl) return plan;
-    const isRainy = routeLayer === 'rainy';
-    const markers = isRainy
-      ? plan.rainyMapRouteMarkers && plan.rainyMapRouteMarkers.length > 0
-        ? plan.rainyMapRouteMarkers
-        : buildInitialRainyMarkersFromPlan(plan, parkMap)
-      : plan.mapRouteMarkers && plan.mapRouteMarkers.length > 0
+    const sunnyMarkers =
+      plan.mapRouteMarkers && plan.mapRouteMarkers.length > 0
         ? plan.mapRouteMarkers
         : buildInitialMapMarkersFromPlan(plan, parkMap);
-    if (!markers.length) return plan;
-    const style = isRainy
-      ? (plan.rainyMapRouteStyle ?? 'polyline')
-      : (plan.mapRouteStyle ?? 'polyline');
+    const rainyMarkers =
+      plan.rainyMapRouteMarkers && plan.rainyMapRouteMarkers.length > 0
+        ? plan.rainyMapRouteMarkers
+        : [];
+
     try {
-      const routeMapImageDataUrl = await renderAnnotatedMapToDataUrl(
-        parkMap.imageDataUrl,
-        markers,
-        `${plan.docTitle}${isRainy ? '（雨天室内备选线）' : ''}`,
-        style,
-        { compactLabels: compactMapLabels }
-      );
-      return { ...plan, mapRouteMarkers: markers, routeMapImageDataUrl };
+      const [routeMapImageDataUrl, rainyRouteMapImageDataUrl] = await Promise.all([
+        sunnyMarkers.length > 0
+          ? renderAnnotatedMapToDataUrl(
+              parkMap.imageDataUrl,
+              sunnyMarkers,
+              plan.docTitle,
+              plan.mapRouteStyle ?? 'polyline',
+              { compactLabels: compactMapLabels }
+            )
+          : Promise.resolve(undefined),
+        rainyMarkers.length > 0
+          ? renderAnnotatedMapToDataUrl(
+              parkMap.imageDataUrl,
+              rainyMarkers,
+              `${plan.docTitle}（雨天室内备选线）`,
+              plan.rainyMapRouteStyle ?? plan.mapRouteStyle ?? 'polyline',
+              { compactLabels: compactMapLabels }
+            )
+          : Promise.resolve(undefined),
+      ]);
+      return {
+        ...plan,
+        mapRouteMarkers: sunnyMarkers.length > 0 ? sunnyMarkers : plan.mapRouteMarkers,
+        ...(routeMapImageDataUrl ? { routeMapImageDataUrl } : {}),
+        ...(rainyRouteMapImageDataUrl ? { rainyRouteMapImageDataUrl } : {}),
+      };
     } catch {
       return plan;
     }
@@ -973,7 +1019,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             id: planToSave.id,
-            plan: { ...planToSave, routeMapImageDataUrl: undefined },
+            plan: {
+              ...planToSave,
+              routeMapImageDataUrl: undefined,
+              rainyRouteMapImageDataUrl: undefined,
+            },
             mapRouteMarkers: planToSave.mapRouteMarkers,
             mapRouteStyle: planToSave.mapRouteStyle ?? 'polyline',
             rainyMapRouteMarkers: planToSave.rainyMapRouteMarkers,
@@ -3062,30 +3112,26 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     </span>
 
                     <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={savingRoute}
-                        onClick={() => void handleSavePlanRoute(currentPlan, false)}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition-colors disabled:opacity-50 ${
-                          routeDirty
-                            ? 'border-emerald-600 bg-emerald-600 hover:bg-emerald-700 text-white'
-                            : 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800'
+                      <span
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                          savingRoute
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : routeDirty
+                              ? 'bg-amber-50 text-amber-700 border-amber-200'
+                              : 'bg-emerald-50 text-emerald-700 border-emerald-200'
                         }`}
-                        title={
-                          routeLastSavedAt
-                            ? `最近保存于 ${routeLastSavedAt}`
-                            : '保存当前线路与折线调整到历史档案，方便随时查看'
-                        }
                       >
-                        {routeDirty || savingRoute ? (
-                          <Save className="w-3.5 h-3.5" />
-                        ) : (
-                          <Check className="w-3.5 h-3.5" />
-                        )}
+                        {!savingRoute && !routeDirty && <Check className="w-3 h-3" />}
                         <span>
-                          {savingRoute ? '保存中…' : routeDirty ? '保存路线 *' : '已保存路线'}
+                          {savingRoute
+                            ? '自动保存中…'
+                            : routeDirty
+                              ? '路线待自动同步'
+                              : routeLastSavedAt
+                                ? `已自动保存 ${routeLastSavedAt}`
+                                : '已就绪（自动保存）'}
                         </span>
-                      </button>
+                      </span>
                       <button
                         type="button"
                         onClick={() => void handleSavePlanToKnowledge()}
@@ -3160,9 +3206,15 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       }}
                       dangerouslySetInnerHTML={{
                         __html: renderOfficialDocHtml(
-                          officialMapPreviewUrl
-                            ? { ...currentPlan, routeMapImageDataUrl: officialMapPreviewUrl }
-                            : currentPlan,
+                          {
+                            ...currentPlan,
+                            ...(officialMapPreviewUrl
+                              ? { routeMapImageDataUrl: officialMapPreviewUrl }
+                              : {}),
+                            ...(officialRainyMapPreviewUrl
+                              ? { rainyRouteMapImageDataUrl: officialRainyMapPreviewUrl }
+                              : {}),
+                          },
                           false,
                           planVariant
                         ),
@@ -3218,12 +3270,23 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         )}
                       </div>
 
-                      {officialMapPreviewUrl && (
+                      {((routeLayer === 'rainy' && officialRainyMapPreviewUrl) ||
+                        officialMapPreviewUrl) && (
                         <div className="rounded-xl border border-stone-200 overflow-hidden bg-stone-50">
                           <img
-                            src={officialMapPreviewUrl}
+                            src={
+                              routeLayer === 'rainy' && officialRainyMapPreviewUrl
+                                ? officialRainyMapPreviewUrl
+                                : officialMapPreviewUrl
+                            }
                             alt="现场带队路线图"
-                            onClick={() => setLightboxImage(officialMapPreviewUrl)}
+                            onClick={() =>
+                              setLightboxImage(
+                                routeLayer === 'rainy' && officialRainyMapPreviewUrl
+                                  ? officialRainyMapPreviewUrl
+                                  : officialMapPreviewUrl
+                              )
+                            }
                             className="w-full h-auto cursor-zoom-in block"
                           />
                           <div className="px-3 py-1.5 text-[11px] text-stone-500 bg-white border-t border-stone-100 flex items-center justify-between">

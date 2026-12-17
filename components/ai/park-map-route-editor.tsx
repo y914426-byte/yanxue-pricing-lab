@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   Map as MapIcon,
   Plus,
@@ -31,6 +31,7 @@ import {
   Sun,
   CloudRain,
   Tag,
+  SlidersHorizontal,
 } from 'lucide-react';
 import type {
   PlanMapLabelPosition,
@@ -162,10 +163,23 @@ export function ParkMapRouteEditor({
   const [expanded, setExpanded] = useState(false);
   const [modalZoom, setModalZoom] = useState<number>(1);
   const [localCompactLabels, setLocalCompactLabels] = useState(false);
+  const [showMoreOptions, setShowMoreOptions] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
   const [templateName, setTemplateName] = useState('');
   const [templateDesc, setTemplateDesc] = useState('');
   const [downloading, setDownloading] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showMoreOptions) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setShowMoreOptions(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [showMoreOptions]);
   const activeCompactLabels = compactLabels ?? localCompactLabels;
   const setActiveCompactLabels = (next: boolean) => {
     setLocalCompactLabels(next);
@@ -648,53 +662,8 @@ export function ParkMapRouteEditor({
         }`}
       >
         <MousePointerClick className="w-3.5 h-3.5" />
-        <span>{addMode ? '请在图上点击放置点位…' : '点击地图加点'}</span>
+        <span>{addMode ? '请在图上点击放置点位…' : '点击加点'}</span>
       </button>
-
-      <button
-        type="button"
-        onClick={() => setEditWaypoints((v) => !v)}
-        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-bold transition-colors ${
-          editWaypoints
-            ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
-            : 'bg-white text-stone-600 border-stone-200 hover:bg-stone-50'
-        }`}
-        title="开启后可点击线路或拖动中点「+」添加折点，双击/右键折点可删除"
-      >
-        <Waypoints className="w-3.5 h-3.5" />
-        <span>{editWaypoints ? '折线编辑:开' : '折线编辑:关'}</span>
-      </button>
-
-      <div
-        className="inline-flex rounded-lg border border-stone-200 bg-stone-50 p-0.5"
-        role="group"
-        aria-label="路线样式"
-      >
-        <button
-          type="button"
-          onClick={() => setActiveRouteStyle('polyline')}
-          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-semibold transition-colors ${
-            activeRouteStyle === 'polyline'
-              ? 'bg-white text-[#183325] shadow-xs'
-              : 'text-stone-500 hover:text-stone-800'
-          }`}
-        >
-          <CornerDownRight className="w-3 h-3" />
-          <span>折线</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveRouteStyle('smooth')}
-          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-semibold transition-colors ${
-            activeRouteStyle === 'smooth'
-              ? 'bg-white text-[#183325] shadow-xs'
-              : 'text-stone-500 hover:text-stone-800'
-          }`}
-        >
-          <Spline className="w-3 h-3" />
-          <span>曲线</span>
-        </button>
-      </div>
 
       <div className="inline-flex items-center rounded-lg border border-stone-200 bg-white overflow-hidden">
         <button
@@ -722,60 +691,151 @@ export function ParkMapRouteEditor({
 
       <button
         type="button"
-        disabled={!hasValidSelectedWaypoint && !hasValidSelectedMarker}
-        onClick={handleDeleteSelected}
-        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-200 bg-white hover:bg-red-50 hover:text-red-700 hover:border-red-200 font-semibold text-stone-700 disabled:opacity-35"
-        title="删除当前选中的折点或编号点位"
-      >
-        <Trash2 className="w-3.5 h-3.5" />
-        <span>{hasValidSelectedWaypoint ? '删除选中折点' : '删除选中点位'}</span>
-      </button>
-
-      <button
-        type="button"
         disabled={totalWaypoints === 0}
         onClick={handleReduceOneWaypoint}
         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-200 bg-white hover:bg-amber-50 hover:text-amber-800 hover:border-amber-200 font-semibold text-stone-700 disabled:opacity-35"
         title="每次减少 1 个折点（若已选中某个折点则优先删除它，否则从后往前逐个移除）"
       >
         <Minus className="w-3.5 h-3.5" />
-        <span>减少折点</span>
+        <span>减少折点{totalWaypoints > 0 ? `(${totalWaypoints})` : ''}</span>
       </button>
 
-      <button
-        type="button"
-        disabled={totalWaypoints === 0}
-        onClick={handleClearAllWaypoints}
-        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 font-semibold text-stone-700 disabled:opacity-35"
-        title="清除全部中间折点，恢复直线连接"
-      >
-        <span>全部拉直{totalWaypoints > 0 ? `(${totalWaypoints})` : ''}</span>
-      </button>
-
-      <button
-        type="button"
-        onClick={() => setShowLabels((v) => !v)}
-        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 font-semibold text-stone-700"
-      >
-        {showLabels ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-        <span>{showLabels ? '隐藏标签' : '显示标签'}</span>
-      </button>
-
-      {showLabels && (
+      <div ref={moreMenuRef} className="relative">
         <button
           type="button"
-          onClick={() => setActiveCompactLabels(!activeCompactLabels)}
+          onClick={() => setShowMoreOptions((v) => !v)}
           className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-semibold transition-colors ${
-            activeCompactLabels
-              ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+            showMoreOptions
+              ? 'bg-[#183325] text-white border-[#183325]'
               : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
           }`}
-          title="精简标签仅显示序号和地点名，减少密集点位重叠"
+          title="折线样式、编辑开关、标签显示、全部拉直与重置"
         >
-          <Tag className="w-3.5 h-3.5" />
-          <span>{activeCompactLabels ? '精简标签:开' : '精简标签'}</span>
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          <span>折线与显示</span>
+          <ChevronDown className="w-3 h-3" />
         </button>
-      )}
+
+        {showMoreOptions && (
+          <div className="absolute right-0 mt-1.5 w-64 rounded-xl border border-stone-200 bg-white shadow-xl p-2.5 z-40 space-y-2 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-stone-600">线条样式</span>
+              <div className="inline-flex rounded-lg border border-stone-200 bg-stone-50 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveRouteStyle('polyline')}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-semibold ${
+                    activeRouteStyle === 'polyline'
+                      ? 'bg-white text-[#183325] shadow-xs'
+                      : 'text-stone-500'
+                  }`}
+                >
+                  <CornerDownRight className="w-3 h-3" />
+                  <span>折线</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveRouteStyle('smooth')}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-semibold ${
+                    activeRouteStyle === 'smooth'
+                      ? 'bg-white text-[#183325] shadow-xs'
+                      : 'text-stone-500'
+                  }`}
+                >
+                  <Spline className="w-3 h-3" />
+                  <span>曲线</span>
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setEditWaypoints((v) => !v)}
+              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg border font-semibold ${
+                editWaypoints
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-stone-50 text-stone-600 border-stone-200'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Waypoints className="w-3.5 h-3.5" />
+                <span>折点编辑把手</span>
+              </span>
+              <span>{editWaypoints ? '开启' : '隐藏'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowLabels((v) => !v)}
+              className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 font-semibold text-stone-700"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {showLabels ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <span>点位悬浮标签</span>
+              </span>
+              <span>{showLabels ? '显示中' : '已隐藏'}</span>
+            </button>
+
+            {showLabels && (
+              <button
+                type="button"
+                onClick={() => setActiveCompactLabels(!activeCompactLabels)}
+                className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg border font-semibold ${
+                  activeCompactLabels
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Tag className="w-3.5 h-3.5" />
+                  <span>精简标签（仅序号+地点）</span>
+                </span>
+                <span>{activeCompactLabels ? '开' : '关'}</span>
+              </button>
+            )}
+
+            <div className="pt-1.5 border-t border-stone-100 space-y-1.5">
+              <button
+                type="button"
+                disabled={!hasValidSelectedWaypoint && !hasValidSelectedMarker}
+                onClick={() => {
+                  handleDeleteSelected();
+                  setShowMoreOptions(false);
+                }}
+                className="w-full flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-red-50 hover:text-red-700 hover:border-red-200 font-semibold text-stone-700 disabled:opacity-35"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{hasValidSelectedWaypoint ? '删除当前选中折点' : '删除当前选中点位'}</span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={totalWaypoints === 0}
+                  onClick={() => {
+                    handleClearAllWaypoints();
+                    setShowMoreOptions(false);
+                  }}
+                  className="px-2 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 font-semibold text-stone-700 disabled:opacity-35"
+                >
+                  全部拉直
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleReset();
+                    setShowMoreOptions(false);
+                  }}
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 font-semibold text-stone-700"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>重置默认</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
 
       {isModal && (
         <div className="inline-flex items-center rounded-lg border border-stone-200 bg-stone-50 p-0.5">
@@ -801,22 +861,12 @@ export function ParkMapRouteEditor({
             disabled={modalZoom >= 3}
             onClick={() => setModalZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
             className="p-1 rounded hover:bg-white text-stone-700 disabled:opacity-35"
-            title="放大局部画布，方便沿着窄路画折线"
+            title="放大局部画布，方便沿着窄路画折线（也可 Ctrl+滚轮）"
           >
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
-
-      <button
-        type="button"
-        onClick={handleReset}
-        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 font-semibold text-stone-700"
-        title="按时间轴恢复默认自动标注"
-      >
-        <RotateCcw className="w-3.5 h-3.5" />
-        <span>重置默认</span>
-      </button>
 
       {!isModal ? (
         <button
@@ -847,22 +897,6 @@ export function ParkMapRouteEditor({
         <Download className="w-3.5 h-3.5" />
         <span>{downloading ? '合成中…' : '导出路线图'}</span>
       </button>
-
-      {onSyncToSchedule && (
-        <button
-          type="button"
-          onClick={onSyncToSchedule}
-          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-bold transition-colors ${
-            scheduleOutOfSync
-              ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-xs'
-              : 'bg-white hover:bg-stone-50 text-stone-700 border-stone-200'
-          }`}
-          title="将地图上的点位顺序、时段、地点与活动名称同步更新到方案时间轴和 Word 排程表"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>{scheduleOutOfSync ? '同步至时间轴 *' : '同步时间轴'}</span>
-        </button>
-      )}
 
       {onSaveTemplate && (
         <button
@@ -1358,6 +1392,23 @@ export function ParkMapRouteEditor({
 
       {renderMapViewport(inlineContainerRef, false)}
 
+      {/* 动态时间轴同步提示条（平时隐藏，仅在地图点位与时间轴有差异时显示） */}
+      {scheduleOutOfSync && onSyncToSchedule && (
+        <div className="px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-emerald-900 font-semibold">
+            地图点位顺序、时间或地点已调整，当前与下方方案时间轴不一致。
+          </span>
+          <button
+            type="button"
+            onClick={onSyncToSchedule}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold shadow-2xs"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>一键同步至时间轴与 Word 排程</span>
+          </button>
+        </div>
+      )}
+
       {/* 快捷点位与折线段列表编辑器 */}
       <div className="pt-2 space-y-2">
         <div className="flex items-center justify-between text-xs">
@@ -1442,17 +1493,6 @@ export function ParkMapRouteEditor({
                       className="flex-1 min-w-[140px] px-2 py-1 rounded-lg border border-stone-200 bg-white text-[11px]"
                     />
                     <div className="flex items-center gap-0.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          insertStopAfter(idx);
-                        }}
-                        className="px-1.5 py-1 rounded-md text-[10px] font-semibold text-emerald-700 hover:bg-emerald-50"
-                        title="在此点位下方插入一个新点位"
-                      >
-                        +插点
-                      </button>
                       <button
                         type="button"
                         disabled={idx === 0}
@@ -1624,11 +1664,22 @@ export function ParkMapRouteEditor({
           <div className="w-full max-w-5xl bg-white rounded-2xl border border-stone-200 shadow-2xl p-4 sm:p-5 space-y-3 max-h-[92vh] flex flex-col">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-sm font-extrabold text-stone-900">
-                大图标注模式 · 《{mapName}》（拖动线段中点「+」即可拉弯，双击/右键折点可删除）
+                大图标注模式 · 《{mapName}》（支持 Ctrl + 滚轮缩放，拖动中点「+」拉弯，双击/右键折点删除）
               </div>
               {renderToolbar(true)}
             </div>
-            <div className="flex-1 overflow-auto">
+            <div
+              onWheel={(e) => {
+                if (e.ctrlKey || e.metaKey) {
+                  e.preventDefault();
+                  const delta = e.deltaY < 0 ? 0.25 : -0.25;
+                  setModalZoom((z) =>
+                    Math.max(1, Math.min(3, Number((z + delta).toFixed(2))))
+                  );
+                }
+              }}
+              className="flex-1 overflow-auto"
+            >
               {renderMapViewport(modalContainerRef, true)}
             </div>
           </div>

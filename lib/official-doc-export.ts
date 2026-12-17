@@ -105,6 +105,7 @@ export type OfficialStudyPlan = {
   rainyMapRouteMarkers?: PlanMapMarker[];
   rainyMapRouteStyle?: PlanMapRouteStyle;
   routeMapImageDataUrl?: string;
+  rainyRouteMapImageDataUrl?: string;
   landingChecks: string[];
   knowledgeSources: PlanKnowledgeSource[];
   generationMode?: 'openai' | 'smart_engine';
@@ -346,18 +347,30 @@ export function renderOfficialDocHtml(
     <!-- 公文主正文 -->
     ${bodyNodes}
 
-    <!-- 附图：园区研学路线与点位动线标注图 -->
-    ${
-      plan.routeMapImageDataUrl && plan.routeMapImageDataUrl.startsWith('data:image/')
-        ? `
+    <!-- 附图：园区研学路线与点位动线标注图（支持晴天主线 + 雨天室内线双图） -->
+    ${[
+      {
+        url: plan.routeMapImageDataUrl,
+        heading: '附图：园区研学路线与点位动线标注图',
+        alt: '园区研学路线与点位动线标注图',
+      },
+      {
+        url: plan.rainyRouteMapImageDataUrl,
+        heading: '附图（雨天备选）：园区研学雨天室内动线标注图',
+        alt: '园区研学雨天室内动线标注图',
+      },
+    ]
+      .filter((item) => item.url && item.url.startsWith('data:image/'))
+      .map(
+        (item) => `
     <p style="margin: 16pt 0 6pt 0; text-indent: 0; line-height: 28pt; font-size: 16pt; font-family: 'SimHei', '黑体', sans-serif; mso-line-height-rule: exactly;">
-      附图：园区研学路线与点位动线标注图
+      ${item.heading}
     </p>
     <div style="margin: 6pt 0 12pt 0; text-align: center; page-break-inside: avoid; break-inside: avoid;">
-      <img src="${escapeHtml(plan.routeMapImageDataUrl)}" alt="园区研学路线与点位动线标注图" style="width: 100%; max-width: 156mm; height: auto; border: 1pt solid #000000; display: block; margin: 0 auto;" />
+      <img src="${escapeHtml(item.url!)}" alt="${item.alt}" style="width: 100%; max-width: 156mm; height: auto; border: 1pt solid #000000; display: block; margin: 0 auto;" />
     </div>`
-        : ''
-    }
+      )
+      .join('')}
 
     <!-- 附件1：可落地时间轴与园区点位排程表 -->
     ${
