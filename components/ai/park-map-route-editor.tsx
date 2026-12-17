@@ -21,6 +21,8 @@ import {
   Spline,
   CornerDownRight,
   X,
+  Save,
+  Check,
 } from 'lucide-react';
 import type { PlanMapMarker, PlanMapRouteStyle } from '@/lib/official-doc-export';
 import {
@@ -49,6 +51,10 @@ type ParkMapRouteEditorProps = {
   onChange: (nextMarkers: PlanMapMarker[]) => void;
   onRouteStyleChange?: (style: PlanMapRouteStyle) => void;
   onResetFromSchedule: () => void;
+  onSaveRoute?: () => void;
+  savingRoute?: boolean;
+  routeDirty?: boolean;
+  lastSavedAt?: string;
 };
 
 type SelectedWaypoint = {
@@ -96,6 +102,10 @@ export function ParkMapRouteEditor({
   onChange,
   onRouteStyleChange,
   onResetFromSchedule,
+  onSaveRoute,
+  savingRoute = false,
+  routeDirty = false,
+  lastSavedAt,
 }: ParkMapRouteEditorProps) {
   const datalistId = useId();
   const inlineContainerRef = useRef<HTMLDivElement | null>(null);
@@ -632,6 +642,33 @@ export function ParkMapRouteEditor({
         <Download className="w-3.5 h-3.5" />
         <span>{downloading ? '合成中…' : '导出路线图'}</span>
       </button>
+
+      {onSaveRoute && (
+        <button
+          type="button"
+          disabled={savingRoute}
+          onClick={onSaveRoute}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-bold transition-colors disabled:opacity-50 ${
+            routeDirty
+              ? 'bg-amber-600 hover:bg-amber-700 text-white border-amber-600 shadow-xs'
+              : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300'
+          }`}
+          title={
+            lastSavedAt
+              ? `最近保存于 ${lastSavedAt}`
+              : '保存当前路线点位与折线修改，方便随时查看'
+          }
+        >
+          {routeDirty || savingRoute ? (
+            <Save className="w-3.5 h-3.5" />
+          ) : (
+            <Check className="w-3.5 h-3.5" />
+          )}
+          <span>
+            {savingRoute ? '保存中…' : routeDirty ? '保存路线 *' : '已保存路线'}
+          </span>
+        </button>
+      )}
     </div>
   );
 

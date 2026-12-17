@@ -36,6 +36,7 @@ import {
   Coins,
   Users,
   ClipboardList,
+  Save,
 } from 'lucide-react';
 import { compressImageToWebpDataUrl } from '@/lib/image-compress';
 import {
@@ -121,7 +122,20 @@ type SavedPlanRecord = {
   generationMode: string;
   createdBy: string;
   createdAt: string;
+  updatedAt?: string;
 };
+
+const LOCAL_DRAFT_PLAN_KEY = 'yanxue_planner_last_plan_v1';
+
+function savePlanToLocalDraft(plan: OfficialStudyPlan) {
+  if (typeof window === 'undefined') return;
+  try {
+    const slim: OfficialStudyPlan = { ...plan, routeMapImageDataUrl: undefined };
+    window.localStorage.setItem(LOCAL_DRAFT_PLAN_KEY, JSON.stringify(slim));
+  } catch {
+    // 忽略本地存储空间不足或隐私模式限制
+  }
+}
 
 type ParkMapZoneItem = {
   title: string;
@@ -271,6 +285,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [previewMode, setPreviewMode] = useState<'structured' | 'official'>('structured');
   const [officialMapPreviewUrl, setOfficialMapPreviewUrl] = useState<string>('');
   const [exportingDoc, setExportingDoc] = useState(false);
+  const [routeDirty, setRouteDirty] = useState(false);
+  const [savingRoute, setSavingRoute] = useState(false);
+  const [routeLastSavedAt, setRouteLastSavedAt] = useState<string>('');
+  const routeAutoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [aiReady, setAiReady] = useState(false);
   const [warehouseMaterials, setWarehouseMaterials] = useState<WarehouseMaterialLite[]>([]);
   const [showInternalPicker, setShowInternalPicker] = useState(false);
@@ -710,6 +728,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           : data.plan.mapRouteMarkers,
       };
       setCurrentPlan(generatedPlan);
+      setRouteDirty(false);
+      savePlanToLocalDraft(generatedPlan);
+      if (data.saved) {
+        setRouteLastSavedAt(new Date().toTimeString().slice(0, 8));
+      }
       setFeedback({
         type: 'success',
         text: data.saved
@@ -806,6 +829,137 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       setExportingDoc(false);
     }
   };
+
+  // 页面加载时从本地缓存恢复最近一次编辑的方案（避免刷新丢失未同步的路线）
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(LOCAL_DRAFT_PLAN_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as OfficialStudyPlan | null;
+      if (parsed && parsed.docTitle) {
+        setCurrentPlan((prev) => prev ?? parsed);
+      }
+    } catch {
+      // 忽略损坏的本地草稿
+    }
+  }, []);
+
+  const handleSavePlanRoute = useCallback(
+    async (planToSave: OfficialStudyPlan | null, silent = false) => {
+      if (!planToSave) return;
+      savePlanToLocalDraft(planToSave);
+
+      if (!canEdit) {
+        setRouteDirty(false);
+        setRouteLastSavedAt(new Date().toTimeString().slice(0, 8));
+        if (!silent) {
+          setFeedback({
+            type: 'success',
+            text: '当前路线已暂存至本机浏览器，刷新页面不会丢失；如需同步到「历史生成档案」，请先登录授权账号。',
+          });
+        }
+        return;
+      }
+
+      setSavingRoute(true);
+      try {
+        const res = await fetch('/api/ai-planner', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: planToSave.id,
+            plan: { ...planToSave, routeMapImageDataUrl: undefined },
+            mapRouteMarkers: planToSave.mapRouteMarkers,
+            mapRouteStyle: planToSave.mapRouteStyle ?? 'polyline',
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          id?: string;
+          updatedAt?: string;
+          plan?: OfficialStudyPlan;
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          if (!silent) {
+            setFeedback({ type: 'error', text: data.error || '保存路线失败' });
+          }
+          return;
+        }
+        const savedId = data.id || planToSave.id || '';
+        const savedPlan = data.plan || { ...planToSave, id: savedId };
+        const savedAtLabel = new Date().toTimeString().slice(0, 8);
+        setCurrentPlan((prev) =>
+          prev ? { ...prev, id: savedId, mapRouteMarkers: savedPlan.mapRouteMarkers, mapRouteStyle: savedPlan.mapRouteStyle } : prev
+        );
+        savePlanToLocalDraft(savedPlan);
+        setRouteDirty(false);
+        setRouteLastSavedAt(savedAtLabel);
+
+        setHistoryPlans((prev) => {
+          const exists = prev.some((item) => item.id === savedId);
+          if (exists) {
+            return prev.map((item) =>
+              item.id === savedId
+                ? {
+                    ...item,
+                    title: savedPlan.docTitle || item.title,
+                    plan: savedPlan,
+                    updatedAt: data.updatedAt || new Date().toISOString(),
+                  }
+                : item
+            );
+          }
+          return [
+            {
+              id: savedId,
+              title: savedPlan.docTitle,
+              demand: null,
+              plan: savedPlan,
+              generationMode: savedPlan.generationMode || 'smart_engine',
+              createdBy: '',
+              createdAt: data.updatedAt || new Date().toISOString(),
+              updatedAt: data.updatedAt || new Date().toISOString(),
+            },
+            ...prev,
+          ];
+        });
+
+        if (!silent) {
+          setFeedback({
+            type: 'success',
+            text: '路线点位与折线已保存至历史档案，随时可在「历史生成档案」查看或再次编辑！',
+          });
+        }
+      } catch {
+        if (!silent) {
+          setFeedback({ type: 'error', text: '保存路线时网络异常，已暂存本地草稿' });
+        }
+      } finally {
+        setSavingRoute(false);
+      }
+    },
+    [canEdit]
+  );
+
+  // 调整路线后 1.5 秒自动保存（已登录且已归档的方案自动同步到云端，未登录则同步到本地草稿）
+  useEffect(() => {
+    if (!routeDirty || !currentPlan) return;
+    savePlanToLocalDraft(currentPlan);
+    if (!canEdit || !currentPlan.id) return;
+    if (routeAutoSaveTimerRef.current) {
+      clearTimeout(routeAutoSaveTimerRef.current);
+    }
+    routeAutoSaveTimerRef.current = setTimeout(() => {
+      void handleSavePlanRoute(currentPlan, true);
+    }, 1500);
+    return () => {
+      if (routeAutoSaveTimerRef.current) {
+        clearTimeout(routeAutoSaveTimerRef.current);
+      }
+    };
+  }, [routeDirty, currentPlan, canEdit, handleSavePlanRoute]);
 
   const handleSavePlanToKnowledge = async () => {
     if (!currentPlan) return;
@@ -2437,6 +2591,30 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        disabled={savingRoute}
+                        onClick={() => void handleSavePlanRoute(currentPlan, false)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition-colors disabled:opacity-50 ${
+                          routeDirty
+                            ? 'border-emerald-600 bg-emerald-600 hover:bg-emerald-700 text-white'
+                            : 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800'
+                        }`}
+                        title={
+                          routeLastSavedAt
+                            ? `最近保存于 ${routeLastSavedAt}`
+                            : '保存当前线路与折线调整到历史档案，方便随时查看'
+                        }
+                      >
+                        {routeDirty || savingRoute ? (
+                          <Save className="w-3.5 h-3.5" />
+                        ) : (
+                          <Check className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {savingRoute ? '保存中…' : routeDirty ? '保存路线 *' : '已保存路线'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => void handleSavePlanToKnowledge()}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold"
                       >
@@ -2561,17 +2739,20 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                             : buildInitialMapMarkersFromPlan(currentPlan, parkMap)
                         }
                         routeStyle={currentPlan.mapRouteStyle ?? 'polyline'}
-                        onRouteStyleChange={(style) =>
+                        onRouteStyleChange={(style) => {
+                          setRouteDirty(true);
                           setCurrentPlan((prev) =>
                             prev ? { ...prev, mapRouteStyle: style } : prev
-                          )
-                        }
-                        onChange={(nextMarkers: PlanMapMarker[]) =>
+                          );
+                        }}
+                        onChange={(nextMarkers: PlanMapMarker[]) => {
+                          setRouteDirty(true);
                           setCurrentPlan((prev) =>
                             prev ? { ...prev, mapRouteMarkers: nextMarkers } : prev
-                          )
-                        }
-                        onResetFromSchedule={() =>
+                          );
+                        }}
+                        onResetFromSchedule={() => {
+                          setRouteDirty(true);
                           setCurrentPlan((prev) =>
                             prev
                               ? {
@@ -2582,8 +2763,12 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                                   ),
                                 }
                               : prev
-                          )
-                        }
+                          );
+                        }}
+                        onSaveRoute={() => void handleSavePlanRoute(currentPlan, false)}
+                        savingRoute={savingRoute}
+                        routeDirty={routeDirty}
+                        lastSavedAt={routeLastSavedAt}
                       />
                     ) : (
                       <div className="bg-white rounded-2xl border border-dashed border-emerald-200 p-4 flex items-center justify-between gap-3 text-xs">
@@ -2830,17 +3015,20 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                             : buildInitialMapMarkersFromPlan(currentPlan, parkMap)
                         }
                         routeStyle={currentPlan.mapRouteStyle ?? 'polyline'}
-                        onRouteStyleChange={(style) =>
+                        onRouteStyleChange={(style) => {
+                          setRouteDirty(true);
                           setCurrentPlan((prev) =>
                             prev ? { ...prev, mapRouteStyle: style } : prev
-                          )
-                        }
-                        onChange={(nextMarkers: PlanMapMarker[]) =>
+                          );
+                        }}
+                        onChange={(nextMarkers: PlanMapMarker[]) => {
+                          setRouteDirty(true);
                           setCurrentPlan((prev) =>
                             prev ? { ...prev, mapRouteMarkers: nextMarkers } : prev
-                          )
-                        }
-                        onResetFromSchedule={() =>
+                          );
+                        }}
+                        onResetFromSchedule={() => {
+                          setRouteDirty(true);
                           setCurrentPlan((prev) =>
                             prev
                               ? {
@@ -2851,8 +3039,12 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                                   ),
                                 }
                               : prev
-                          )
-                        }
+                          );
+                        }}
+                        onSaveRoute={() => void handleSavePlanRoute(currentPlan, false)}
+                        savingRoute={savingRoute}
+                        routeDirty={routeDirty}
+                        lastSavedAt={routeLastSavedAt}
                       />
                     )}
 
@@ -3365,11 +3557,23 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                 >
                   <div className="min-w-0 space-y-1">
                     <div className="font-bold text-sm text-stone-900 truncate">{rec.title}</div>
-                    <div className="text-[11px] text-stone-400 flex flex-wrap gap-3">
-                      <span>{rec.createdAt.slice(0, 16).replace('T', ' ')}</span>
+                    <div className="text-[11px] text-stone-400 flex flex-wrap items-center gap-3">
+                      <span>{(rec.updatedAt || rec.createdAt).slice(0, 16).replace('T', ' ')}</span>
                       {rec.demand && (
                         <span>
                           {rec.demand.audience} · {rec.demand.peopleCount}人 · {rec.demand.durationHours}小时
+                        </span>
+                      )}
+                      {rec.plan?.mapRouteMarkers && rec.plan.mapRouteMarkers.length > 0 && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                          🗺️ {rec.plan.mapRouteMarkers.length} 点位
+                          {(() => {
+                            const wps = rec.plan.mapRouteMarkers.reduce(
+                              (s, m) => s + (m.waypointsToNext?.length ?? 0),
+                              0
+                            );
+                            return wps > 0 ? ` · ${wps} 折点` : '';
+                          })()}
                         </span>
                       )}
                     </div>
@@ -3381,7 +3585,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         <button
                           type="button"
                           onClick={() => {
-                            setCurrentPlan(rec.plan);
+                            const nextPlan = { ...rec.plan!, id: rec.plan!.id || rec.id };
+                            setCurrentPlan(nextPlan);
+                            setRouteDirty(false);
+                            savePlanToLocalDraft(nextPlan);
                             setPreviewMode('structured');
                             setMainTab('planner');
                           }}
@@ -3391,8 +3598,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         </button>
                         <button
                           type="button"
-                          onClick={() => rec.plan && downloadOfficialWordDoc(rec.plan)}
-                          className="px-3 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 font-semibold text-stone-700"
+                          disabled={exportingDoc}
+                          onClick={() => rec.plan && void handleExportWord(rec.plan, 'client')}
+                          className="px-3 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 font-semibold text-stone-700 disabled:opacity-50"
                         >
                           导出 Word
                         </button>

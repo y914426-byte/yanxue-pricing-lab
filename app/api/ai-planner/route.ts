@@ -53,11 +53,12 @@ export async function GET(request: Request) {
       generationMode: string;
       createdBy: string;
       createdAt: string;
+      updatedAt: string;
     }[] = [];
 
     if (user) {
       const res = await db
-        .prepare('SELECT * FROM ai_generated_plans ORDER BY created_at DESC LIMIT 50')
+        .prepare('SELECT * FROM ai_generated_plans ORDER BY updated_at DESC, created_at DESC LIMIT 50')
         .all<DbPlanRow>();
       plans = (res.results || []).map((r) => {
         let demand: PlannerDemandInput | null = null;
@@ -68,6 +69,9 @@ export async function GET(request: Request) {
         try {
           plan = JSON.parse(r.plan_json) as OfficialStudyPlan;
         } catch {}
+        if (plan && !plan.id) {
+          plan = { ...plan, id: r.id };
+        }
         return {
           id: r.id,
           title: r.title,
@@ -76,6 +80,7 @@ export async function GET(request: Request) {
           generationMode: r.generation_mode,
           createdBy: r.created_by,
           createdAt: r.created_at,
+          updatedAt: r.updated_at || r.created_at,
         };
       });
     }
@@ -306,6 +311,124 @@ export async function POST(request: Request) {
   } catch (err) {
     return authReply(
       { error: err instanceof Error ? err.message : 'AI 生成研学方案失败' },
+      500
+    );
+  }
+}
+
+export async function PATCH(request: Request) {
+  if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
+  try {
+    const db = getDb();
+    await ensureKnowledgeSchema(db);
+    const { user, canEdit } = await getUserEditPermission(db, request);
+    if (!user || !canEdit) {
+      return authReply({ error: '请先使用管理员或授权编辑者账号登录后再保存路线' }, 403);
+    }
+
+    const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body) return authReply({ error: '请求格式无效' }, 400);
+
+    const rawId = typeof body.id === 'string' ? body.id.trim() : '';
+    const incomingPlan = body.plan as OfficialStudyPlan | undefined;
+    const incomingMarkers = Array.isArray(body.mapRouteMarkers)
+      ? body.mapRouteMarkers
+      : incomingPlan?.mapRouteMarkers;
+    const incomingStyle =
+      body.mapRouteStyle === 'smooth' || body.mapRouteStyle === 'polyline'
+        ? body.mapRouteStyle
+        : incomingPlan?.mapRouteStyle;
+
+    const now = new Date().toISOString();
+
+    if (rawId) {
+      const existing = await db
+        .prepare('SELECT * FROM ai_generated_plans WHERE id = ? LIMIT 1')
+        .bind(rawId)
+        .first<DbPlanRow>();
+
+      if (existing) {
+        let mergedPlan: OfficialStudyPlan | null = null;
+        try {
+          mergedPlan = JSON.parse(existing.plan_json) as OfficialStudyPlan;
+        } catch {
+          mergedPlan = null;
+        }
+        const basePlan = incomingPlan && incomingPlan.docTitle ? incomingPlan : mergedPlan;
+        if (!basePlan) {
+          return authReply({ error: '原方案数据无效，无法保存' }, 400);
+        }
+
+        const updatedPlan: OfficialStudyPlan = {
+          ...basePlan,
+          id: rawId,
+          ...(incomingMarkers ? { mapRouteMarkers: incomingMarkers } : {}),
+          ...(incomingStyle ? { mapRouteStyle: incomingStyle } : {}),
+        };
+
+        await db
+          .prepare(
+            `UPDATE ai_generated_plans
+             SET title = ?, plan_json = ?, updated_at = ?
+             WHERE id = ?`
+          )
+          .bind(
+            (updatedPlan.docTitle || existing.title).slice(0, 120),
+            JSON.stringify(updatedPlan),
+            now,
+            rawId
+          )
+          .run();
+
+        return authReply({
+          ok: true,
+          id: rawId,
+          updatedAt: now,
+          plan: updatedPlan,
+        });
+      }
+    }
+
+    if (!incomingPlan || !incomingPlan.docTitle) {
+      return authReply({ error: '缺少可保存的方案数据' }, 400);
+    }
+
+    const newId = rawId || crypto.randomUUID();
+    const savedPlan: OfficialStudyPlan = {
+      ...incomingPlan,
+      id: newId,
+      ...(incomingMarkers ? { mapRouteMarkers: incomingMarkers } : {}),
+      ...(incomingStyle ? { mapRouteStyle: incomingStyle } : {}),
+    };
+
+    const demandJson = body.demand ? JSON.stringify(body.demand) : '{}';
+    await db
+      .prepare(
+        `INSERT INTO ai_generated_plans
+         (id, title, demand_json, plan_json, generation_mode, used_knowledge_ids, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?)`
+      )
+      .bind(
+        newId,
+        savedPlan.docTitle.slice(0, 120),
+        demandJson,
+        JSON.stringify(savedPlan),
+        savedPlan.generationMode || 'smart_engine',
+        user.email,
+        now,
+        now
+      )
+      .run();
+
+    return authReply({
+      ok: true,
+      id: newId,
+      updatedAt: now,
+      plan: savedPlan,
+    });
+  } catch (err) {
+    return authReply(
+      { error: err instanceof Error ? err.message : '保存路线失败' },
       500
     );
   }
