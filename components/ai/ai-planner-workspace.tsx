@@ -88,6 +88,7 @@ import {
   PLAN_DIRECTION_OPTIONS,
   inferAudienceProfile,
   matchResourcesForDemand,
+  parseImportedKeywords,
 } from '@/lib/demand-resource-match';
 
 type MainTab = 'planner' | 'knowledge' | 'history';
@@ -103,6 +104,7 @@ type DemandFormState = {
   suggestedTitle: string;
   audienceProfile: string;
   planDirections: string[];
+  customKeywords: string[];
   useExternalReference: boolean;
   useWarehouseMaterials: boolean;
   selectedInternalCaseIds: string[];
@@ -121,6 +123,7 @@ const EMPTY_DEMAND_FORM: DemandFormState = {
   suggestedTitle: '',
   audienceProfile: '',
   planDirections: [],
+  customKeywords: [],
   useExternalReference: true,
   useWarehouseMaterials: true,
   selectedInternalCaseIds: [],
@@ -141,6 +144,34 @@ type SavedPlanRecord = {
 
 const LOCAL_DRAFT_PLAN_KEY = 'yanxue_planner_last_plan_v1';
 const LOCAL_ROUTE_TEMPLATES_KEY = 'yanxue_park_route_templates_v1';
+const LOCAL_CUSTOM_KEYWORDS_KEY = 'yanxue_planner_custom_keywords_v1';
+const DEFAULT_SAVED_KEYWORDS = ['不要游戏对抗', '围炉煮茶', '可带走伴手礼', '适合穿正装'];
+
+function readLocalCustomKeywords(): string[] {
+  if (typeof window === 'undefined') return DEFAULT_SAVED_KEYWORDS;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_CUSTOM_KEYWORDS_KEY);
+    if (!raw) return DEFAULT_SAVED_KEYWORDS;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 50)
+      : DEFAULT_SAVED_KEYWORDS;
+  } catch {
+    return DEFAULT_SAVED_KEYWORDS;
+  }
+}
+
+function saveLocalCustomKeywords(keywords: string[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      LOCAL_CUSTOM_KEYWORDS_KEY,
+      JSON.stringify(keywords.slice(0, 50))
+    );
+  } catch {
+    // 忽略本地存储异常
+  }
+}
 
 function readLocalRouteTemplates(): ParkRouteTemplate[] {
   if (typeof window === 'undefined') return [];
@@ -315,6 +346,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
   // AI 突发需求表单（默认保持空白待输入，支持粘贴文本自动识别填充）
   const [demand, setDemand] = useState<DemandFormState>(EMPTY_DEMAND_FORM);
+  const [savedKeywords, setSavedKeywords] = useState<string[]>(DEFAULT_SAVED_KEYWORDS);
+  const [keywordInput, setKeywordInput] = useState('');
+  const keywordFileInputRef = useRef<HTMLInputElement | null>(null);
   const manualFieldsRef = useRef<Record<string, boolean>>({});
   const [autoMatchedLabels, setAutoMatchedLabels] = useState<string[]>([]);
   const [extractingFields, setExtractingFields] = useState(false);
@@ -584,6 +618,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           audience: demand.audience,
           specialConstraints: demand.specialConstraints,
           suggestedTitle: demand.suggestedTitle,
+          customKeywords: demand.customKeywords,
         },
         knowledgeItems,
         warehouseMaterials
@@ -593,6 +628,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       demand.audience,
       demand.specialConstraints,
       demand.suggestedTitle,
+      demand.customKeywords,
       knowledgeItems,
       warehouseMaterials,
     ]
@@ -631,6 +667,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           audience: nextAudience,
           specialConstraints: nextConstraints,
           suggestedTitle: nextSuggestedTitle,
+          customKeywords: prev.customKeywords,
         },
         knowledgeItems,
         warehouseMaterials
@@ -788,6 +825,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         suggestedTitle: demand.suggestedTitle.trim() || undefined,
         audienceProfile: demand.audienceProfile || undefined,
         planDirections: demand.planDirections,
+        customKeywords: demand.customKeywords,
         useExternalReference: demand.useExternalReference,
         useWarehouseMaterials: demand.useWarehouseMaterials,
         selectedInternalCaseIds: demand.selectedInternalCaseIds,
@@ -987,9 +1025,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     }
   };
 
-  // 页面加载时从本地缓存恢复最近一次编辑的方案（避免刷新丢失未同步的路线）
+  // 页面加载时从本地缓存恢复最近一次编辑的方案与常用关键词库
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    setSavedKeywords(readLocalCustomKeywords());
     try {
       const raw = window.localStorage.getItem(LOCAL_DRAFT_PLAN_KEY);
       if (!raw) return;
@@ -1001,6 +1040,65 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       // 忽略损坏的本地草稿
     }
   }, []);
+
+  const handleImportKeywordsText = useCallback(
+    (rawText: string) => {
+      const parsed = parseImportedKeywords(rawText);
+      if (parsed.length === 0) return;
+
+      setSavedKeywords((prev) => {
+        const merged = [...prev];
+        for (const kw of parsed) {
+          if (!merged.some((item) => item.toLowerCase() === kw.toLowerCase())) {
+            merged.push(kw);
+          }
+        }
+        const trimmed = merged.slice(0, 50);
+        saveLocalCustomKeywords(trimmed);
+        return trimmed;
+      });
+
+      setDemand((prev) => {
+        const nextSelected = [...prev.customKeywords];
+        for (const kw of parsed) {
+          if (!nextSelected.some((item) => item.toLowerCase() === kw.toLowerCase())) {
+            nextSelected.push(kw);
+          }
+        }
+        return { ...prev, customKeywords: nextSelected.slice(0, 30) };
+      });
+      setKeywordInput('');
+      setFeedback({
+        type: 'success',
+        text: `已导入并勾选 ${parsed.length} 个关键词：${parsed.slice(0, 5).join('、')}${parsed.length > 5 ? '…' : ''}`,
+      });
+    },
+    []
+  );
+
+  const handleImportKeywordsFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      handleImportKeywordsText(text);
+    } catch {
+      setFeedback({ type: 'error', text: '读取关键词文件失败，请确认是 UTF-8 编码的 txt/csv 文件' });
+    }
+  };
+
+  const handleRemoveSavedKeyword = (kw: string) => {
+    setSavedKeywords((prev) => {
+      const next = prev.filter((item) => item !== kw);
+      saveLocalCustomKeywords(next);
+      return next;
+    });
+    setDemand((prev) => ({
+      ...prev,
+      customKeywords: prev.customKeywords.filter((item) => item !== kw),
+    }));
+  };
 
   const handleSavePlanRoute = useCallback(
     async (planToSave: OfficialStudyPlan | null, silent = false) => {
@@ -2796,6 +2894,101 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       );
                     })}
                   </div>
+                </div>
+
+                {/* 自定义 / 批量导入关键词 */}
+                <div className="space-y-1.5 pt-2 border-t border-stone-200/70">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold text-stone-500">
+                      自定义 / 批量导入关键词（自动持久化，点选即生效）
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => keywordFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 hover:text-emerald-900"
+                      title="支持导入 .txt 或 .csv 词表文件（逗号、顿号、空格或换行分隔）"
+                    >
+                      <Upload className="w-3 h-3" />
+                      <span>导入词表(.txt/.csv)</span>
+                    </button>
+                    <input
+                      ref={keywordFileInputRef}
+                      type="file"
+                      accept=".txt,.csv,text/plain,text/csv"
+                      onChange={(e) => void handleImportKeywordsFile(e)}
+                      className="hidden"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={keywordInput}
+                      onChange={(e) => setKeywordInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          handleImportKeywordsText(keywordInput);
+                        }
+                      }}
+                      placeholder="输入或粘贴多个词（逗号/顿号/空格分隔，如：不要游戏对抗、围炉煮茶）"
+                      className="flex-1 min-w-0 px-2.5 py-1 rounded-lg border border-stone-200 bg-white text-[11px] focus:outline-none focus:border-[#183325]"
+                    />
+                    <button
+                      type="button"
+                      disabled={!keywordInput.trim()}
+                      onClick={() => handleImportKeywordsText(keywordInput)}
+                      className="px-2.5 py-1 rounded-lg bg-[#183325] hover:bg-[#234935] text-white text-[11px] font-bold disabled:opacity-40 shrink-0"
+                    >
+                      + 导入
+                    </button>
+                  </div>
+
+                  {savedKeywords.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {savedKeywords.map((kw) => {
+                        const selectedKw = demand.customKeywords.includes(kw);
+                        return (
+                          <span
+                            key={kw}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-semibold transition-colors ${
+                              selectedKw
+                                ? 'bg-emerald-700 text-white border-emerald-700'
+                                : 'bg-white text-stone-700 border-stone-200 hover:border-emerald-400'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDemand((prev) => ({
+                                  ...prev,
+                                  customKeywords: selectedKw
+                                    ? prev.customKeywords.filter((item) => item !== kw)
+                                    : [...prev.customKeywords, kw].slice(0, 30),
+                                }))
+                              }
+                            >
+                              {selectedKw ? '✓ ' : ''}
+                              {kw}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveSavedKeyword(kw)}
+                              className={`ml-0.5 ${
+                                selectedKw
+                                  ? 'text-emerald-200 hover:text-white'
+                                  : 'text-stone-400 hover:text-red-600'
+                              }`}
+                              title={`从常用关键词库中移除「${kw}」`}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
 

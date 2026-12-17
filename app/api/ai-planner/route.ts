@@ -244,7 +244,13 @@ export async function POST(request: Request) {
         ? body.planDirections
             .map((x) => (typeof x === 'string' ? x.trim() : ''))
             .filter(Boolean)
-            .slice(0, 10)
+            .slice(0, 14)
+        : undefined,
+      customKeywords: Array.isArray(body.customKeywords)
+        ? body.customKeywords
+            .map((x) => (typeof x === 'string' ? x.trim().slice(0, 24) : ''))
+            .filter(Boolean)
+            .slice(0, 30)
         : undefined,
       useExternalReference: body.useExternalReference !== false,
       useWarehouseMaterials: body.useWarehouseMaterials !== false,

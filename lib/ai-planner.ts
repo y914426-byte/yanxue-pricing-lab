@@ -61,6 +61,7 @@ export type PlannerDemandInput = {
   suggestedTitle?: string;
   audienceProfile?: string;
   planDirections?: string[];
+  customKeywords?: string[];
   useExternalReference: boolean;
   useWarehouseMaterials?: boolean;
   selectedInternalCaseIds?: string[];
@@ -369,7 +370,7 @@ export async function retrieveKnowledgeContext(
     .all<DbKnowledgeRow>();
   const all = (res.results || []).map(mapKnowledgeRow);
 
-  const queryText = `${demand.prompt} ${demand.audience} ${demand.seasonOrDate} ${demand.specialConstraints} ${(demand.planDirections || []).join(' ')}`;
+  const queryText = `${demand.prompt} ${demand.audience} ${demand.seasonOrDate} ${demand.specialConstraints} ${(demand.planDirections || []).join(' ')} ${(demand.customKeywords || []).join(' ')}`;
   const tokens = tokenize(queryText);
 
   const parkResources = all
@@ -903,9 +904,20 @@ function buildFallbackLandingPlan(
 
   const profileObj = AUDIENCE_PROFILES.find((p) => p.id === demand.audienceProfile);
   const directions = (demand.planDirections || []).filter(Boolean);
+  const customKeywords = (demand.customKeywords || []).filter(Boolean);
+  const combinedPreferenceText = `${demand.prompt} ${demand.specialConstraints} ${directions.join(' ')} ${customKeywords.join(' ')}`;
+  const isNoCompetition =
+    profileObj?.id === 'corporate_relax' ||
+    profileObj?.id === 'elderly_leisure' ||
+    /无游戏对抗|不要游戏|不玩游戏|不要对抗|无对抗|不搞对抗|舒缓休闲/.test(combinedPreferenceText);
+  const isCompetitiveTeam =
+    !isNoCompetition &&
+    (profileObj?.id === 'corporate_team' ||
+      directions.some((d) => d.includes('竞技互动') || d.includes('趣味团建')));
   const styleHintText = [
     profileObj ? `群体策略（${profileObj.label}）：${profileObj.guidance}` : '',
     directions.length > 0 ? `方案侧重方向：${directions.join('、')}` : '',
+    customKeywords.length > 0 ? `核心要求关键词：${customKeywords.join('、')}` : '',
   ]
     .filter(Boolean)
     .join('；');
@@ -913,11 +925,21 @@ function buildFallbackLandingPlan(
   schedule.push({
     timeRange: `${addMinutesToTime(start, cursor)}-${addMinutesToTime(start, cursor + part2Mins)}`,
     duration: `${part2Mins}分钟`,
-    activityName: directions.some((d) => d.includes('团建'))
-      ? '趣味团队挑战与田园协作体验'
-      : '工坊手作与食育研学实践',
+    activityName: isNoCompetition
+      ? '田园雅集茶歇与非遗轻手作体验'
+      : isCompetitiveTeam
+        ? '趣味团队挑战与田园协作体验'
+        : '工坊手作与食育研学实践',
     location: workshopPark,
-    goalAndContent: `转场至${workshopPark}开展${profileObj?.id === 'kindergarten' || profileObj?.id === 'primary_low' ? '简单易上手的手作与趣味食育体验' : directions.some((d) => d.includes('团建')) ? '高趣味性团队协作闯关与手作共创' : '手工制作与食育研学体验'}${citedNamesText}${topExternal ? `，并融入经园区本地化改造的“${topExternal.title}”通关互动环节` : ''}，形成可带走的研学成果作品。`,
+    goalAndContent: `转场至${workshopPark}开展${
+      profileObj?.id === 'kindergarten' || profileObj?.id === 'primary_low'
+        ? '简单易上手的手作与趣味食育体验'
+        : isNoCompetition
+          ? '舒缓轻松的非遗手工制作、田园茶歇品鉴与漫步打卡体验（全程不设体能竞赛与游戏对抗）'
+          : isCompetitiveTeam
+            ? '高趣味性团队协作闯关与手作共创'
+            : '手工制作与食育研学体验'
+    }${citedNamesText}${topExternal ? `，并融入经园区本地化改造的“${topExternal.title}”互动环节` : ''}，形成可带走的特色成果作品。`,
     supportNotes: '长桌分座操作，提前按库存清单领用现存物料并准备备用替换件；遇雨天可全员转入该室内空间执行。',
   });
   cursor += part2Mins;
@@ -1230,6 +1252,13 @@ export async function generateLandingStudyPlan(
 
   const profileObj = AUDIENCE_PROFILES.find((p) => p.id === demand.audienceProfile);
   const directionStr = (demand.planDirections || []).filter(Boolean).join('、');
+  const customKeywordsStr = (demand.customKeywords || []).filter(Boolean).join('、');
+  const noGameConflict =
+    profileObj?.id === 'corporate_relax' ||
+    profileObj?.id === 'elderly_leisure' ||
+    /无游戏对抗|不要游戏|不玩游戏|不要对抗|无对抗|不搞对抗|舒缓休闲/.test(
+      `${demand.prompt} ${demand.specialConstraints} ${directionStr} ${customKeywordsStr}`
+    );
 
   const systemPrompt = `你是“苏州江南农耕文化园 · 研学落地总规划师”。
 你的任务是根据用户的突发研学需求，严格结合【园区地图空间拓扑】、【园区实景设施】、【内部历史案例】、【成本与报价知识库】、【价格库明细】、【仓库现有物资】和【外部参考（如启用）】生成一份同时支持「客户展示版」与「工作人员执行+成本版」的双版本可落地方案。
@@ -1242,7 +1271,12 @@ export async function generateLandingStudyPlan(
 2. 【群体差异化与方案方向】
    - 受众群体策略：${profileObj ? `${profileObj.label}（${profileObj.guidance}）` : '请结合受众年龄段合理匹配难度与节奏'}。
    - 用户指定方案方向：${directionStr || '均衡兼顾体验感与落地效率'}。
-   - 如面向幼儿园/小学生，手工须简单安全易上手；如面向高中生/大学生或企业团建，须增强趣味性、团队协作竞技感与打卡氛围。
+   - 用户自定义导入关键词（重点响应并优先匹配落地）：${customKeywordsStr || '无额外自定义关键词'}。
+   - ${
+     noGameConflict
+       ? '【重要禁用规则】当前客户明确不适合或不接受游戏对抗！严禁安排撕名牌、体能比拼、分组PK或尴尬破冰游戏，必须以舒缓雅集、围炉茶歇/生态美食、轻松非遗手作、田园观光与拍照打卡为主。'
+       : '如面向幼儿园/小学生，手工须简单安全易上手；仅当选择“活力团建(游戏对抗)”或“趣味团建/竞技互动”时，才安排分组趣味对抗与挑战环节。'
+   }
 3. 【内外知识分离】
    - “园区实景与设施”与“园区地图分区”是物理硬约束；
    - “内部案例与经验”是经过验证的成熟动线，优先复用其中的时间分配、轮转机制与防踩坑经验；

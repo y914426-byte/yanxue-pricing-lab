@@ -42,22 +42,71 @@ export const AUDIENCE_PROFILES: AudienceProfileOption[] = [
     guidance: '亲子协作互动、出片打卡、节奏轻松、可带走实用伴手礼成果',
   },
   {
-    id: 'corporate',
-    label: '企业/机关团建',
-    guidance: '团队凝聚力与趣味对抗拓展、农家生态美食、舒缓不累的节奏',
+    id: 'corporate_relax',
+    label: '休闲团建(无对抗)',
+    guidance: '严禁游戏对抗、奔跑竞赛和尴尬破冰；以田园雅集、轻松手作、围炉茶歇/生态美食、漫步拍照打卡为主，节奏舒缓体面',
+  },
+  {
+    id: 'corporate_team',
+    label: '活力团建(游戏对抗)',
+    guidance: '团队凝聚力与趣味分组对抗拓展、协作闯关挑战、农家美食与欢乐颁奖',
+  },
+  {
+    id: 'corporate_party',
+    label: '党建/工会主题',
+    guidance: '突出红色文化/农耕劳模精神与仪式感，庄重得体、轻手作与生态用餐，避免低幼化游戏',
+  },
+  {
+    id: 'elderly_leisure',
+    label: '银发/康养休闲',
+    guidance: '慢节奏少步行、平坦无障碍路线、赏花观光、非遗轻体验与养生农家菜，严禁剧烈运动与游戏对抗',
   },
 ];
 
 export const PLAN_DIRECTION_OPTIONS: string[] = [
+  '无游戏对抗/舒缓休闲',
   '简单易上手手工',
   '趣味团建/竞技互动',
+  '围炉煮茶/雅集茶歇',
   '农耕劳动/采摘体验',
   '食育美食/田园烹饪',
   '自然科普/生态探究',
   '非遗传承/文化手作',
+  '党建红培/工会主题',
   '萌宠互动/轻松休闲',
+  '拍照出片/网红打卡',
+  '全室内/不晒不淋雨',
+  '可带走伴手礼',
   '高性价比/控成本',
 ];
+
+/**
+ * 批量解析用户输入或导入的自定义关键词（支持逗号、顿号、分号、斜杠、空格、换行）
+ */
+export function parseImportedKeywords(rawText: string): string[] {
+  if (!rawText || typeof rawText !== 'string') return [];
+  const parts = rawText
+    .split(/[,，、;；/|\r\n\s]+/)
+    .map((s) =>
+      s
+        .trim()
+        .replace(/^[#\-*•"“”'‘’()（）【】]+|[#\-*•"“”'‘’()（）【】]+$/g, '')
+        .trim()
+    )
+    .filter((s) => s.length >= 1)
+    .map((s) => s.slice(0, 24));
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of parts) {
+    const key = item.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(item);
+      if (result.length >= 30) break;
+    }
+  }
+  return result;
+}
 
 export function inferAudienceProfile(audience?: string, prompt?: string): string {
   const combined = `${audience || ''} ${prompt || ''}`;
@@ -76,8 +125,20 @@ export function inferAudienceProfile(audience?: string, prompt?: string): string
   if (/亲子|家庭/.test(combined)) {
     return 'family';
   }
+  if (/银发|老年|老人|退休|康养|长者/.test(combined)) {
+    return 'elderly_leisure';
+  }
+  if (/党建|工会|党员|支部|红培|党群/.test(combined)) {
+    return 'corporate_party';
+  }
   if (/公司|企业|单位|团建|机关|党政|职工|派出所/.test(combined)) {
-    return 'corporate';
+    if (/不玩游戏|不要游戏|不要对抗|无对抗|不搞对抗|拒绝游戏|休闲|茶歇|雅集|女职工|轻团建/.test(combined)) {
+      return 'corporate_relax';
+    }
+    if (/对抗|拓展|竞技|破冰|比拼|撕名牌|pk|竞赛/.test(combined)) {
+      return 'corporate_team';
+    }
+    return 'corporate_relax';
   }
   return '';
 }
@@ -87,6 +148,7 @@ export type DemandMatchInput = {
   audience?: string;
   specialConstraints?: string;
   suggestedTitle?: string;
+  customKeywords?: string[];
 };
 
 export type MatchedKnowledgeResult = {
@@ -282,8 +344,9 @@ function extractWeightedKeywords(input: DemandMatchInput): Map<string, number> {
     if (w > prev) weights.set(clean, w);
   };
 
-  // 1. 优先从落地要求、受众和原始需求中提取领域语义词
-  const combined = `${input.specialConstraints || ''} ${input.audience || ''} ${input.prompt || ''}`;
+  // 1. 优先从落地要求、自定义关键词、受众和原始需求中提取领域语义词
+  const customKwText = (input.customKeywords || []).filter(Boolean).join(' ');
+  const combined = `${customKwText} ${input.specialConstraints || ''} ${input.audience || ''} ${input.prompt || ''}`;
   for (const rule of DOMAIN_EXPANSIONS) {
     if (rule.trigger.test(combined)) {
       for (const kw of rule.keywords) {
@@ -292,7 +355,14 @@ function extractWeightedKeywords(input: DemandMatchInput): Map<string, number> {
     }
   }
 
-  // 2. 提取具体词组（重点加权 specialConstraints）
+  for (const kw of input.customKeywords || []) {
+    const cleanKw = kw.trim();
+    if (cleanKw.length >= 2) {
+      addTerm(cleanKw, 6);
+    }
+  }
+
+  // 2. 提取具体词组（重点加权 customKeywords 与 specialConstraints）
   const scanSegment = (raw: string | undefined, baseWeight: number) => {
     if (!raw) return;
     const chunks = raw
@@ -312,6 +382,7 @@ function extractWeightedKeywords(input: DemandMatchInput): Map<string, number> {
     }
   };
 
+  scanSegment(customKwText, 5);
   scanSegment(input.specialConstraints, 3);
   scanSegment(input.audience, 2);
   scanSegment(input.prompt, 1);

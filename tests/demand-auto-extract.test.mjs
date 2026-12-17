@@ -4,6 +4,7 @@ import {
   AUDIENCE_PROFILES,
   inferAudienceProfile,
   matchResourcesForDemand,
+  parseImportedKeywords,
   synthesizeCleanStudyPlanTitle,
 } from '../lib/demand-resource-match.ts';
 import { renderOfficialDocHtml } from '../lib/official-doc-export.ts';
@@ -188,9 +189,12 @@ assert.ok(!matchRes.recommendedMaterialNames.includes('烧烤炭炉'));
 assert.equal(inferAudienceProfile('幼儿园小班', ''), 'kindergarten');
 assert.equal(inferAudienceProfile('三年级学生', ''), 'primary_low');
 assert.equal(inferAudienceProfile('高二学生团建', ''), 'high_school');
-assert.equal(inferAudienceProfile('某公司部门团建', ''), 'corporate');
+assert.equal(inferAudienceProfile('某公司部门团建', '不玩游戏不要对抗，喝茶休闲'), 'corporate_relax');
+assert.equal(inferAudienceProfile('某公司部门团建', '需要破冰游戏分组对抗拓展'), 'corporate_team');
+assert.equal(inferAudienceProfile('党支部主题活动', '红色党建工会团建'), 'corporate_party');
+assert.equal(inferAudienceProfile('退休职工春游', '银发康养慢游'), 'elderly_leisure');
 assert.equal(inferAudienceProfile('亲子家庭', ''), 'family');
-assert.ok(AUDIENCE_PROFILES.length >= 6);
+assert.ok(AUDIENCE_PROFILES.length >= 9);
 
 // 11. 双版本导出隔离验证（客户版不泄露内部成本/毛利/物资清单；执行版完整包含）
 const samplePlan = {
@@ -836,5 +840,36 @@ assert.ok(updatedWordHtml.includes('更新后的冬季亲子研学方案'));
 assert.ok(updatedWordHtml.includes('开营仪式与分组破冰'));
 assert.ok(updatedWordHtml.includes('AB组交替体验非遗石磨与植物标本干花相框'));
 assert.ok(!updatedWordHtml.includes('旧开营'));
+
+// 19. 自定义关键词批量解析与资源推荐加权验证
+const parsedKws = parseImportedKeywords('不要游戏对抗， 围炉煮茶、适合穿正装; 围炉煮茶\n可带走伴手礼');
+assert.deepEqual(parsedKws, ['不要游戏对抗', '围炉煮茶', '适合穿正装', '可带走伴手礼']);
+
+const kwMatch = matchResourcesForDemand(
+  {
+    prompt: '部门半日团建',
+    audience: '企业团建',
+    customKeywords: ['围炉煮茶', '香包'],
+  },
+  [
+    {
+      id: 'case-tea',
+      scope: 'internal_case',
+      title: '秋季围炉煮茶雅集非遗香包体验',
+      tags: '围炉煮茶,休闲团建',
+      content: '适合不喜对抗的公司部门，品茶做香包',
+    },
+    {
+      id: 'case-pk',
+      scope: 'internal_case',
+      title: '户外撕名牌拓展竞技日',
+      tags: '对抗,拓展',
+      content: '分组竞技比拼',
+    },
+  ],
+  []
+);
+assert.equal(kwMatch.internalCases[0].id, 'case-tea');
+assert.ok(kwMatch.internalCases[0].score > kwMatch.internalCases[1].score);
 
 console.log('Passed: demand auto-extract, resource matching, audience profiles, dual-edition export & park-map route tests.');
