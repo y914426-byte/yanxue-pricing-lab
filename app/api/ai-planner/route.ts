@@ -338,6 +338,13 @@ export async function PATCH(request: Request) {
       body.mapRouteStyle === 'smooth' || body.mapRouteStyle === 'polyline'
         ? body.mapRouteStyle
         : incomingPlan?.mapRouteStyle;
+    const incomingRainyMarkers = Array.isArray(body.rainyMapRouteMarkers)
+      ? body.rainyMapRouteMarkers
+      : incomingPlan?.rainyMapRouteMarkers;
+    const incomingRainyStyle =
+      body.rainyMapRouteStyle === 'smooth' || body.rainyMapRouteStyle === 'polyline'
+        ? body.rainyMapRouteStyle
+        : incomingPlan?.rainyMapRouteStyle;
 
     const now = new Date().toISOString();
 
@@ -364,6 +371,8 @@ export async function PATCH(request: Request) {
           id: rawId,
           ...(incomingMarkers ? { mapRouteMarkers: incomingMarkers } : {}),
           ...(incomingStyle ? { mapRouteStyle: incomingStyle } : {}),
+          ...(incomingRainyMarkers ? { rainyMapRouteMarkers: incomingRainyMarkers } : {}),
+          ...(incomingRainyStyle ? { rainyMapRouteStyle: incomingRainyStyle } : {}),
         };
 
         await db
@@ -399,6 +408,8 @@ export async function PATCH(request: Request) {
       id: newId,
       ...(incomingMarkers ? { mapRouteMarkers: incomingMarkers } : {}),
       ...(incomingStyle ? { mapRouteStyle: incomingStyle } : {}),
+      ...(incomingRainyMarkers ? { rainyMapRouteMarkers: incomingRainyMarkers } : {}),
+      ...(incomingRainyStyle ? { rainyMapRouteStyle: incomingRainyStyle } : {}),
     };
 
     const demandJson = body.demand ? JSON.stringify(body.demand) : '{}';

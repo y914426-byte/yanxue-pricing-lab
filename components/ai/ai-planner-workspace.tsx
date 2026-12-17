@@ -37,6 +37,11 @@ import {
   Users,
   ClipboardList,
   Save,
+  Smartphone,
+  CalendarPlus,
+  Image as ImageIcon,
+  Sun,
+  CloudRain,
 } from 'lucide-react';
 import { compressImageToWebpDataUrl } from '@/lib/image-compress';
 import {
@@ -48,9 +53,13 @@ import {
   type PlanMapMarker,
 } from '@/lib/official-doc-export';
 import {
+  buildCalendarEventPayloadFromPlan,
   buildInitialMapMarkersFromPlan,
+  buildInitialRainyMarkersFromPlan,
+  detectCalendarDateConflicts,
   isMarkersOutOfSyncWithSchedule,
   renderAnnotatedMapToDataUrl,
+  renderPlanWechatPosterToDataUrl,
   syncScheduleFromMarkers,
   type ParkRouteTemplate,
 } from '@/lib/park-map-route';
@@ -310,9 +319,24 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [generating, setGenerating] = useState(false);
   const [currentPlan, setCurrentPlan] = useState<OfficialStudyPlan | null>(null);
   const [planVariant, setPlanVariant] = useState<PlanExportVariant>('client');
-  const [previewMode, setPreviewMode] = useState<'structured' | 'official'>('structured');
+  const [previewMode, setPreviewMode] = useState<'structured' | 'official' | 'field'>('structured');
+  const [routeLayer, setRouteLayer] = useState<'sunny' | 'rainy'>('sunny');
+  const [compactMapLabels, setCompactMapLabels] = useState(false);
   const [officialMapPreviewUrl, setOfficialMapPreviewUrl] = useState<string>('');
   const [exportingDoc, setExportingDoc] = useState(false);
+  const [generatingPoster, setGeneratingPoster] = useState(false);
+  const [posterPreviewUrl, setPosterPreviewUrl] = useState<string>('');
+  const [showScheduleModal, setShowScheduleModal] = useState(false);
+  const [scheduleDate, setScheduleDate] = useState<string>(() =>
+    new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+  );
+  const [scheduleStartTime, setScheduleStartTime] = useState<string>('09:00');
+  const [schedulePlace, setSchedulePlace] = useState<string>('');
+  const [scheduleNote, setScheduleNote] = useState<string>('');
+  const [scheduleConflicts, setScheduleConflicts] = useState<string[]>([]);
+  const [checkingScheduleConflicts, setCheckingScheduleConflicts] = useState(false);
+  const [pushingSchedule, setPushingSchedule] = useState(false);
+  const [checkedMaterials, setCheckedMaterials] = useState<Record<string, boolean>>({});
   const [routeDirty, setRouteDirty] = useState(false);
   const [savingRoute, setSavingRoute] = useState(false);
   const [routeLastSavedAt, setRouteLastSavedAt] = useState<string>('');
@@ -781,6 +805,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           : data.plan.mapRouteMarkers,
       };
       setCurrentPlan(generatedPlan);
+      setRouteLayer('sunny');
+      setCheckedMaterials({});
       setRouteDirty(false);
       savePlanToLocalDraft(generatedPlan);
       if (data.saved) {
@@ -814,23 +840,40 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     );
   }, [currentPlan, parkMap]);
 
-  // 进入 A4 公文预览时实时合成路线标注附图
+  // 进入 A4 公文预览或现场带队视图时实时合成当前图层的路线标注附图
   useEffect(() => {
     let cancelled = false;
     if (
-      previewMode !== 'official' ||
+      (previewMode !== 'official' && previewMode !== 'field') ||
       !currentPlan ||
-      !parkMap?.imageDataUrl ||
-      !currentPlan.mapRouteMarkers?.length
+      !parkMap?.imageDataUrl
     ) {
       setOfficialMapPreviewUrl('');
       return;
     }
+    const activeMarkers =
+      routeLayer === 'rainy'
+        ? currentPlan.rainyMapRouteMarkers && currentPlan.rainyMapRouteMarkers.length > 0
+          ? currentPlan.rainyMapRouteMarkers
+          : buildInitialRainyMarkersFromPlan(currentPlan, parkMap)
+        : currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
+          ? currentPlan.mapRouteMarkers
+          : buildInitialMapMarkersFromPlan(currentPlan, parkMap);
+    if (!activeMarkers.length) {
+      setOfficialMapPreviewUrl('');
+      return;
+    }
+    const activeStyle =
+      routeLayer === 'rainy'
+        ? (currentPlan.rainyMapRouteStyle ?? 'polyline')
+        : (currentPlan.mapRouteStyle ?? 'polyline');
+    const titleSuffix = routeLayer === 'rainy' ? '（雨天室内备选线）' : '';
     void renderAnnotatedMapToDataUrl(
       parkMap.imageDataUrl,
-      currentPlan.mapRouteMarkers,
-      currentPlan.docTitle,
-      currentPlan.mapRouteStyle ?? 'polyline'
+      activeMarkers,
+      `${currentPlan.docTitle}${titleSuffix}`,
+      activeStyle,
+      { compactLabels: compactMapLabels }
     )
       .then((url) => {
         if (!cancelled) setOfficialMapPreviewUrl(url);
@@ -841,21 +884,29 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     return () => {
       cancelled = true;
     };
-  }, [previewMode, currentPlan, parkMap]);
+  }, [previewMode, currentPlan, parkMap, routeLayer, compactMapLabels]);
 
   const preparePlanWithRouteMap = async (plan: OfficialStudyPlan): Promise<OfficialStudyPlan> => {
     if (!parkMap?.imageDataUrl) return plan;
-    const markers =
-      plan.mapRouteMarkers && plan.mapRouteMarkers.length > 0
+    const isRainy = routeLayer === 'rainy';
+    const markers = isRainy
+      ? plan.rainyMapRouteMarkers && plan.rainyMapRouteMarkers.length > 0
+        ? plan.rainyMapRouteMarkers
+        : buildInitialRainyMarkersFromPlan(plan, parkMap)
+      : plan.mapRouteMarkers && plan.mapRouteMarkers.length > 0
         ? plan.mapRouteMarkers
         : buildInitialMapMarkersFromPlan(plan, parkMap);
     if (!markers.length) return plan;
+    const style = isRainy
+      ? (plan.rainyMapRouteStyle ?? 'polyline')
+      : (plan.mapRouteStyle ?? 'polyline');
     try {
       const routeMapImageDataUrl = await renderAnnotatedMapToDataUrl(
         parkMap.imageDataUrl,
         markers,
-        plan.docTitle,
-        plan.mapRouteStyle ?? 'polyline'
+        `${plan.docTitle}${isRainy ? '（雨天室内备选线）' : ''}`,
+        style,
+        { compactLabels: compactMapLabels }
       );
       return { ...plan, mapRouteMarkers: markers, routeMapImageDataUrl };
     } catch {
@@ -925,6 +976,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
             plan: { ...planToSave, routeMapImageDataUrl: undefined },
             mapRouteMarkers: planToSave.mapRouteMarkers,
             mapRouteStyle: planToSave.mapRouteStyle ?? 'polyline',
+            rainyMapRouteMarkers: planToSave.rainyMapRouteMarkers,
+            rainyMapRouteStyle: planToSave.rainyMapRouteStyle,
           }),
         });
         const data = (await res.json()) as {
@@ -1145,58 +1198,226 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     [canEdit, routeTemplates]
   );
 
+  const handleGenerateWechatPoster = useCallback(async () => {
+    if (!currentPlan) return;
+    setGeneratingPoster(true);
+    try {
+      const isRainy = routeLayer === 'rainy';
+      const markers = parkMap?.imageDataUrl
+        ? isRainy
+          ? currentPlan.rainyMapRouteMarkers && currentPlan.rainyMapRouteMarkers.length > 0
+            ? currentPlan.rainyMapRouteMarkers
+            : buildInitialRainyMarkersFromPlan(currentPlan, parkMap)
+          : currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
+            ? currentPlan.mapRouteMarkers
+            : buildInitialMapMarkersFromPlan(currentPlan, parkMap)
+        : [];
+      const style = isRainy
+        ? (currentPlan.rainyMapRouteStyle ?? 'polyline')
+        : (currentPlan.mapRouteStyle ?? 'polyline');
+      const url = await renderPlanWechatPosterToDataUrl(
+        currentPlan,
+        parkMap?.imageDataUrl,
+        markers,
+        style,
+        planVariant,
+        {
+          compactLabels: compactMapLabels,
+          layerLabel: isRainy ? '🌧️ 雨天室内备选线' : undefined,
+        }
+      );
+      setPosterPreviewUrl(url);
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '生成微信长图失败',
+      });
+    } finally {
+      setGeneratingPoster(false);
+    }
+  }, [currentPlan, parkMap, routeLayer, planVariant, compactMapLabels]);
+
+  const checkConflictsForDate = useCallback(
+    async (dateStr: string, plan: OfficialStudyPlan) => {
+      setCheckingScheduleConflicts(true);
+      try {
+        const res = await fetch('/api/learning-calendar', { cache: 'no-store' });
+        const data = (await res.json()) as {
+          events?: Array<{
+            id?: string;
+            date?: string;
+            startTime?: string;
+            name?: string;
+            people?: string;
+            place?: string;
+          }>;
+        };
+        if (res.ok && Array.isArray(data.events)) {
+          setScheduleConflicts(detectCalendarDateConflicts(data.events, dateStr, plan));
+        } else {
+          setScheduleConflicts([]);
+        }
+      } catch {
+        setScheduleConflicts([]);
+      } finally {
+        setCheckingScheduleConflicts(false);
+      }
+    },
+    []
+  );
+
+  const handleOpenPushScheduleModal = useCallback(() => {
+    if (!currentPlan) return;
+    const basePayload = buildCalendarEventPayloadFromPlan(currentPlan, {
+      date: scheduleDate,
+    });
+    setScheduleStartTime(basePayload.startTime);
+    setSchedulePlace(basePayload.place);
+    setScheduleNote(basePayload.note);
+    setShowScheduleModal(true);
+    void checkConflictsForDate(scheduleDate, currentPlan);
+  }, [currentPlan, scheduleDate, checkConflictsForDate]);
+
+  const handleConfirmPushSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentPlan) return;
+    setPushingSchedule(true);
+    try {
+      const payload = buildCalendarEventPayloadFromPlan(currentPlan, {
+        date: scheduleDate,
+        startTime: scheduleStartTime,
+        place: schedulePlace,
+        note: scheduleNote,
+      });
+      const res = await fetch('/api/learning-calendar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setFeedback({ type: 'error', text: data.error || '转入排期执行日历失败' });
+        return;
+      }
+      setShowScheduleModal(false);
+      setFeedback({
+        type: 'success',
+        text: `已成功将「${currentPlan.docTitle}」转入 ${scheduleDate} 排期执行日历！可前往顶部「排期执行」查看。`,
+      });
+    } catch {
+      setFeedback({ type: 'error', text: '转入排期网络异常，请稍后重试' });
+    } finally {
+      setPushingSchedule(false);
+    }
+  };
+
+  const handleRouteLayerChange = useCallback(
+    (nextLayer: 'sunny' | 'rainy') => {
+      setRouteLayer(nextLayer);
+      if (
+        nextLayer === 'rainy' &&
+        currentPlan &&
+        parkMap?.imageDataUrl &&
+        (!currentPlan.rainyMapRouteMarkers || currentPlan.rainyMapRouteMarkers.length === 0)
+      ) {
+        const initialRainy = buildInitialRainyMarkersFromPlan(currentPlan, parkMap);
+        setCurrentPlan((prev) =>
+          prev
+            ? {
+                ...prev,
+                rainyMapRouteMarkers: initialRainy,
+                rainyMapRouteStyle: prev.rainyMapRouteStyle ?? prev.mapRouteStyle ?? 'polyline',
+              }
+            : prev
+        );
+      }
+    },
+    [currentPlan, parkMap]
+  );
+
   const renderPlanMapRouteEditor = () => {
     if (!currentPlan || !parkMap?.imageDataUrl) return null;
-    const activeMarkers =
-      currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
+    const isRainy = routeLayer === 'rainy';
+    const activeMarkers = isRainy
+      ? currentPlan.rainyMapRouteMarkers && currentPlan.rainyMapRouteMarkers.length > 0
+        ? currentPlan.rainyMapRouteMarkers
+        : buildInitialRainyMarkersFromPlan(currentPlan, parkMap)
+      : currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
         ? currentPlan.mapRouteMarkers
         : buildInitialMapMarkersFromPlan(currentPlan, parkMap);
-    const outOfSync = isMarkersOutOfSyncWithSchedule(
-      activeMarkers,
-      currentPlan.schedule || []
-    );
+    const activeStyle = isRainy
+      ? (currentPlan.rainyMapRouteStyle ?? currentPlan.mapRouteStyle ?? 'polyline')
+      : (currentPlan.mapRouteStyle ?? 'polyline');
+    const outOfSync =
+      !isRainy &&
+      isMarkersOutOfSyncWithSchedule(activeMarkers, currentPlan.schedule || []);
 
     return (
       <ParkMapRouteEditor
         mapImageDataUrl={parkMap.imageDataUrl}
         mapName={parkMap.mapName}
-        planTitle={currentPlan.docTitle}
+        planTitle={`${currentPlan.docTitle}${isRainy ? '（雨天室内备选线）' : ''}`}
         zones={parkMap.zones}
         markers={activeMarkers}
-        routeStyle={currentPlan.mapRouteStyle ?? 'polyline'}
+        routeStyle={activeStyle}
         onRouteStyleChange={(style) => {
-          setRouteDirty(true);
-          setCurrentPlan((prev) => (prev ? { ...prev, mapRouteStyle: style } : prev));
-        }}
-        onChange={(nextMarkers: PlanMapMarker[]) => {
-          setRouteDirty(true);
-          setCurrentPlan((prev) => (prev ? { ...prev, mapRouteMarkers: nextMarkers } : prev));
-        }}
-        onResetFromSchedule={() => {
           setRouteDirty(true);
           setCurrentPlan((prev) =>
             prev
-              ? {
-                  ...prev,
-                  mapRouteMarkers: buildInitialMapMarkersFromPlan(
-                    { ...prev, mapRouteMarkers: undefined },
-                    parkMap
-                  ),
-                }
+              ? isRainy
+                ? { ...prev, rainyMapRouteStyle: style }
+                : { ...prev, mapRouteStyle: style }
               : prev
           );
+        }}
+        onChange={(nextMarkers: PlanMapMarker[]) => {
+          setRouteDirty(true);
+          setCurrentPlan((prev) =>
+            prev
+              ? isRainy
+                ? { ...prev, rainyMapRouteMarkers: nextMarkers }
+                : { ...prev, mapRouteMarkers: nextMarkers }
+              : prev
+          );
+        }}
+        onResetFromSchedule={() => {
+          setRouteDirty(true);
+          setCurrentPlan((prev) => {
+            if (!prev) return prev;
+            if (isRainy) {
+              return {
+                ...prev,
+                rainyMapRouteMarkers: buildInitialRainyMarkersFromPlan(
+                  { ...prev, rainyMapRouteMarkers: undefined },
+                  parkMap
+                ),
+              };
+            }
+            return {
+              ...prev,
+              mapRouteMarkers: buildInitialMapMarkersFromPlan(
+                { ...prev, mapRouteMarkers: undefined },
+                parkMap
+              ),
+            };
+          });
         }}
         onSaveRoute={() => void handleSavePlanRoute(currentPlan, false)}
         savingRoute={savingRoute}
         routeDirty={routeDirty}
         lastSavedAt={routeLastSavedAt}
         scheduleOutOfSync={outOfSync}
-        onSyncToSchedule={handleSyncMarkersToSchedule}
+        onSyncToSchedule={isRainy ? undefined : handleSyncMarkersToSchedule}
         routeTemplates={routeTemplates}
         savingTemplate={savingTemplate}
         onSaveTemplate={handleSaveRouteTemplate}
         onDeleteTemplate={handleDeleteRouteTemplate}
         onApplyTemplateNotice={(text) => setFeedback({ type: 'success', text })}
+        routeLayer={routeLayer}
+        onRouteLayerChange={handleRouteLayerChange}
+        rainyMarkerCount={currentPlan.rainyMapRouteMarkers?.length ?? 0}
+        compactLabels={compactMapLabels}
+        onCompactLabelsChange={setCompactMapLabels}
       />
     );
   };
@@ -2794,7 +3015,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       </button>
                     </div>
 
-                    {/* 视图切换：卡片总览 vs A4 公文预览 */}
+                    {/* 视图切换：卡片总览 vs A4 公文预览 vs 现场带队视图 */}
                     <div className="inline-flex rounded-xl border border-stone-200 p-1 bg-stone-50 text-xs">
                       <button
                         type="button"
@@ -2817,6 +3038,18 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         }`}
                       >
                         A4 公文排版预览
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewMode('field')}
+                        className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg font-bold transition-colors ${
+                          previewMode === 'field'
+                            ? 'bg-emerald-700 text-white shadow-2xs'
+                            : 'text-stone-600 hover:text-stone-900'
+                        }`}
+                      >
+                        <Smartphone className="w-3.5 h-3.5" />
+                        <span>现场带队视图</span>
                       </button>
                     </div>
                   </div>
@@ -2860,6 +3093,25 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       >
                         <BookmarkPlus className="w-3.5 h-3.5" />
                         沉淀案例
+                      </button>
+                      <button
+                        type="button"
+                        disabled={generatingPoster}
+                        onClick={() => void handleGenerateWechatPoster()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-bold disabled:opacity-50"
+                        title="生成适合发微信群的竖版高清行程与路线长图"
+                      >
+                        <ImageIcon className="w-3.5 h-3.5" />
+                        <span>{generatingPoster ? '长图合成中…' : '微信长图'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleOpenPushScheduleModal}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-bold"
+                        title="将方案时间轴与物资清单一键写入排期执行日历"
+                      >
+                        <CalendarPlus className="w-3.5 h-3.5" />
+                        <span>转入排期</span>
                       </button>
                       <button
                         type="button"
@@ -2916,6 +3168,174 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         ),
                       }}
                     />
+                  </div>
+                ) : previewMode === 'field' ? (
+                  /* ==================== 现场带队只读视图（防误触，手机友好） ==================== */
+                  <div className="space-y-4">
+                    <section className="bg-white rounded-2xl border border-emerald-200 p-4 sm:p-5 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-bold mb-1">
+                            <Smartphone className="w-3 h-3" />
+                            <span>现场带队只读模式（防误触）</span>
+                          </span>
+                          <h3 className="text-base sm:text-lg font-extrabold text-stone-900">
+                            {currentPlan.docTitle}
+                          </h3>
+                          <p className="text-xs text-stone-500 mt-0.5">
+                            {currentPlan.meta.audience} · {currentPlan.meta.peopleCount}人 ·{' '}
+                            {currentPlan.meta.totalDuration}
+                          </p>
+                        </div>
+
+                        {parkMap?.imageDataUrl && (
+                          <div className="inline-flex rounded-lg border border-stone-200 bg-stone-50 p-0.5 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => handleRouteLayerChange('sunny')}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-bold ${
+                                routeLayer === 'sunny'
+                                  ? 'bg-amber-500 text-white'
+                                  : 'text-stone-600'
+                              }`}
+                            >
+                              <Sun className="w-3.5 h-3.5" />
+                              <span>晴天主线</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRouteLayerChange('rainy')}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-bold ${
+                                routeLayer === 'rainy'
+                                  ? 'bg-sky-600 text-white'
+                                  : 'text-stone-600'
+                              }`}
+                            >
+                              <CloudRain className="w-3.5 h-3.5" />
+                              <span>雨天室内线</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {officialMapPreviewUrl && (
+                        <div className="rounded-xl border border-stone-200 overflow-hidden bg-stone-50">
+                          <img
+                            src={officialMapPreviewUrl}
+                            alt="现场带队路线图"
+                            onClick={() => setLightboxImage(officialMapPreviewUrl)}
+                            className="w-full h-auto cursor-zoom-in block"
+                          />
+                          <div className="px-3 py-1.5 text-[11px] text-stone-500 bg-white border-t border-stone-100 flex items-center justify-between">
+                            <span>点击路线图可全屏放大查看细节</span>
+                            <span>{routeLayer === 'rainy' ? '当前：雨天室内线' : '当前：晴天主线'}</span>
+                          </div>
+                        </div>
+                      )}
+                    </section>
+
+                    <section className="bg-white rounded-2xl border border-stone-200 p-4 sm:p-5 space-y-3">
+                      <h4 className="text-sm font-extrabold text-stone-900 flex items-center gap-1.5">
+                        <Clock className="w-4 h-4 text-emerald-700" />
+                        <span>现场带队时间轴（按顺序推进）</span>
+                      </h4>
+                      <div className="space-y-2.5">
+                        {(currentPlan.schedule || []).map((step, idx) => (
+                          <div
+                            key={`${step.timeRange}-${idx}`}
+                            className="p-3 rounded-xl border border-stone-200 bg-stone-50/70 space-y-1 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-extrabold text-stone-900">
+                                {idx + 1}. {step.timeRange} · {step.activityName}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-[10px]">
+                                📍 {step.location}（{step.duration}）
+                              </span>
+                            </div>
+                            <p className="text-stone-600 leading-relaxed">{step.goalAndContent}</p>
+                            {step.supportNotes && (
+                              <p className="text-[11px] text-amber-800 bg-amber-50/80 px-2 py-1 rounded border border-amber-200/70">
+                                💡 带队要点：{step.supportNotes}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+
+                    {currentPlan.materials && currentPlan.materials.length > 0 && (
+                      <section className="bg-white rounded-2xl border border-stone-200 p-4 sm:p-5 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-sm font-extrabold text-stone-900 flex items-center gap-1.5">
+                            <PackageCheck className="w-4 h-4 text-emerald-700" />
+                            <span>现场物资领用与清点勾选</span>
+                          </h4>
+                          <span className="text-xs font-bold text-emerald-700">
+                            已清点{' '}
+                            {
+                              currentPlan.materials.filter(
+                                (m, idx) => checkedMaterials[`${m.name}-${idx}`]
+                              ).length
+                            }{' '}
+                            / {currentPlan.materials.length}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {currentPlan.materials.map((m, idx) => {
+                            const key = `${m.name}-${idx}`;
+                            const checked = Boolean(checkedMaterials[key]);
+                            return (
+                              <label
+                                key={key}
+                                className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs cursor-pointer transition-colors ${
+                                  checked
+                                    ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                                    : 'bg-stone-50/70 border-stone-200 text-stone-800'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) =>
+                                    setCheckedMaterials((prev) => ({
+                                      ...prev,
+                                      [key]: e.target.checked,
+                                    }))
+                                  }
+                                  className="mt-0.5 rounded border-stone-300 text-emerald-700"
+                                />
+                                <div className="min-w-0">
+                                  <div className={`font-bold ${checked ? 'line-through opacity-75' : ''}`}>
+                                    {m.name} × {m.qty}
+                                  </div>
+                                  {m.note && (
+                                    <div className="text-[11px] text-stone-500">{m.note}</div>
+                                  )}
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </section>
+                    )}
+
+                    {(currentPlan.safetyPlan?.length > 0 || (currentPlan.backupPlan?.length ?? 0) > 0) && (
+                      <section className="bg-amber-50/60 rounded-2xl border border-amber-200 p-4 space-y-2 text-xs">
+                        <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
+                          <ShieldAlert className="w-4 h-4 text-amber-700" />
+                          <span>安全防线与雨天应急提示</span>
+                        </div>
+                        <ul className="space-y-1 text-amber-950/90 list-disc pl-4">
+                          {(currentPlan.safetyPlan || []).map((s, i) => (
+                            <li key={`sf-${i}`}>{s}</li>
+                          ))}
+                          {(currentPlan.backupPlan || []).map((b, i) => (
+                            <li key={`bk-${i}`}>雨天备选：{b}</li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
                   </div>
                 ) : planVariant === 'client' ? (
                   /* ==================== 客户版卡片视图 ==================== */
@@ -4703,6 +5123,175 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
               </div>
             </form>
           </div>
+        </div>
+      )}
+
+      {/* ==================== 微信长图海报预览弹窗 ==================== */}
+      {posterPreviewUrl && (
+        <div
+          onClick={() => setPosterPreviewUrl('')}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xl bg-white rounded-2xl border border-stone-200 shadow-2xl p-4 sm:p-5 space-y-3 max-h-[92vh] flex flex-col"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h4 className="text-sm font-extrabold text-stone-900">
+                  微信高清行程长图预览（可直接发客户群）
+                </h4>
+                <p className="text-[11px] text-stone-500">
+                  已嵌入当前园区折线路线图、分段行程与对外报价亮点
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPosterPreviewUrl('')}
+                className="p-1 text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto rounded-xl border border-stone-200 bg-stone-100 p-2">
+              <img
+                src={posterPreviewUrl}
+                alt="微信行程长图预览"
+                className="w-full h-auto rounded-lg shadow-sm"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPosterPreviewUrl('')}
+                className="px-3 py-1.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-600"
+              >
+                关闭
+              </button>
+              <a
+                href={posterPreviewUrl}
+                download={`${(currentPlan?.docTitle || '研学方案').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40)}-微信长图.png`}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#183325] hover:bg-[#234935] text-white text-xs font-bold"
+              >
+                <FileDown className="w-3.5 h-3.5" />
+                <span>下载高清长图 PNG</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== 一键转入排期执行日历弹窗 ==================== */}
+      {showScheduleModal && currentPlan && (
+        <div
+          onClick={() => setShowScheduleModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xs"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleConfirmPushSchedule}
+            className="w-full max-w-lg bg-white rounded-2xl border border-stone-200 shadow-2xl p-5 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h4 className="text-sm font-extrabold text-stone-900">
+                  一键转入「排期执行日历」
+                </h4>
+                <p className="text-[11px] text-stone-500">
+                  自动带入活动时间轴、人数、地点与物资清点清单，并检测同日撞团冲突
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowScheduleModal(false)}
+                className="p-1 text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block font-bold text-stone-700 mb-1">排期日期 *</label>
+                <input
+                  type="date"
+                  required
+                  value={scheduleDate}
+                  onChange={(e) => {
+                    const nextDate = e.target.value;
+                    setScheduleDate(nextDate);
+                    if (nextDate) void checkConflictsForDate(nextDate, currentPlan);
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-stone-200"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-stone-700 mb-1">集合开始时间 *</label>
+                <input
+                  type="time"
+                  required
+                  value={scheduleStartTime}
+                  onChange={(e) => setScheduleStartTime(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-stone-200"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-bold text-stone-700 mb-1">涉及园区点位 / 路线</label>
+              <input
+                type="text"
+                value={schedulePlace}
+                onChange={(e) => setSchedulePlace(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-stone-200"
+              />
+            </div>
+
+            <div>
+              <label className="block font-bold text-stone-700 mb-1">排期备注</label>
+              <input
+                type="text"
+                value={scheduleNote}
+                onChange={(e) => setScheduleNote(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-stone-200"
+              />
+            </div>
+
+            {checkingScheduleConflicts ? (
+              <div className="p-2.5 rounded-xl bg-stone-50 text-stone-500 text-[11px]">
+                正在检测 {scheduleDate} 排期日历同日团队情况…
+              </div>
+            ) : scheduleConflicts.length > 0 ? (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-1 text-[11px] text-amber-900">
+                <div className="font-bold">⚠️ 同日多团 / 点位错峰提醒：</div>
+                {scheduleConflicts.map((msg, i) => (
+                  <div key={i}>• {msg}</div>
+                ))}
+              </div>
+            ) : (
+              <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-800">
+                ✓ {scheduleDate} 当天暂无其他冲突团期，可直接安排转入。
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-stone-100">
+              <button
+                type="button"
+                onClick={() => setShowScheduleModal(false)}
+                className="px-4 py-2 rounded-xl border border-stone-200 text-stone-600 font-semibold"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={pushingSchedule}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#183325] hover:bg-[#234935] text-white font-bold disabled:opacity-50"
+              >
+                <CalendarPlus className="w-3.5 h-3.5" />
+                <span>{pushingSchedule ? '写入排期中…' : '确认转入排期日历'}</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

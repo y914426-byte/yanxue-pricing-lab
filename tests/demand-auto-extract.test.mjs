@@ -10,11 +10,14 @@ import { renderOfficialDocHtml } from '../lib/official-doc-export.ts';
 import {
   applyRouteTemplateFull,
   applyRouteTemplateWaypointsToMarkers,
+  buildCalendarEventPayloadFromPlan,
   buildInitialMapMarkersFromPlan,
+  buildInitialRainyMarkersFromPlan,
   buildSmoothPathPoints,
   buildSvgPathD,
   clearAllWaypoints,
   clearSegmentWaypoints,
+  detectCalendarDateConflicts,
   getSegmentPoints,
   insertMarkerAfter,
   insertWaypointOnSegment,
@@ -25,6 +28,7 @@ import {
   removeMarkerCleanly,
   removeWaypointFromSegment,
   samplePolylineAtFraction,
+  sanitizeRouteMarkers,
   syncScheduleFromMarkers,
   updateWaypointPosition,
 } from '../lib/park-map-route.ts';
@@ -630,5 +634,72 @@ assert.equal(wpOnlyApplied.markers[0].waypointsToNext?.length, 1);
 assert.equal(wpOnlyApplied.markers[0].waypointsToNext?.[0].x, 42);
 assert.equal(wpOnlyApplied.markers[1].x, 36);
 assert.equal(wpOnlyApplied.markers[1].y, 62);
+
+// 15. labelPos 保留、雨天室内线自动生成与一键转入排期载荷/冲突检测
+const sanitizedWithLabelPos = sanitizeRouteMarkers([
+  { id: 's1', x: 25, y: 30, location: '北门', activityName: '集合', labelPos: 'top' },
+  { id: 's2', x: 55, y: 60, location: '工坊', activityName: '手作', labelPos: 'invalid' },
+]);
+assert.equal(sanitizedWithLabelPos[0].labelPos, 'top');
+assert.equal(sanitizedWithLabelPos[1].labelPos, undefined);
+
+const rainyMarkers = buildInitialRainyMarkersFromPlan(
+  { ...samplePlan, mapRouteMarkers: sanitizedWithLabelPos },
+  {
+    mapName: '测试园区图',
+    imageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    zones: [
+      { title: '稻田餐厅室内区', indoorOutdoor: '室内', x: 45, y: 55 },
+      { title: '阳光大草坪', indoorOutdoor: '户外', x: 60, y: 40 },
+    ],
+  }
+);
+assert.equal(rainyMarkers.length, 2);
+assert.ok(rainyMarkers[1].location.includes('稻田餐厅室内区'));
+
+const calPayload = buildCalendarEventPayloadFromPlan(samplePlan, {
+  date: '2026-12-20',
+  startTime: '09:30',
+});
+assert.equal(calPayload.date, '2026-12-20');
+assert.equal(calPayload.startTime, '09:30');
+assert.equal(calPayload.people, `${samplePlan.meta.peopleCount}人`);
+assert.ok(calPayload.materials.length > 0);
+assert.ok(calPayload.flow.includes('田间拔萝卜'));
+
+const calConflicts = detectCalendarDateConflicts(
+  [
+    {
+      date: '2026-12-20',
+      startTime: '09:00',
+      name: '一中研学团',
+      people: '80人',
+      place: '稻田餐厅小菜地',
+    },
+    {
+      date: '2026-12-21',
+      startTime: '09:00',
+      name: '次日团',
+      people: '40人',
+      place: '阳光草坪',
+    },
+  ],
+  '2026-12-20',
+  {
+    ...samplePlan,
+    schedule: [
+      {
+        timeRange: '09:30-11:00',
+        duration: '90分钟',
+        activityName: '田间拔萝卜',
+        location: '稻田餐厅小菜地',
+        goalAndContent: '拔萝卜',
+        supportNotes: '手套',
+      },
+    ],
+  }
+);
+assert.equal(calConflicts.length, 1);
+assert.ok(calConflicts[0].includes('点位「稻田餐厅小菜地」可能撞车'));
 
 console.log('Passed: demand auto-extract, resource matching, audience profiles, dual-edition export & park-map route tests.');

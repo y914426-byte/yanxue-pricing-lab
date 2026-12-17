@@ -41,7 +41,7 @@ export default function ActivityReviewsPage() {
   const fetchAccount = async () => {
     try {
       const res = await fetch('/api/account', { cache: 'no-store' });
-      const data = await res.json();
+      const data = (await res.json()) as { user?: any };
       if (res.ok && data?.user) {
         setAccount(data.user);
       }
@@ -55,12 +55,12 @@ export default function ActivityReviewsPage() {
     try {
       const filterParam = statusFilter !== 'all' ? `?status=${statusFilter}` : '';
       const res = await fetch(`/api/calendar/reviews${filterParam}`, { cache: 'no-store' });
-      const data = await res.json();
+      const data = (await res.json()) as { items?: any[] };
       setReviews(data.items || []);
 
       // 同时也获取日历事件，检测是否有昨天或已结束但尚未复盘的活动
       const calRes = await fetch('/api/learning-calendar', { cache: 'no-store' });
-      const calData = await calRes.json();
+      const calData = (await calRes.json()) as { events?: any[] };
       if (calData?.events) {
         const reviewedEventIds = new Set((data.items || []).map((r: any) => r.event_id));
         const pending = calData.events.filter((ev: any) => {

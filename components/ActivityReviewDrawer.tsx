@@ -19,7 +19,8 @@ import {
   Clock, 
   Send,
   Sparkles,
-  ClipboardCheck
+  ClipboardCheck,
+  BookmarkPlus
 } from 'lucide-react';
 import { ReviewImportModal } from '@/components/calendar/ReviewImportModal';
 
@@ -76,6 +77,7 @@ export function ActivityReviewDrawer({
   // 加载与保存
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [distilling, setDistilling] = useState(false);
   const [saveToast, setSaveToast] = useState('');
   const [importModalOpen, setImportModalOpen] = useState(false);
 
@@ -182,7 +184,7 @@ export function ActivityReviewDrawer({
           userName: currentUser.displayName || currentUser.name || currentUser.email,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(data.error || '保存失败');
       setSaveToast('✓ 活动执行复盘保存成功！');
       setTimeout(() => setSaveToast(''), 3000);
@@ -191,6 +193,51 @@ export function ActivityReviewDrawer({
       alert(err.message || '保存失败，请稍后重试');
     } finally {
       setSaving(false);
+    }
+  };
+
+  // 一键沉淀当前复盘经验至 AI 内部案例库
+  const handleDistillToKnowledge = async () => {
+    const contentParts = [
+      `活动名称：${eventTitle}`,
+      event.date ? `执行日期：${event.date}` : '',
+      event.place ? `执行场地：${event.place}` : '',
+      actualParticipants !== '' ? `实际人数：${actualParticipants}人` : '',
+      `整体评分：${overallRating} / 5 星`,
+      highlights.trim() ? `执行亮点：\n${highlights.trim()}` : '',
+      issues.trim() ? `踩坑与卡点：\n${issues.trim()}` : '',
+      optimizations.trim() ? `后续优化动作：\n${optimizations.trim()}` : '',
+    ].filter(Boolean);
+
+    if (!highlights.trim() && !issues.trim() && !optimizations.trim()) {
+      alert('请先填写亮点、卡点或优化措施中的至少一项，再沉淀至 AI 知识库');
+      return;
+    }
+
+    setDistilling(true);
+    setSaveToast('');
+    try {
+      const res = await fetch('/api/ai-knowledge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scope: 'internal_case',
+          title: `【复盘沉淀】${eventTitle}`,
+          category: '实战复盘沉淀',
+          tags: '活动复盘,实战经验,避坑指南',
+          capacity: actualParticipants !== '' ? `${actualParticipants}人` : '',
+          content: contentParts.join('\n\n'),
+          sourceName: `排期复盘（${event.date || '近期'}）`,
+        }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(data.error || '沉淀失败');
+      setSaveToast('✓ 已成功沉淀至「AI 内部案例库」，后续 AI 策划将自动学习该实战经验！');
+      setTimeout(() => setSaveToast(''), 4000);
+    } catch (err: any) {
+      alert(err.message || '沉淀失败，请确认已使用管理员或授权账号登录');
+    } finally {
+      setDistilling(false);
     }
   };
 
@@ -215,12 +262,12 @@ export function ActivityReviewDrawer({
           userName: currentUser.displayName || currentUser.name || currentUser.email,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(data.error || '评论发表失败');
       setNewComment('');
       // 重新拉取
       const detailRes = await fetch(`/api/calendar/reviews?eventId=${encodeURIComponent(event.id)}`);
-      const detailData = await detailRes.json();
+      const detailData = (await detailRes.json()) as { comments?: any[] };
       setComments(detailData.comments ?? []);
     } catch (err: any) {
       alert(err.message || '发布讨论失败');
@@ -255,14 +302,14 @@ export function ActivityReviewDrawer({
           }),
         });
         if (!res.ok) {
-          const err = await res.json();
+          const err = (await res.json()) as { error?: string };
           throw new Error(err.error || '上传照片失败');
         }
       }
       setPhotoCaption('');
       // 重新拉取照片
       const detailRes = await fetch(`/api/calendar/reviews?eventId=${encodeURIComponent(event.id)}`);
-      const detailData = await detailRes.json();
+      const detailData = (await detailRes.json()) as { photos?: any[] };
       setPhotos(detailData.photos ?? []);
       onSaved?.();
     } catch (err: any) {
@@ -291,7 +338,7 @@ export function ActivityReviewDrawer({
         }),
       });
       if (!res.ok) {
-        const err = await res.json();
+        const err = (await res.json()) as { error?: string };
         throw new Error(err.error || '删除失败');
       }
       setPhotos((prev) => prev.filter((p) => p.id !== photoId));
@@ -517,13 +564,26 @@ export function ActivityReviewDrawer({
                       </div>
                     )}
 
-                    <button
-                      onClick={handleSaveReview}
-                      disabled={saving}
-                      className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#27563c] hover:bg-[#1e4530] text-white py-3 text-xs sm:text-sm font-bold shadow-md transition disabled:opacity-50"
-                    >
-                      {saving ? '正在保存复盘档案…' : '保存活动执行复盘'}
-                    </button>
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <button
+                        type="button"
+                        onClick={handleSaveReview}
+                        disabled={saving}
+                        className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#27563c] hover:bg-[#1e4530] text-white py-3 text-xs sm:text-sm font-bold shadow-md transition disabled:opacity-50"
+                      >
+                        {saving ? '正在保存复盘档案…' : '保存活动执行复盘'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDistillToKnowledge()}
+                        disabled={distilling}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 px-4 py-3 text-xs sm:text-sm font-bold transition disabled:opacity-50"
+                        title="把本次复盘亮点、避坑点与优化SOP同步进 AI 研学知识库"
+                      >
+                        <BookmarkPlus className="w-4 h-4 text-amber-700" />
+                        <span>{distilling ? '沉淀中…' : '沉淀至 AI 知识库'}</span>
+                      </button>
+                    </div>
                   </div>
                 )}
 

@@ -49,7 +49,7 @@ export async function POST(req: NextRequest) {
       }
     } else {
       // 2. 处理直接传入的 JSON 文本
-      const body = await req.json();
+      const body = (await req.json()) as { text?: string; planParticipants?: number };
       rawText = body.text || '';
       if (typeof body.planParticipants === 'number') {
         planParticipants = body.planParticipants;

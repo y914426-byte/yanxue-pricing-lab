@@ -1,5 +1,7 @@
 import type {
   OfficialStudyPlan,
+  PlanExportVariant,
+  PlanMapLabelPosition,
   PlanMapMarker,
   PlanMapRouteStyle,
   PlanMapWaypoint,
@@ -23,11 +25,19 @@ export type ParkRouteTemplate = {
 
 export type ParkMapZoneCoord = {
   title: string;
+  indoorOutdoor?: string;
   content?: string;
   adjacentZones?: string;
   x?: number;
   y?: number;
 };
+
+function normalizeLabelPos(raw: unknown): PlanMapLabelPosition | undefined {
+  if (raw === 'left' || raw === 'right' || raw === 'top' || raw === 'bottom') {
+    return raw;
+  }
+  return undefined;
+}
 
 export type ParkMapSource = {
   mapName: string;
@@ -194,6 +204,7 @@ export function buildInitialMapMarkersFromPlan(
           activityName: String(m.activityName || ''),
           location: String(m.location || ''),
           note: m.note ? String(m.note) : '',
+          labelPos: normalizeLabelPos(m.labelPos),
           waypointsToNext: normalizeWaypoints(m.waypointsToNext, id),
         };
       })
@@ -661,10 +672,71 @@ export function sanitizeRouteMarkers(raw: unknown): PlanMapMarker[] {
       activityName: String(item.activityName || `环节 ${i + 1}`).trim().slice(0, 120),
       location: String(item.location || '园区点位').trim().slice(0, 80),
       note: item.note ? String(item.note).trim().slice(0, 200) : '',
+      labelPos: normalizeLabelPos(item.labelPos),
       waypointsToNext: normalizeWaypoints(item.waypointsToNext, id),
     });
   }
   return reindexMarkers(result);
+}
+
+/**
+ * 为「雨天室内备选线」生成初始点位：优先匹配园区室内/半室内分区，或复用现有主线点位
+ */
+export function buildInitialRainyMarkersFromPlan(
+  plan: OfficialStudyPlan,
+  parkMap: ParkMapSource | null
+): PlanMapMarker[] {
+  if (Array.isArray(plan.rainyMapRouteMarkers) && plan.rainyMapRouteMarkers.length > 0) {
+    return sanitizeRouteMarkers(plan.rainyMapRouteMarkers);
+  }
+
+  const zones = parkMap?.zones || [];
+  const indoorZones = zones.filter(
+    (z) =>
+      z.indoorOutdoor === '室内' ||
+      z.indoorOutdoor === '半室内' ||
+      /室内|工坊|大厅|教室|餐厅|展馆|雨天/.test(`${z.title} ${z.content || ''}`)
+  );
+
+  const baseMarkers =
+    plan.mapRouteMarkers && plan.mapRouteMarkers.length > 0
+      ? sanitizeRouteMarkers(plan.mapRouteMarkers)
+      : buildInitialMapMarkersFromPlan(plan, parkMap);
+
+  if (indoorZones.length === 0) {
+    return baseMarkers.map((m, idx) => ({
+      ...m,
+      id: `rainy-stop-${idx + 1}`,
+      waypointsToNext: undefined,
+    }));
+  }
+
+  return reindexMarkers(
+    baseMarkers.map((m, idx) => {
+      const matched = matchBestZone(m.location, m.activityName, indoorZones);
+      if (matched) {
+        const coords = inferZoneCoordinates(matched.zone, matched.index, indoorZones.length);
+        return {
+          ...m,
+          id: `rainy-stop-${idx + 1}`,
+          x: coords.x,
+          y: coords.y,
+          location: matched.zone.title,
+          waypointsToNext: undefined,
+        };
+      }
+      const fallbackZone = indoorZones[idx % indoorZones.length];
+      const coords = inferZoneCoordinates(fallbackZone, idx % indoorZones.length, indoorZones.length);
+      return {
+        ...m,
+        id: `rainy-stop-${idx + 1}`,
+        x: idx === 0 ? m.x : coords.x,
+        y: idx === 0 ? m.y : coords.y,
+        location: idx === 0 ? m.location : `${fallbackZone.title}（室内备选）`,
+        waypointsToNext: undefined,
+      };
+    })
+  );
 }
 
 function textOverlapScore(a: string, b: string): number {
@@ -923,7 +995,8 @@ export async function renderAnnotatedMapToDataUrl(
   mapImageDataUrl: string,
   markers: PlanMapMarker[],
   title?: string,
-  routeStyle: PlanMapRouteStyle = 'polyline'
+  routeStyle: PlanMapRouteStyle = 'polyline',
+  options?: { compactLabels?: boolean }
 ): Promise<string> {
   if (typeof document === 'undefined') {
     throw new Error('仅支持在浏览器端渲染路线标注图');
@@ -1023,26 +1096,44 @@ export async function renderAnnotatedMapToDataUrl(
     }
   }
 
-  // 2. 绘制信息标签卡片（置于点位旁，自动避让右/下边缘）
+  // 2. 绘制信息标签卡片（支持四方向自定义定位与精简标签模式，防遮挡）
+  const compactLabels = Boolean(options?.compactLabels);
   ctx.font = 'bold 14px "Microsoft YaHei", "PingFang SC", sans-serif';
-  const maxBoxW = Math.min(270, Math.round(width * 0.28));
+  const maxBoxW = Math.min(compactLabels ? 190 : 270, Math.round(width * 0.28));
   for (const { m, px, py } of pts) {
-    const line1 = `${m.order}. ${m.timeRange || ''} ${m.location || ''}`.trim();
-    const line2 = `${m.activityName || ''}${m.duration ? `（${m.duration}）` : ''}`.trim();
+    const line1 = compactLabels
+      ? `${m.order}. ${m.location || m.activityName || '点位'}`.trim()
+      : `${m.order}. ${m.timeRange || ''} ${m.location || ''}`.trim();
+    const line2 = compactLabels
+      ? ''
+      : `${m.activityName || ''}${m.duration ? `（${m.duration}）` : ''}`.trim();
 
     ctx.font = 'bold 13px "Microsoft YaHei", "PingFang SC", sans-serif';
     const t1 = truncateText(ctx, line1, maxBoxW - 18);
     const w1 = ctx.measureText(t1).width;
     ctx.font = '12px "Microsoft YaHei", "PingFang SC", sans-serif';
-    const t2 = truncateText(ctx, line2, maxBoxW - 18);
-    const w2 = ctx.measureText(t2).width;
+    const t2 = line2 ? truncateText(ctx, line2, maxBoxW - 18) : '';
+    const w2 = t2 ? ctx.measureText(t2).width : 0;
 
-    const boxW = Math.max(120, Math.min(maxBoxW, Math.max(w1, w2) + 20));
+    const boxW = Math.max(compactLabels ? 86 : 120, Math.min(maxBoxW, Math.max(w1, w2) + 20));
     const boxH = t2 ? 44 : 26;
 
-    const placeLeft = px > width * 0.64;
-    let bx = placeLeft ? px - boxW - 20 : px + 20;
+    const resolvedPos: PlanMapLabelPosition =
+      m.labelPos ?? (px > width * 0.64 ? 'left' : 'right');
+
+    let bx = px + 20;
     let by = py - boxH / 2;
+    if (resolvedPos === 'left') {
+      bx = px - boxW - 20;
+      by = py - boxH / 2;
+    } else if (resolvedPos === 'top') {
+      bx = px - boxW / 2;
+      by = py - boxH - 22;
+    } else if (resolvedPos === 'bottom') {
+      bx = px - boxW / 2;
+      by = py + 22;
+    }
+
     bx = Math.max(10, Math.min(width - boxW - 10, bx));
     by = Math.max(title ? 48 : 10, Math.min(height - boxH - 10, by));
 
@@ -1116,4 +1207,384 @@ export async function renderAnnotatedMapToDataUrl(
   const pngUrl = canvas.toDataURL('image/png');
   if (pngUrl.length <= 1_600_000) return pngUrl;
   return canvas.toDataURL('image/jpeg', 0.88);
+}
+
+function wrapTextLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const clean = (text || '').trim();
+  if (!clean) return [];
+  const lines: string[] = [];
+  let line = '';
+  for (const ch of clean) {
+    if (ch === '\n') {
+      lines.push(line);
+      line = '';
+      continue;
+    }
+    if (ctx.measureText(line + ch).width > maxWidth && line) {
+      lines.push(line);
+      line = ch;
+    } else {
+      line += ch;
+    }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+/**
+ * 浏览器端：将方案标题、园区折线路线图、时间轴与报价亮点合成为高清微信长图海报
+ */
+export async function renderPlanWechatPosterToDataUrl(
+  plan: OfficialStudyPlan,
+  mapImageDataUrl: string | null | undefined,
+  markers: PlanMapMarker[],
+  routeStyle: PlanMapRouteStyle = 'polyline',
+  variant: PlanExportVariant = 'client',
+  options?: { compactLabels?: boolean; layerLabel?: string }
+): Promise<string> {
+  if (typeof document === 'undefined') {
+    throw new Error('仅支持在浏览器端合成微信长图');
+  }
+
+  const width = 900;
+  const padX = 44;
+  const contentW = width - padX * 2;
+
+  // 若有园区底图，先合成本次调好的折线路线图
+  let mapImg: HTMLImageElement | null = null;
+  if (mapImageDataUrl && markers.length > 0) {
+    const annotatedUrl = await renderAnnotatedMapToDataUrl(
+      mapImageDataUrl,
+      markers,
+      undefined,
+      routeStyle,
+      { compactLabels: options?.compactLabels }
+    );
+    mapImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('加载路线标注图失败'));
+      el.src = annotatedUrl;
+    });
+  }
+
+  const measureCanvas = document.createElement('canvas');
+  const mctx = measureCanvas.getContext('2d');
+  if (!mctx) throw new Error('无法初始化长图画布');
+
+  mctx.font = 'bold 30px "Microsoft YaHei", "PingFang SC", sans-serif';
+  const titleLines = wrapTextLines(mctx, plan.docTitle || '研学方案行程单', contentW - 40);
+
+  const scheduleSteps = (plan.schedule || []).slice(0, 10);
+  mctx.font = '18px "Microsoft YaHei", "PingFang SC", sans-serif';
+  const stepLayouts = scheduleSteps.map((step) => {
+    const descLines = wrapTextLines(
+      mctx,
+      step.goalAndContent || '',
+      contentW - 86
+    ).slice(0, 2);
+    return { step, descLines, h: 66 + descLines.length * 24 };
+  });
+
+  const backupLines = (plan.backupPlan || []).slice(0, 2);
+  const mapDrawH = mapImg
+    ? Math.round((contentW * (mapImg.naturalHeight || mapImg.height)) / Math.max(1, mapImg.naturalWidth || mapImg.width))
+    : 0;
+
+  // 精确测算画布总高度
+  let totalH = 148; // 顶部品牌横幅
+  totalH += 44 + titleLines.length * 40 + 78; // 标题 + 元信息卡片
+  if (mapImg) {
+    totalH += 64 + mapDrawH + 28;
+  }
+  totalH += 56 + stepLayouts.reduce((s, item) => s + item.h + 12, 0) + 16;
+  if (variant === 'client' && plan.pricingEstimate) {
+    totalH += 136;
+  }
+  if (backupLines.length > 0) {
+    totalH += 72 + backupLines.length * 26;
+  }
+  totalH += 76; // 底部落款
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = totalH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('无法初始化长图画布');
+
+  // 背景底色
+  ctx.fillStyle = '#f6f5f0';
+  ctx.fillRect(0, 0, width, totalH);
+
+  // 顶部深绿品牌横幅
+  ctx.fillStyle = '#183325';
+  ctx.fillRect(0, 0, width, 128);
+  ctx.fillStyle = '#d1fae5';
+  ctx.font = 'bold 16px "Microsoft YaHei", "PingFang SC", sans-serif';
+  ctx.fillText('苏州江南农耕文化园 · 研学行程定制方案', padX, 46);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 26px "Microsoft YaHei", "PingFang SC", sans-serif';
+  ctx.fillText(
+    variant === 'staff' ? '现场执行行程与动线简图' : '专属研学行程与园区动线',
+    padX,
+    88
+  );
+
+  if (options?.layerLabel) {
+    ctx.fillStyle = '#fbbf24';
+    ctx.font = 'bold 16px "Microsoft YaHei", "PingFang SC", sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(options.layerLabel, width - padX, 46);
+    ctx.textAlign = 'left';
+  }
+
+  let y = 148;
+
+  // 标题与基本信息白色卡片
+  const headerCardH = 38 + titleLines.length * 40 + 66;
+  drawRoundedRect(ctx, padX, y, contentW, headerCardH, 16);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.strokeStyle = '#e7e5e4';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.fillStyle = '#1c1917';
+  ctx.font = 'bold 30px "Microsoft YaHei", "PingFang SC", sans-serif';
+  titleLines.forEach((line, idx) => {
+    ctx.fillText(line, padX + 24, y + 46 + idx * 40);
+  });
+
+  const metaY = y + 38 + titleLines.length * 40 + 18;
+  ctx.fillStyle = '#059669';
+  ctx.font = 'bold 18px "Microsoft YaHei", "PingFang SC", sans-serif';
+  const metaText = `👥 ${plan.meta?.audience || '亲子/学生'}（约 ${plan.meta?.peopleCount || 0} 人） · ⏱ ${plan.meta?.totalDuration || '半天'} · 📅 ${plan.meta?.seasonOrDate || '待定'}`;
+  ctx.fillText(truncateText(ctx, metaText, contentW - 48), padX + 24, metaY);
+
+  y += headerCardH + 22;
+
+  // 园区路线标注大图
+  if (mapImg) {
+    ctx.fillStyle = '#183325';
+    ctx.font = 'bold 21px "Microsoft YaHei", "PingFang SC", sans-serif';
+    ctx.fillText('🗺️ 园区研学实地动线图', padX, y + 24);
+    y += 40;
+
+    drawRoundedRect(ctx, padX, y, contentW, mapDrawH + 16, 16);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#d6d3d1';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.drawImage(mapImg, padX + 8, y + 8, contentW - 16, mapDrawH);
+    y += mapDrawH + 38;
+  }
+
+  // 分段行程时间轴
+  ctx.fillStyle = '#183325';
+  ctx.font = 'bold 21px "Microsoft YaHei", "PingFang SC", sans-serif';
+  ctx.fillText('⏰ 行程节奏与点位安排', padX, y + 22);
+  y += 40;
+
+  stepLayouts.forEach(({ step, descLines, h }, idx) => {
+    drawRoundedRect(ctx, padX, y, contentW, h, 14);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#e7e5e4';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // 序号圆徽标
+    ctx.beginPath();
+    ctx.arc(padX + 28, y + 28, 14, 0, Math.PI * 2);
+    ctx.fillStyle = '#183325';
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 15px "Arial", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(idx + 1), padX + 28, y + 29);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+
+    ctx.fillStyle = '#047857';
+    ctx.font = 'bold 17px "Microsoft YaHei", "PingFang SC", sans-serif';
+    const headStr = `${step.timeRange || ''}  ${step.activityName || ''}（${step.duration || ''}）`;
+    ctx.fillText(truncateText(ctx, headStr, contentW - 72), padX + 54, y + 30);
+
+    ctx.fillStyle = '#57534e';
+    ctx.font = '15px "Microsoft YaHei", "PingFang SC", sans-serif';
+    ctx.fillText(
+      truncateText(ctx, `📍 ${step.location || '园区点位'}`, contentW - 72),
+      padX + 54,
+      y + 52
+    );
+
+    ctx.fillStyle = '#44403c';
+    ctx.font = '17px "Microsoft YaHei", "PingFang SC", sans-serif';
+    descLines.forEach((dl, di) => {
+      ctx.fillText(dl, padX + 54, y + 76 + di * 24);
+    });
+
+    y += h + 12;
+  });
+
+  y += 10;
+
+  // 客户版参考报价卡片
+  if (variant === 'client' && plan.pricingEstimate) {
+    drawRoundedRect(ctx, padX, y, contentW, 114, 16);
+    ctx.fillStyle = '#ecfdf5';
+    ctx.fill();
+    ctx.strokeStyle = '#a7f3d0';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = '#065f46';
+    ctx.font = 'bold 20px "Microsoft YaHei", "PingFang SC", sans-serif';
+    ctx.fillText(
+      `💰 参考报价：人均 ¥${plan.pricingEstimate.suggestedPricePerPerson} /人 · 团队总价约 ¥${plan.pricingEstimate.suggestedTotalPrice}`,
+      padX + 24,
+      y + 42
+    );
+
+    ctx.fillStyle = '#047857';
+    ctx.font = '16px "Microsoft YaHei", "PingFang SC", sans-serif';
+    ctx.fillText(
+      truncateText(
+        ctx,
+        `费用包含：${plan.pricingEstimate.clientPriceIncludes || '研学课程、导师带队、体验物料与场地保障'}`,
+        contentW - 48
+      ),
+      padX + 24,
+      y + 78
+    );
+
+    y += 134;
+  }
+
+  // 雨天/安全保障提醒
+  if (backupLines.length > 0) {
+    const bh = 48 + backupLines.length * 26;
+    drawRoundedRect(ctx, padX, y, contentW, bh, 14);
+    ctx.fillStyle = '#fffbeb';
+    ctx.fill();
+    ctx.strokeStyle = '#fde68a';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = '#92400e';
+    ctx.font = 'bold 17px "Microsoft YaHei", "PingFang SC", sans-serif';
+    ctx.fillText('☔ 保障与雨天备选说明', padX + 20, y + 32);
+
+    ctx.font = '15px "Microsoft YaHei", "PingFang SC", sans-serif';
+    backupLines.forEach((line, idx) => {
+      ctx.fillText(truncateText(ctx, `• ${line}`, contentW - 40), padX + 20, y + 58 + idx * 26);
+    });
+    y += bh + 20;
+  }
+
+  ctx.fillStyle = '#78716c';
+  ctx.font = '15px "Microsoft YaHei", "PingFang SC", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('苏州江南农耕文化园 · 研学运营中心定制生成', width / 2, y + 34);
+
+  const pngUrl = canvas.toDataURL('image/png');
+  if (pngUrl.length <= 2_400_000) return pngUrl;
+  return canvas.toDataURL('image/jpeg', 0.88);
+}
+
+/**
+ * 将 AI 研学方案转换为「排期执行日历」接口写入所需的载荷
+ */
+export function buildCalendarEventPayloadFromPlan(
+  plan: OfficialStudyPlan,
+  options: {
+    date: string;
+    startTime?: string;
+    place?: string;
+    note?: string;
+  }
+) {
+  const steps = Array.isArray(plan.schedule) ? plan.schedule : [];
+  const firstStepTime = steps[0]?.timeRange?.match(/(\d{1,2}:\d{2})/)?.[1];
+  const startTime = (options.startTime || firstStepTime || '09:00').trim();
+
+  const flowLines = steps.map(
+    (s, idx) =>
+      `${idx + 1}. ${s.timeRange || ''}【${s.location || '园区'}】${s.activityName || ''}（${s.duration || ''}）`
+  );
+
+  const materials = (plan.materials || []).map((m) => ({
+    name: m.name,
+    quantity: m.qty,
+    note: m.note,
+    checked: false,
+  }));
+
+  const uniquePlaces = Array.from(
+    new Set(steps.map((s) => (s.location || '').trim()).filter(Boolean))
+  );
+
+  const precautions = [
+    ...(plan.safetyPlan || []),
+    ...(plan.backupPlan || []).map((b) => `备选方案：${b}`),
+  ]
+    .slice(0, 8)
+    .join('\n');
+
+  return {
+    date: options.date.slice(0, 10),
+    startTime,
+    duration: plan.meta?.totalDuration || '3.5小时',
+    name: (plan.docTitle || 'AI 研学方案').slice(0, 120),
+    audience: plan.meta?.audience || '亲子/学生团体',
+    people: `${plan.meta?.peopleCount || 40}人`,
+    place: options.place?.trim() || uniquePlaces.slice(0, 4).join(' → ') || plan.meta?.parkLocation || '江南农耕文化园',
+    status: '待定',
+    flow: flowLines.join('\n'),
+    materials,
+    note:
+      options.note?.trim() ||
+      `由 AI 研学策划转入${plan.id ? `（方案ID：${plan.id}）` : ''}`,
+    precautions,
+  };
+}
+
+/**
+ * 检测目标日期在排期日历中是否已有其他研学团，返回撞团与负荷预警提示
+ */
+export function detectCalendarDateConflicts(
+  existingEvents: Array<{
+    id?: string;
+    date?: string;
+    startTime?: string;
+    name?: string;
+    people?: string;
+    place?: string;
+  }>,
+  date: string,
+  plan: OfficialStudyPlan
+): string[] {
+  const targetDate = date.slice(0, 10);
+  const sameDay = (existingEvents || []).filter(
+    (ev) => (ev.date || '').slice(0, 10) === targetDate
+  );
+  if (sameDay.length === 0) return [];
+
+  const planLocations = new Set(
+    (plan.schedule || []).map((s) => (s.location || '').trim()).filter(Boolean)
+  );
+
+  return sameDay.map((ev) => {
+    const overlapLoc = [...planLocations].find(
+      (loc) => ev.place && (ev.place.includes(loc) || loc.includes(ev.place))
+    );
+    return `同日已有排期：${ev.startTime || '09:00'}「${ev.name || '未命名活动'}」（${ev.people || '人数未知'} · ${ev.place || '园区'}）${overlapLoc ? ` — 点位「${overlapLoc}」可能撞车，请注意错峰` : ''}`;
+  });
 }

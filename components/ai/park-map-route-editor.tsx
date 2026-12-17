@@ -26,8 +26,17 @@ import {
   Minus,
   RefreshCw,
   BookmarkPlus,
+  ZoomIn,
+  ZoomOut,
+  Sun,
+  CloudRain,
+  Tag,
 } from 'lucide-react';
-import type { PlanMapMarker, PlanMapRouteStyle } from '@/lib/official-doc-export';
+import type {
+  PlanMapLabelPosition,
+  PlanMapMarker,
+  PlanMapRouteStyle,
+} from '@/lib/official-doc-export';
 import {
   applyRouteTemplateFull,
   applyRouteTemplateWaypointsToMarkers,
@@ -70,6 +79,11 @@ type ParkMapRouteEditorProps = {
   onSaveTemplate?: (input: { name: string; description: string }) => Promise<boolean> | boolean;
   onDeleteTemplate?: (id: string) => Promise<void> | void;
   onApplyTemplateNotice?: (text: string) => void;
+  routeLayer?: 'sunny' | 'rainy';
+  onRouteLayerChange?: (layer: 'sunny' | 'rainy') => void;
+  rainyMarkerCount?: number;
+  compactLabels?: boolean;
+  onCompactLabelsChange?: (compact: boolean) => void;
 };
 
 type SelectedWaypoint = {
@@ -128,6 +142,11 @@ export function ParkMapRouteEditor({
   onSaveTemplate,
   onDeleteTemplate,
   onApplyTemplateNotice,
+  routeLayer = 'sunny',
+  onRouteLayerChange,
+  rainyMarkerCount = 0,
+  compactLabels,
+  onCompactLabelsChange,
 }: ParkMapRouteEditorProps) {
   const datalistId = useId();
   const inlineContainerRef = useRef<HTMLDivElement | null>(null);
@@ -141,10 +160,17 @@ export function ParkMapRouteEditor({
   const [addMode, setAddMode] = useState(false);
   const [editWaypoints, setEditWaypoints] = useState(true);
   const [expanded, setExpanded] = useState(false);
+  const [modalZoom, setModalZoom] = useState<number>(1);
+  const [localCompactLabels, setLocalCompactLabels] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
   const [templateName, setTemplateName] = useState('');
   const [templateDesc, setTemplateDesc] = useState('');
   const [downloading, setDownloading] = useState(false);
+  const activeCompactLabels = compactLabels ?? localCompactLabels;
+  const setActiveCompactLabels = (next: boolean) => {
+    setLocalCompactLabels(next);
+    onCompactLabelsChange?.(next);
+  };
   const [imgRatio, setImgRatio] = useState<number>(1.4);
   const [localRouteStyle, setLocalRouteStyle] = useState<PlanMapRouteStyle>(
     routeStyle ?? 'polyline'
@@ -554,7 +580,8 @@ export function ParkMapRouteEditor({
         mapImageDataUrl,
         markers,
         planTitle,
-        activeRouteStyle
+        activeRouteStyle,
+        { compactLabels: activeCompactLabels }
       );
       const link = document.createElement('a');
       const safeName = (planTitle || mapName || '园区研学路线图')
@@ -572,6 +599,45 @@ export function ParkMapRouteEditor({
 
   const renderToolbar = (isModal: boolean) => (
     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+      {onRouteLayerChange && (
+        <div
+          className="inline-flex rounded-lg border border-stone-200 bg-stone-50 p-0.5"
+          role="group"
+          aria-label="晴雨路线切换"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedWaypoint(null);
+              onRouteLayerChange('sunny');
+            }}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold transition-colors ${
+              routeLayer === 'sunny'
+                ? 'bg-amber-500 text-white shadow-xs'
+                : 'text-stone-600 hover:text-stone-900'
+            }`}
+          >
+            <Sun className="w-3 h-3" />
+            <span>晴天主线</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedWaypoint(null);
+              onRouteLayerChange('rainy');
+            }}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold transition-colors ${
+              routeLayer === 'rainy'
+                ? 'bg-sky-600 text-white shadow-xs'
+                : 'text-stone-600 hover:text-stone-900'
+            }`}
+          >
+            <CloudRain className="w-3 h-3" />
+            <span>雨天室内线{rainyMarkerCount > 0 ? `(${rainyMarkerCount})` : ''}</span>
+          </button>
+        </div>
+      )}
+
       <button
         type="button"
         onClick={() => setAddMode((v) => !v)}
@@ -695,6 +761,53 @@ export function ParkMapRouteEditor({
         <span>{showLabels ? '隐藏标签' : '显示标签'}</span>
       </button>
 
+      {showLabels && (
+        <button
+          type="button"
+          onClick={() => setActiveCompactLabels(!activeCompactLabels)}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-semibold transition-colors ${
+            activeCompactLabels
+              ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+              : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
+          }`}
+          title="精简标签仅显示序号和地点名，减少密集点位重叠"
+        >
+          <Tag className="w-3.5 h-3.5" />
+          <span>{activeCompactLabels ? '精简标签:开' : '精简标签'}</span>
+        </button>
+      )}
+
+      {isModal && (
+        <div className="inline-flex items-center rounded-lg border border-stone-200 bg-stone-50 p-0.5">
+          <button
+            type="button"
+            disabled={modalZoom <= 1}
+            onClick={() => setModalZoom((z) => Math.max(1, Number((z - 0.25).toFixed(2))))}
+            className="p-1 rounded hover:bg-white text-stone-700 disabled:opacity-35"
+            title="缩小画布"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setModalZoom(1)}
+            className="px-1.5 font-mono text-[10px] font-bold text-stone-700 hover:text-[#183325]"
+            title="复位到 100%"
+          >
+            {Math.round(modalZoom * 100)}%
+          </button>
+          <button
+            type="button"
+            disabled={modalZoom >= 3}
+            onClick={() => setModalZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
+            className="p-1 rounded hover:bg-white text-stone-700 disabled:opacity-35"
+            title="放大局部画布，方便沿着窄路画折线"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       <button
         type="button"
         onClick={handleReset}
@@ -806,9 +919,16 @@ export function ParkMapRouteEditor({
       onPointerMove={handleContainerPointerMove}
       onPointerUp={handleContainerPointerUp}
       onPointerCancel={handleContainerPointerUp}
-      className={`relative w-full overflow-hidden rounded-xl border border-stone-200 bg-stone-100 select-none touch-none ${
-        addMode ? 'cursor-crosshair ring-2 ring-amber-400' : ''
-      } ${isModal ? 'max-h-[68vh]' : ''}`}
+      style={
+        isModal && modalZoom > 1
+          ? { width: `${Math.round(modalZoom * 100)}%` }
+          : undefined
+      }
+      className={`relative overflow-hidden rounded-xl border border-stone-200 bg-stone-100 select-none touch-none ${
+        isModal && modalZoom > 1 ? '' : 'w-full'
+      } ${addMode ? 'cursor-crosshair ring-2 ring-amber-400' : ''} ${
+        isModal && modalZoom <= 1 ? 'max-h-[68vh]' : ''
+      }`}
     >
       <img
         src={mapImageDataUrl}
@@ -821,7 +941,7 @@ export function ParkMapRouteEditor({
           }
         }}
         className={`w-full h-auto block pointer-events-none ${
-          isModal ? 'max-h-[68vh] object-contain mx-auto' : ''
+          isModal && modalZoom <= 1 ? 'max-h-[68vh] object-contain mx-auto' : ''
         }`}
       />
 
@@ -1019,7 +1139,16 @@ export function ParkMapRouteEditor({
       {/* 可拖拽主点位标与悬浮信息标签 */}
       {markers.map((m) => {
         const selected = selectedId === m.id;
-        const flipLeft = m.x > 64;
+        const resolvedPos: PlanMapLabelPosition =
+          m.labelPos ?? (m.x > 64 ? 'left' : 'right');
+        const labelPosClass =
+          resolvedPos === 'left'
+            ? 'top-1/2 -translate-y-1/2 right-8'
+            : resolvedPos === 'top'
+              ? 'left-1/2 -translate-x-1/2 bottom-8'
+              : resolvedPos === 'bottom'
+                ? 'left-1/2 -translate-x-1/2 top-8'
+                : 'top-1/2 -translate-y-1/2 left-8';
         return (
           <div
             key={m.id}
@@ -1066,19 +1195,27 @@ export function ParkMapRouteEditor({
                   setSelectedWaypoint(null);
                   setSelectedId(m.id);
                 }}
-                className={`absolute top-1/2 -translate-y-1/2 px-2 py-1 rounded-lg border shadow-sm text-[10px] leading-tight whitespace-nowrap max-w-[190px] cursor-pointer transition-colors ${
-                  flipLeft ? 'right-8' : 'left-8'
-                } ${
+                className={`absolute px-2 py-1 rounded-lg border shadow-sm text-[10px] leading-tight whitespace-nowrap cursor-pointer transition-colors ${
+                  activeCompactLabels ? 'max-w-[140px]' : 'max-w-[190px]'
+                } ${labelPosClass} ${
                   selected
                     ? 'bg-amber-50/95 border-amber-400 text-amber-950'
                     : 'bg-white/92 border-[#183325]/40 text-stone-800 hover:border-[#183325]'
                 }`}
               >
-                <div className="font-bold truncate">
-                  {m.timeRange ? `${m.timeRange} ` : ''}
-                  {m.location}
-                </div>
-                <div className="text-[9.5px] text-stone-600 truncate">{m.activityName}</div>
+                {activeCompactLabels ? (
+                  <div className="font-bold truncate">
+                    {m.order}. {m.location || m.activityName}
+                  </div>
+                ) : (
+                  <>
+                    <div className="font-bold truncate">
+                      {m.timeRange ? `${m.timeRange} ` : ''}
+                      {m.location}
+                    </div>
+                    <div className="text-[9.5px] text-stone-600 truncate">{m.activityName}</div>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -1353,6 +1490,39 @@ export function ParkMapRouteEditor({
                       </button>
                     </div>
                   </div>
+                  {selected && (
+                    <div className="mt-1.5 pt-1.5 border-t border-amber-200/70 flex flex-wrap items-center gap-1.5 text-[10px] text-stone-600">
+                      <span className="font-semibold">标签防遮挡方位：</span>
+                      {(
+                        [
+                          { val: undefined, label: '自动' },
+                          { val: 'right', label: '右侧' },
+                          { val: 'left', label: '左侧' },
+                          { val: 'top', label: '上方' },
+                          { val: 'bottom', label: '下方' },
+                        ] as { val: PlanMapLabelPosition | undefined; label: string }[]
+                      ).map((opt) => {
+                        const activePos = m.labelPos === opt.val;
+                        return (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              updateMarkerField(m.id, { labelPos: opt.val });
+                            }}
+                            className={`px-2 py-0.5 rounded border font-semibold transition-colors ${
+                              activePos
+                                ? 'bg-amber-600 text-white border-amber-600'
+                                : 'bg-white text-stone-600 border-stone-200 hover:border-amber-400'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 {/* 相邻点位之间的路段折线控制条 */}

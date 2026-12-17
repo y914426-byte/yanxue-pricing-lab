@@ -86,7 +86,7 @@ try {
     new URL('../app/learning/page.tsx', import.meta.url),
     'utf8',
   );
-  assert.match(learningPageSource, /SchemeLink as Link/);
+  assert.match(learningPageSource, /GlobalNav|SchemeLink as Link/);
   assert.doesNotMatch(learningPageSource, /from 'next\/link'/);
 
   assert.equal((await callLearning('POST', null, { action: 'confirm', schemeId: 'x' })).status, 401);

@@ -64,6 +64,8 @@ export type PlanMapWaypoint = {
 
 export type PlanMapRouteStyle = 'polyline' | 'smooth';
 
+export type PlanMapLabelPosition = 'right' | 'left' | 'top' | 'bottom';
+
 export type PlanMapMarker = {
   id: string;
   order: number;
@@ -74,6 +76,8 @@ export type PlanMapMarker = {
   activityName: string;
   location: string;
   note?: string;
+  /** 标签相对圆点的方位（用于避免遮挡相邻点位或底图道路） */
+  labelPos?: PlanMapLabelPosition;
   /** 从当前点位到下一顺序点位之间的折线中间拐点（百分比坐标 0-100） */
   waypointsToNext?: PlanMapWaypoint[];
 };
@@ -98,6 +102,8 @@ export type OfficialStudyPlan = {
   pricingEstimate?: PlanPricingEstimate;
   mapRouteMarkers?: PlanMapMarker[];
   mapRouteStyle?: PlanMapRouteStyle;
+  rainyMapRouteMarkers?: PlanMapMarker[];
+  rainyMapRouteStyle?: PlanMapRouteStyle;
   routeMapImageDataUrl?: string;
   landingChecks: string[];
   knowledgeSources: PlanKnowledgeSource[];
