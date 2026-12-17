@@ -50,7 +50,10 @@ import type {
   KnowledgeScope,
   PlannerDemandInput,
 } from '@/lib/ai-planner';
-import { parseKnowledgeDocFile } from '@/lib/knowledge-doc-parser';
+import {
+  parseKnowledgeDocFile,
+  renderPdfFirstPageToWebpDataUrl,
+} from '@/lib/knowledge-doc-parser';
 import {
   extractDemandFieldsFromText,
   type ExtractedDemandFields,
@@ -240,6 +243,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     zones: [],
   });
   const [mapRecognizing, setMapRecognizing] = useState(false);
+  const [mapLoadingFile, setMapLoadingFile] = useState(false);
+  const [mapPdfTextHint, setMapPdfTextHint] = useState('');
   const [mapSaving, setMapSaving] = useState(false);
   const [mapNotice, setMapNotice] = useState<{ type: 'info' | 'warn' | 'error'; text: string } | null>(null);
 
@@ -1122,6 +1127,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
   const openParkMapModal = () => {
     setMapNotice(null);
+    setMapPdfTextHint('');
     if (parkMap) {
       setMapDraft({
         ...parkMap,
@@ -1144,11 +1150,32 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     e.target.value = '';
     if (!file) return;
     setMapNotice(null);
+    setMapLoadingFile(true);
     try {
-      let dataUrl = await compressImageToWebpDataUrl(file, 1400, 0.85);
-      if (dataUrl.length > 1_100_000) {
-        dataUrl = await compressImageToWebpDataUrl(file, 1080, 0.76);
+      const isPdf =
+        file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+      let dataUrl = '';
+      let pdfHint = '';
+      let extraMsg = '';
+
+      if (isPdf) {
+        const rendered = await renderPdfFirstPageToWebpDataUrl(file, 1400);
+        dataUrl = rendered.imageDataUrl;
+        pdfHint = rendered.pdfTextHint;
+        extraMsg =
+          rendered.pageCount > 1
+            ? `（PDF 共 ${rendered.pageCount} 页，已自动渲染第 1 页${pdfHint ? '并提取矢量文字标注' : ''}）`
+            : pdfHint
+            ? '（已渲染 PDF 并提取矢量文字标注，识别更准确）'
+            : '（已渲染 PDF 平面图）';
+      } else {
+        dataUrl = await compressImageToWebpDataUrl(file, 1400, 0.85);
+        if (dataUrl.length > 1_100_000) {
+          dataUrl = await compressImageToWebpDataUrl(file, 1080, 0.76);
+        }
       }
+
+      setMapPdfTextHint(pdfHint);
       setMapDraft((prev) => ({
         ...prev,
         mapName: file.name.replace(/\.[^.]+$/, '') || prev.mapName,
@@ -1156,19 +1183,21 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       }));
       setMapNotice({
         type: 'info',
-        text: '园区地图已压缩加载完成，点击下方「AI 识别功能分区」即可自动提取分区与空间动线。',
+        text: `园区地图已加载完成${extraMsg}，点击下方「AI 识别功能分区」即可自动提取分区与空间动线。`,
       });
     } catch (err) {
       setMapNotice({
         type: 'error',
-        text: err instanceof Error ? err.message : '读取园区地图图片失败',
+        text: err instanceof Error ? err.message : '读取园区地图文件失败',
       });
+    } finally {
+      setMapLoadingFile(false);
     }
   };
 
   const handleRecognizeParkMap = async () => {
     if (!mapDraft.imageDataUrl) {
-      setMapNotice({ type: 'error', text: '请先上传一张园区平面图/导览图' });
+      setMapNotice({ type: 'error', text: '请先上传一张园区平面图（图片或 PDF）' });
       return;
     }
     setMapRecognizing(true);
@@ -1181,6 +1210,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           action: 'recognize',
           mapName: mapDraft.mapName,
           imageDataUrl: mapDraft.imageDataUrl,
+          pdfTextHint: mapPdfTextHint || undefined,
         }),
       });
       const data = (await res.json()) as {
@@ -3504,27 +3534,35 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       <img
                         src={mapDraft.imageDataUrl}
                         alt={mapDraft.mapName}
-                        className="w-full max-h-52 object-contain rounded-lg bg-white border border-stone-200"
+                        onClick={() => setLightboxImage(mapDraft.imageDataUrl)}
+                        title="点击放大查看地图细节"
+                        className="w-full max-h-52 object-contain rounded-lg bg-white border border-stone-200 cursor-zoom-in"
                       />
                     ) : (
                       <div className="py-10 text-stone-400">
                         <MapIcon className="w-8 h-8 mx-auto mb-1.5 text-emerald-600/60" />
                         <p className="font-semibold">尚未上传园区平面图</p>
+                        <p className="text-[10px] mt-1">支持 JPG / PNG / WebP 图片及 PDF 导览图</p>
                       </div>
                     )}
                     <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                       <label className="px-3 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-100 font-bold text-stone-700 cursor-pointer">
-                        {mapDraft.imageDataUrl ? '更换平面图' : '选择地图图片'}
+                        {mapLoadingFile
+                          ? '正在解析地图…'
+                          : mapDraft.imageDataUrl
+                          ? '更换地图 (图/PDF)'
+                          : '选择地图图片 / PDF'}
                         <input
                           type="file"
-                          accept="image/*"
+                          accept="image/*,.pdf,application/pdf"
+                          disabled={mapLoadingFile}
                           onChange={(e) => void handleSelectParkMapFile(e)}
                           className="hidden"
                         />
                       </label>
                       <button
                         type="button"
-                        disabled={mapRecognizing || !mapDraft.imageDataUrl}
+                        disabled={mapRecognizing || mapLoadingFile || !mapDraft.imageDataUrl}
                         onClick={() => void handleRecognizeParkMap()}
                         className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold disabled:opacity-50 inline-flex items-center gap-1"
                       >
@@ -3598,45 +3636,62 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
               {/* 已识别的功能分区清单 */}
               <div className="space-y-2.5 pt-2 border-t border-stone-100">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h4 className="font-extrabold text-stone-900">
                     识别出的功能分区 ({mapDraft.zones.length})
                     <span className="font-normal text-stone-400 ml-2">
-                      勾选后保存将自动同步至「园区实景与设施库」
+                      可直接修改名称、属性、相邻关系与说明，勾选后保存同步至「园区实景与设施库」
                     </span>
                   </h4>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setMapDraft((prev) => ({
-                        ...prev,
-                        zones: [
-                          ...prev.zones,
-                          {
-                            title: `新功能分区 ${prev.zones.length + 1}`,
-                            category: '园区功能分区',
-                            indoorOutdoor: '户外',
-                            capacity: '60 人',
-                            durationHint: '45-60 分钟',
-                            seasonHint: '全年可用',
-                            adjacentZones: '',
-                            tags: '研学点位',
-                            content: '',
-                            selected: true,
-                          },
-                        ],
-                      }))
-                    }
-                    className="px-2.5 py-1 rounded-lg border border-stone-200 hover:bg-stone-50 font-bold text-stone-700 inline-flex items-center gap-1"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>手动添加分区</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {mapDraft.zones.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allSelected = mapDraft.zones.every((z) => z.selected !== false);
+                          setMapDraft((prev) => ({
+                            ...prev,
+                            zones: prev.zones.map((z) => ({ ...z, selected: !allSelected })),
+                          }));
+                        }}
+                        className="px-2.5 py-1 rounded-lg border border-stone-200 hover:bg-stone-50 font-semibold text-stone-600"
+                      >
+                        {mapDraft.zones.every((z) => z.selected !== false) ? '取消全选' : '全部勾选'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMapDraft((prev) => ({
+                          ...prev,
+                          zones: [
+                            ...prev.zones,
+                            {
+                              title: `新功能分区 ${prev.zones.length + 1}`,
+                              category: '园区功能分区',
+                              indoorOutdoor: '户外',
+                              capacity: '60 人',
+                              durationHint: '45-60 分钟',
+                              seasonHint: '全年可用',
+                              adjacentZones: '',
+                              tags: '研学点位',
+                              content: '',
+                              selected: true,
+                            },
+                          ],
+                        }))
+                      }
+                      className="px-2.5 py-1 rounded-lg border border-stone-200 hover:bg-stone-50 font-bold text-stone-700 inline-flex items-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>手动添加分区</span>
+                    </button>
+                  </div>
                 </div>
 
                 {mapDraft.zones.length === 0 ? (
                   <div className="p-6 rounded-xl border border-dashed border-stone-300 text-center text-stone-400">
-                    上传地图后点击「AI 识别功能分区」，或点击右上角「手动添加分区」。
+                    上传图片或 PDF 地图后点击「AI 识别功能分区」，或点击右上角「手动添加分区」。
                   </div>
                 ) : (
                   <div className="space-y-2.5">
@@ -3656,7 +3711,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                                 ),
                               }))
                             }
-                            className={`w-5 h-5 rounded flex items-center justify-center border ${
+                            className={`w-5 h-5 rounded flex items-center justify-center border shrink-0 ${
                               z.selected !== false
                                 ? 'bg-emerald-700 border-emerald-700 text-white'
                                 : 'bg-white border-stone-300 text-transparent'
@@ -3665,6 +3720,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                           >
                             <Check className="w-3.5 h-3.5" />
                           </button>
+                          <span className="text-[10px] font-mono font-bold text-stone-400">
+                            #{idx + 1}
+                          </span>
                           <input
                             type="text"
                             value={z.title}
@@ -3714,22 +3772,70 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                             placeholder="承载人数"
                             className="w-28 px-2.5 py-1 rounded-lg border border-stone-200 bg-white"
                           />
-                          <button
-                            type="button"
-                            onClick={() =>
+                          <input
+                            type="text"
+                            value={z.category}
+                            onChange={(e) =>
                               setMapDraft((prev) => ({
                                 ...prev,
-                                zones: prev.zones.filter((_, i) => i !== idx),
+                                zones: prev.zones.map((item, i) =>
+                                  i === idx ? { ...item, category: e.target.value } : item
+                                ),
                               }))
                             }
-                            className="p-1 text-stone-400 hover:text-red-600"
-                            title="移除该分区"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                            placeholder="分区分类"
+                            className="w-28 px-2.5 py-1 rounded-lg border border-stone-200 bg-white"
+                          />
+                          <div className="flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() =>
+                                setMapDraft((prev) => {
+                                  if (idx === 0) return prev;
+                                  const next = [...prev.zones];
+                                  [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                  return { ...prev, zones: next };
+                                })
+                              }
+                              className="p-1 text-stone-400 hover:text-stone-700 disabled:opacity-30"
+                              title="上移顺序"
+                            >
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === mapDraft.zones.length - 1}
+                              onClick={() =>
+                                setMapDraft((prev) => {
+                                  if (idx >= prev.zones.length - 1) return prev;
+                                  const next = [...prev.zones];
+                                  [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                                  return { ...prev, zones: next };
+                                })
+                              }
+                              className="p-1 text-stone-400 hover:text-stone-700 disabled:opacity-30"
+                              title="下移顺序"
+                            >
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setMapDraft((prev) => ({
+                                  ...prev,
+                                  zones: prev.zones.filter((_, i) => i !== idx),
+                                }))
+                              }
+                              className="p-1 text-stone-400 hover:text-red-600"
+                              title="移除该分区"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                           <input
                             type="text"
                             value={z.adjacentZones}
@@ -3741,24 +3847,53 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                                 ),
                               }))
                             }
-                            placeholder="相邻分区（如：紧邻稻田餐厅、小森林营地）"
+                            placeholder="相邻分区（如：紧邻稻田餐厅）"
                             className="px-2.5 py-1 rounded-lg border border-stone-200 bg-white"
                           />
                           <input
                             type="text"
-                            value={z.content}
+                            value={z.durationHint}
                             onChange={(e) =>
                               setMapDraft((prev) => ({
                                 ...prev,
                                 zones: prev.zones.map((item, i) =>
-                                  i === idx ? { ...item, content: e.target.value } : item
+                                  i === idx ? { ...item, durationHint: e.target.value } : item
                                 ),
                               }))
                             }
-                            placeholder="空间特征与适合开展的研学活动描述"
+                            placeholder="建议停留时长（如：45-60 分钟）"
+                            className="px-2.5 py-1 rounded-lg border border-stone-200 bg-white"
+                          />
+                          <input
+                            type="text"
+                            value={z.tags}
+                            onChange={(e) =>
+                              setMapDraft((prev) => ({
+                                ...prev,
+                                zones: prev.zones.map((item, i) =>
+                                  i === idx ? { ...item, tags: e.target.value } : item
+                                ),
+                              }))
+                            }
+                            placeholder="关键词标签（逗号分隔）"
                             className="px-2.5 py-1 rounded-lg border border-stone-200 bg-white"
                           />
                         </div>
+
+                        <textarea
+                          rows={2}
+                          value={z.content}
+                          onChange={(e) =>
+                            setMapDraft((prev) => ({
+                              ...prev,
+                              zones: prev.zones.map((item, i) =>
+                                i === idx ? { ...item, content: e.target.value } : item
+                              ),
+                            }))
+                          }
+                          placeholder="空间特征与适合开展的研学活动描述"
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white"
+                        />
                       </div>
                     ))}
                   </div>

@@ -212,3 +212,87 @@ export async function parseKnowledgeDocFile(
     pageCount,
   };
 }
+
+export async function renderPdfFirstPageToWebpDataUrl(
+  file: File,
+  maxDimension = 1400
+): Promise<{ imageDataUrl: string; pageCount: number; pdfTextHint: string }> {
+  if (typeof document === 'undefined') {
+    throw new Error('仅支持在浏览器环境中渲染 PDF 地图');
+  }
+  const raw = new Uint8Array(await file.arrayBuffer());
+  if (
+    raw.length < 4 ||
+    raw[0] !== 0x25 ||
+    raw[1] !== 0x50 ||
+    raw[2] !== 0x44 ||
+    raw[3] !== 0x46
+  ) {
+    throw new Error('文件不是有效的 PDF 文档');
+  }
+
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  if (typeof window !== 'undefined') {
+    const { default: workerSrc } = await import(
+      'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'
+    );
+    pdfjs.GlobalWorkerOptions.workerSrc = workerSrc;
+  }
+
+  const loadingTask = pdfjs.getDocument({
+    data: raw.slice(),
+    useSystemFonts: true,
+    verbosity: 0,
+  });
+
+  const pdf = await loadingTask.promise;
+  try {
+    const pageCount = pdf.numPages;
+    const page = await pdf.getPage(1);
+    try {
+      const baseViewport = page.getViewport({ scale: 1 });
+      const longest = Math.max(baseViewport.width, baseViewport.height, 1);
+      const scale = Math.min(2.5, Math.max(1, maxDimension / longest));
+      const viewport = page.getViewport({ scale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('无法创建画布上下文以渲染 PDF 地图');
+
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+
+      let pdfTextHint = '';
+      try {
+        const textContent = await page.getTextContent();
+        const items = textContent.items.filter(
+          (item): item is { str: string; hasEOL?: boolean } & typeof item => 'str' in item
+        );
+        pdfTextHint = joinPdfPageItems(items).slice(0, 4000);
+      } catch {
+        pdfTextHint = '';
+      }
+
+      let imageDataUrl = canvas.toDataURL('image/webp', 0.85);
+      if (!imageDataUrl.startsWith('data:image/webp')) {
+        imageDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      }
+      if (imageDataUrl.length > 1_100_000) {
+        imageDataUrl = canvas.toDataURL('image/webp', 0.7);
+      }
+      if (imageDataUrl.length > 1_100_000) {
+        imageDataUrl = canvas.toDataURL('image/jpeg', 0.65);
+      }
+
+      return { imageDataUrl, pageCount, pdfTextHint };
+    } finally {
+      page.cleanup();
+    }
+  } finally {
+    await loadingTask.destroy();
+  }
+}

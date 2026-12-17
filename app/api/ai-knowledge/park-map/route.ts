@@ -281,12 +281,18 @@ export async function POST(request: Request) {
    - content：详述该区在图中的位置、周边配套、雨天/防晒适应性及可开展的研学活动形式。
 必须严格输出符合 Schema 的 JSON。`;
 
+        const pdfTextHint =
+          typeof body.pdfTextHint === 'string' ? body.pdfTextHint.trim().slice(0, 3500) : '';
+        const visionUserText = pdfTextHint
+          ? `请识别园区地图《${mapName}》的全部功能分区与空间动线关系。\n\n以下是从该 PDF 地图中提取到的矢量文字标注，请结合图片方位与文字准确命名分区：\n${pdfTextHint}`
+          : `请识别园区地图《${mapName}》的全部功能分区与空间动线关系。`;
+
         const visionResult = (await callOpenAIJson({
           apiKey,
           baseUrl,
           model,
           systemPrompt: visionPrompt,
-          userText: `请识别园区地图《${mapName}》的全部功能分区与空间动线关系。`,
+          userText: visionUserText,
           imageDataUrls: [imageDataUrl],
           responseSchema: PARK_MAP_VISION_SCHEMA,
           responseName: 'park_map_zones',
