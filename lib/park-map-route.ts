@@ -459,6 +459,53 @@ export function removeWaypointFromSegment(
 }
 
 /**
+ * 删除指定路段中的最后一个折点
+ */
+export function removeLastWaypointFromSegment(
+  markers: PlanMapMarker[],
+  fromMarkerId: string
+): PlanMapMarker[] {
+  return reindexMarkers(
+    markers.map((m) => {
+      if (m.id !== fromMarkerId || !m.waypointsToNext?.length) return m;
+      const nextWps = m.waypointsToNext.slice(0, -1);
+      return {
+        ...m,
+        waypointsToNext: nextWps.length > 0 ? nextWps : undefined,
+      };
+    })
+  );
+}
+
+/**
+ * 逐个减少折点：优先删除 preferredMarkerId 对应路段的最后一个折点，否则从后往前删掉最后一个折点
+ */
+export function removeLastWaypointOverall(
+  markers: PlanMapMarker[],
+  preferredMarkerId?: string | null
+): PlanMapMarker[] {
+  if (preferredMarkerId) {
+    const preferred = markers.find(
+      (m, idx) =>
+        idx < markers.length - 1 &&
+        m.id === preferredMarkerId &&
+        Boolean(m.waypointsToNext?.length)
+    );
+    if (preferred) {
+      return removeLastWaypointFromSegment(markers, preferred.id);
+    }
+  }
+
+  for (let i = markers.length - 2; i >= 0; i -= 1) {
+    const m = markers[i];
+    if (m.waypointsToNext && m.waypointsToNext.length > 0) {
+      return removeLastWaypointFromSegment(markers, m.id);
+    }
+  }
+  return markers;
+}
+
+/**
  * 清空单段路线的中间折点（拉直该段）
  */
 export function clearSegmentWaypoints(

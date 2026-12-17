@@ -23,6 +23,7 @@ import {
   X,
   Save,
   Check,
+  Minus,
 } from 'lucide-react';
 import type { PlanMapMarker, PlanMapRouteStyle } from '@/lib/official-doc-export';
 import {
@@ -34,6 +35,8 @@ import {
   insertMarkerAfter,
   insertWaypointOnSegment,
   moveMarkerOrder,
+  removeLastWaypointFromSegment,
+  removeLastWaypointOverall,
   removeMarkerCleanly,
   removeWaypointFromSegment,
   renderAnnotatedMapToDataUrl,
@@ -321,6 +324,27 @@ export function ParkMapRouteEditor({
     commitMarkers(clearAllWaypoints(markers));
   };
 
+  const handleReduceOneWaypoint = () => {
+    if (totalWaypoints === 0) return;
+    if (hasValidSelectedWaypoint && selectedWaypoint) {
+      deleteWaypoint(selectedWaypoint.fromMarkerId, selectedWaypoint.waypointId);
+      return;
+    }
+    const next = removeLastWaypointOverall(markers, selectedId);
+    if (next !== markers) {
+      setSelectedWaypoint(null);
+      commitMarkers(next);
+    }
+  };
+
+  const handleReduceSegmentWaypoint = (fromMarkerId: string) => {
+    const next = removeLastWaypointFromSegment(markers, fromMarkerId);
+    if (next !== markers) {
+      setSelectedWaypoint(null);
+      commitMarkers(next);
+    }
+  };
+
   const handleDeleteSelected = () => {
     if (hasValidSelectedWaypoint && selectedWaypoint) {
       deleteWaypoint(selectedWaypoint.fromMarkerId, selectedWaypoint.waypointId);
@@ -582,6 +606,17 @@ export function ParkMapRouteEditor({
       >
         <Trash2 className="w-3.5 h-3.5" />
         <span>{hasValidSelectedWaypoint ? '删除选中折点' : '删除选中点位'}</span>
+      </button>
+
+      <button
+        type="button"
+        disabled={totalWaypoints === 0}
+        onClick={handleReduceOneWaypoint}
+        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-200 bg-white hover:bg-amber-50 hover:text-amber-800 hover:border-amber-200 font-semibold text-stone-700 disabled:opacity-35"
+        title="每次减少 1 个折点（若已选中某个折点则优先删除它，否则从后往前逐个移除）"
+      >
+        <Minus className="w-3.5 h-3.5" />
+        <span>减少折点</span>
       </button>
 
       <button
@@ -1123,37 +1158,85 @@ export function ParkMapRouteEditor({
 
                 {/* 相邻点位之间的路段折线控制条 */}
                 {nextMarker && (
-                  <div className="mx-3 px-2.5 py-1 rounded-lg bg-emerald-50/50 border border-emerald-200/70 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <span className="text-stone-600 font-medium">
-                      路段 {m.order} → {nextMarker.order} ·{' '}
-                      <span className={wpCount > 0 ? 'text-emerald-700 font-bold' : 'text-stone-500'}>
-                        {wpCount > 0 ? `已设 ${wpCount} 个折点` : '直线连接'}
+                  <div className="mx-3 px-2.5 py-1 rounded-lg bg-emerald-50/50 border border-emerald-200/70 space-y-1 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-stone-600 font-medium">
+                        路段 {m.order} → {nextMarker.order} ·{' '}
+                        <span className={wpCount > 0 ? 'text-emerald-700 font-bold' : 'text-stone-500'}>
+                          {wpCount > 0 ? `已设 ${wpCount} 个折点` : '直线连接'}
+                        </span>
                       </span>
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => addOffsetWaypointToSegment(idx)}
-                        className="px-2 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-100 font-semibold"
-                      >
-                        + 添折点
-                      </button>
-                      <button
-                        type="button"
-                        disabled={wpCount === 0}
-                        onClick={() => handleClearSegment(m.id)}
-                        className="px-2 py-0.5 rounded bg-white border border-stone-200 text-stone-600 hover:bg-stone-100 font-semibold disabled:opacity-40"
-                      >
-                        拉直
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => insertStopAfter(idx)}
-                        className="px-2 py-0.5 rounded bg-white border border-stone-200 text-stone-700 hover:bg-stone-100 font-semibold"
-                      >
-                        + 插入点位
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => addOffsetWaypointToSegment(idx)}
+                          className="px-2 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-100 font-semibold"
+                        >
+                          + 添折点
+                        </button>
+                        <button
+                          type="button"
+                          disabled={wpCount === 0}
+                          onClick={() => handleReduceSegmentWaypoint(m.id)}
+                          className="px-2 py-0.5 rounded bg-white border border-amber-200 text-amber-800 hover:bg-amber-50 font-semibold disabled:opacity-40"
+                          title="减少该路段最后一个折点"
+                        >
+                          - 减折点
+                        </button>
+                        <button
+                          type="button"
+                          disabled={wpCount === 0}
+                          onClick={() => handleClearSegment(m.id)}
+                          className="px-2 py-0.5 rounded bg-white border border-stone-200 text-stone-600 hover:bg-stone-100 font-semibold disabled:opacity-40"
+                        >
+                          拉直
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => insertStopAfter(idx)}
+                          className="px-2 py-0.5 rounded bg-white border border-stone-200 text-stone-700 hover:bg-stone-100 font-semibold"
+                        >
+                          + 插入点位
+                        </button>
+                      </div>
                     </div>
+
+                    {wpCount > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        {(m.waypointsToNext || []).map((wp, wpIdx) => {
+                          const activeWp =
+                            selectedWaypoint?.fromMarkerId === m.id &&
+                            selectedWaypoint?.waypointId === wp.id;
+                          return (
+                            <span
+                              key={wp.id}
+                              onClick={() => {
+                                setSelectedId(null);
+                                setSelectedWaypoint({ fromMarkerId: m.id, waypointId: wp.id });
+                              }}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] cursor-pointer transition-colors ${
+                                activeWp
+                                  ? 'bg-amber-100 border-amber-400 text-amber-900 font-bold'
+                                  : 'bg-white border-emerald-200 text-stone-600 hover:border-emerald-400'
+                              }`}
+                            >
+                              <span>折点 #{wpIdx + 1}</span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  deleteWaypoint(m.id, wp.id);
+                                }}
+                                className="text-stone-400 hover:text-red-600"
+                                title={`删除折点 #${wpIdx + 1}`}
+                              >
+                                <X className="w-2.5 h-2.5" />
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </React.Fragment>

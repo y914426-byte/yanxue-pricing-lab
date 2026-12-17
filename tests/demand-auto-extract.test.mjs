@@ -17,6 +17,8 @@ import {
   insertMarkerAfter,
   insertWaypointOnSegment,
   moveMarkerOrder,
+  removeLastWaypointFromSegment,
+  removeLastWaypointOverall,
   removeMarkerCleanly,
   removeWaypointFromSegment,
   samplePolylineAtFraction,
@@ -473,5 +475,27 @@ assert.equal(Math.round(lMid.x), 50);
 assert.equal(Math.round(lMid.y), 30);
 assert.equal(Math.round(lMid.angleDeg), 90);
 assert.equal(Math.round(lMid.totalLength), 80);
+
+// 逐个减少折点：指定路段减少最后一个折点 & 全局优先/从后往前逐个减少
+let reduceMarkers = clearAllWaypoints(routeMarkers);
+reduceMarkers = insertWaypointOnSegment(reduceMarkers, 'm1', 0, { x: 20, y: 20 }).markers;
+reduceMarkers = insertWaypointOnSegment(reduceMarkers, 'm1', 1, { x: 35, y: 30 }).markers;
+reduceMarkers = insertWaypointOnSegment(reduceMarkers, 'm2', 0, { x: 70, y: 40 }).markers;
+assert.equal(reduceMarkers[0].waypointsToNext?.length, 2);
+assert.equal(reduceMarkers[1].waypointsToNext?.length, 1);
+
+// 优先减 m1 的最后一个折点
+reduceMarkers = removeLastWaypointOverall(reduceMarkers, 'm1');
+assert.equal(reduceMarkers[0].waypointsToNext?.length, 1);
+assert.equal(reduceMarkers[1].waypointsToNext?.length, 1);
+
+// 未指定偏好时从后往前删掉 m2 的折点
+reduceMarkers = removeLastWaypointOverall(reduceMarkers);
+assert.equal(reduceMarkers[0].waypointsToNext?.length, 1);
+assert.equal(reduceMarkers[1].waypointsToNext, undefined);
+
+// 单段移除最后一个折点直至为空
+reduceMarkers = removeLastWaypointFromSegment(reduceMarkers, 'm1');
+assert.equal(reduceMarkers[0].waypointsToNext, undefined);
 
 console.log('Passed: demand auto-extract, resource matching, audience profiles, dual-edition export & park-map route tests.');
