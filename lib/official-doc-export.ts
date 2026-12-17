@@ -78,6 +78,9 @@ export type PlanMapMarker = {
   note?: string;
   /** 标签相对圆点的方位（用于避免遮挡相邻点位或底图道路） */
   labelPos?: PlanMapLabelPosition;
+  /** 标签中心相对点位圆心的自由偏移（百分比，优先于 labelPos） */
+  labelOffsetX?: number;
+  labelOffsetY?: number;
   /** 从当前点位到下一顺序点位之间的折线中间拐点（百分比坐标 0-100） */
   waypointsToNext?: PlanMapWaypoint[];
 };

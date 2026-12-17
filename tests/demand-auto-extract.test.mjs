@@ -10,6 +10,7 @@ import { renderOfficialDocHtml } from '../lib/official-doc-export.ts';
 import {
   applyRouteTemplateFull,
   applyRouteTemplateWaypointsToMarkers,
+  autoLayoutMarkerLabels,
   buildCalendarEventPayloadFromPlan,
   buildInitialMapMarkersFromPlan,
   buildInitialRainyMarkersFromPlan,
@@ -716,5 +717,31 @@ assert.ok(htmlWithDualMaps.includes('附图：园区研学路线与点位动线�
 assert.ok(htmlWithDualMaps.includes('data:image/png;base64,SUNNYMAP'));
 assert.ok(htmlWithDualMaps.includes('附图（雨天备选）：园区研学雨天室内动线标注图'));
 assert.ok(htmlWithDualMaps.includes('data:image/png;base64,RAINYMAP'));
+
+// 17. 标签自由偏移保留钳制 & 智能防重叠排版验证
+const sanitizedOffsets = sanitizeRouteMarkers([
+  { id: 'o1', x: 30, y: 30, location: '点A', activityName: '活动A', labelOffsetX: 50, labelOffsetY: -45 },
+  { id: 'o2', x: 42, y: 30, location: '点B', activityName: '活动B', labelOffsetX: -12.34, labelOffsetY: 8.56 },
+]);
+assert.equal(sanitizedOffsets[0].labelOffsetX, 35);
+assert.equal(sanitizedOffsets[0].labelOffsetY, -30);
+assert.equal(sanitizedOffsets[1].labelOffsetX, -12.3);
+assert.equal(sanitizedOffsets[1].labelOffsetY, 8.6);
+
+const crowdedMarkers = [
+  { id: 'k1', order: 1, x: 38, y: 32, timeRange: '09:30', duration: '30m', activityName: '集合', location: '北门' },
+  { id: 'k2', order: 2, x: 50, y: 32, timeRange: '10:00', duration: '45m', activityName: '萌宠', location: '萌宠园' },
+];
+const arranged = autoLayoutMarkerLabels(crowdedMarkers, 1.4);
+assert.equal(arranged.length, 2);
+assert.equal(typeof arranged[0].labelOffsetX, 'number');
+assert.equal(typeof arranged[1].labelOffsetX, 'number');
+// 两点水平紧邻（间距12%），排好后的两个标签中心不应落在重叠区域
+const c1x = arranged[0].x + (arranged[0].labelOffsetX ?? 0);
+const c1y = arranged[0].y + (arranged[0].labelOffsetY ?? 0);
+const c2x = arranged[1].x + (arranged[1].labelOffsetX ?? 0);
+const c2y = arranged[1].y + (arranged[1].labelOffsetY ?? 0);
+const labelsTooClose = Math.abs(c1x - c2x) < 12 && Math.abs(c1y - c2y) < 5;
+assert.equal(labelsTooClose, false);
 
 console.log('Passed: demand auto-extract, resource matching, audience profiles, dual-edition export & park-map route tests.');

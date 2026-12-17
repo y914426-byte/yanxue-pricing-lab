@@ -39,6 +39,13 @@ function normalizeLabelPos(raw: unknown): PlanMapLabelPosition | undefined {
   return undefined;
 }
 
+function normalizeLabelOffset(raw: unknown, min: number, max: number): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return undefined;
+  return clampCoord(num, min, max);
+}
+
 export type ParkMapSource = {
   mapName: string;
   imageDataUrl: string;
@@ -205,6 +212,8 @@ export function buildInitialMapMarkersFromPlan(
           location: String(m.location || ''),
           note: m.note ? String(m.note) : '',
           labelPos: normalizeLabelPos(m.labelPos),
+          labelOffsetX: normalizeLabelOffset(m.labelOffsetX, -35, 35),
+          labelOffsetY: normalizeLabelOffset(m.labelOffsetY, -30, 30),
           waypointsToNext: normalizeWaypoints(m.waypointsToNext, id),
         };
       })
@@ -673,6 +682,8 @@ export function sanitizeRouteMarkers(raw: unknown): PlanMapMarker[] {
       location: String(item.location || '园区点位').trim().slice(0, 80),
       note: item.note ? String(item.note).trim().slice(0, 200) : '',
       labelPos: normalizeLabelPos(item.labelPos),
+      labelOffsetX: normalizeLabelOffset(item.labelOffsetX, -35, 35),
+      labelOffsetY: normalizeLabelOffset(item.labelOffsetY, -30, 30),
       waypointsToNext: normalizeWaypoints(item.waypointsToNext, id),
     });
   }
@@ -737,6 +748,122 @@ export function buildInitialRainyMarkersFromPlan(
       };
     })
   );
+}
+
+type RectBox = { left: number; right: number; top: number; bottom: number };
+
+function rectOverlapArea(a: RectBox, b: RectBox): number {
+  const ox = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+  const oy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+  return ox * oy;
+}
+
+/**
+ * 智能防重叠排版：围绕每个序号圆点评估 8 方位及外扩候选位置，自动避让边界、圆点与其它标签
+ */
+export function autoLayoutMarkerLabels(
+  markers: PlanMapMarker[],
+  aspectRatio = 1.4
+): PlanMapMarker[] {
+  if (!markers.length) return markers;
+  const ratio = Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 1.4;
+  // 估算标准标签在百分比画布上的宽高
+  const boxW = clampCoord(20 / Math.max(0.85, Math.min(1.6, ratio / 1.2)), 13, 22);
+  const boxH = 6.8;
+  const pinRadiusX = 3.2;
+  const pinRadiusY = 4.2;
+
+  const candidates: Array<{ ox: number; oy: number; basePenalty: number }> = [
+    { ox: boxW / 2 + 3.2, oy: 0, basePenalty: 0 }, // 正右
+    { ox: -(boxW / 2 + 3.2), oy: 0, basePenalty: 0.2 }, // 正左
+    { ox: 0, oy: -(boxH / 2 + 4.4), basePenalty: 0.6 }, // 正上
+    { ox: 0, oy: boxH / 2 + 4.4, basePenalty: 0.8 }, // 正下
+    { ox: boxW / 2 + 1.5, oy: -(boxH / 2 + 3.6), basePenalty: 1.5 }, // 右上
+    { ox: boxW / 2 + 1.5, oy: boxH / 2 + 3.6, basePenalty: 1.6 }, // 右下
+    { ox: -(boxW / 2 + 1.5), oy: -(boxH / 2 + 3.6), basePenalty: 1.7 }, // 左上
+    { ox: -(boxW / 2 + 1.5), oy: boxH / 2 + 3.6, basePenalty: 1.8 }, // 左下
+    { ox: boxW / 2 + 6.5, oy: -4.5, basePenalty: 3.5 }, // 外扩右偏上
+    { ox: -(boxW / 2 + 6.5), oy: -4.5, basePenalty: 3.7 }, // 外扩左偏上
+    { ox: 0, oy: -(boxH + 6.5), basePenalty: 4.0 }, // 外扩正上
+    { ox: 0, oy: boxH + 6.5, basePenalty: 4.2 }, // 外扩正下
+  ];
+
+  const placedBoxes: RectBox[] = [];
+  const pinBoxes: RectBox[] = markers.map((m) => ({
+    left: m.x - pinRadiusX,
+    right: m.x + pinRadiusX,
+    top: m.y - pinRadiusY,
+    bottom: m.y + pinRadiusY,
+  }));
+
+  const result = markers.map((m, idx) => {
+    let bestCandidate = candidates[0];
+    let bestScore = Number.POSITIVE_INFINITY;
+
+    for (const cand of candidates) {
+      const ox = clampCoord(cand.ox, -35, 35);
+      const oy = clampCoord(cand.oy, -30, 30);
+      const cx = m.x + ox;
+      const cy = m.y + oy;
+      const box: RectBox = {
+        left: cx - boxW / 2,
+        right: cx + boxW / 2,
+        top: cy - boxH / 2,
+        bottom: cy + boxH / 2,
+      };
+
+      let score = cand.basePenalty;
+
+      // 1. 边界溢出惩罚
+      const overflow =
+        Math.max(0, 2 - box.left) +
+        Math.max(0, box.right - 98) +
+        Math.max(0, 5 - box.top) +
+        Math.max(0, box.bottom - 96);
+      score += overflow * 80;
+
+      // 2. 与任何编号圆点重叠惩罚
+      for (let pIdx = 0; pIdx < pinBoxes.length; pIdx += 1) {
+        const overlapPin = rectOverlapArea(box, pinBoxes[pIdx]);
+        if (overlapPin > 0) {
+          score += overlapPin * (pIdx === idx ? 120 : 90);
+        }
+      }
+
+      // 3. 与已排好标签重叠惩罚
+      for (const prevBox of placedBoxes) {
+        const overlapLabel = rectOverlapArea(box, prevBox);
+        if (overlapLabel > 0) {
+          score += overlapLabel * 65;
+        }
+      }
+
+      if (score < bestScore) {
+        bestScore = score;
+        bestCandidate = { ox, oy, basePenalty: cand.basePenalty };
+      }
+    }
+
+    const finalOx = clampCoord(bestCandidate.ox, -35, 35);
+    const finalOy = clampCoord(bestCandidate.oy, -30, 30);
+    const cx = m.x + finalOx;
+    const cy = m.y + finalOy;
+    placedBoxes.push({
+      left: cx - boxW / 2,
+      right: cx + boxW / 2,
+      top: cy - boxH / 2,
+      bottom: cy + boxH / 2,
+    });
+
+    return {
+      ...m,
+      labelPos: undefined,
+      labelOffsetX: finalOx,
+      labelOffsetY: finalOy,
+    };
+  });
+
+  return reindexMarkers(result);
 }
 
 function textOverlapScore(a: string, b: string): number {
@@ -1096,10 +1223,21 @@ export async function renderAnnotatedMapToDataUrl(
     }
   }
 
-  // 2. 绘制信息标签卡片（支持四方向自定义定位与精简标签模式，防遮挡）
+  // 2. 计算信息标签卡片布局（支持自由拖拽偏移与四方向定位），并绘制引线与卡片
   const compactLabels = Boolean(options?.compactLabels);
   ctx.font = 'bold 14px "Microsoft YaHei", "PingFang SC", sans-serif';
   const maxBoxW = Math.min(compactLabels ? 190 : 270, Math.round(width * 0.28));
+  const labelCards: Array<{
+    px: number;
+    py: number;
+    bx: number;
+    by: number;
+    boxW: number;
+    boxH: number;
+    t1: string;
+    t2: string;
+  }> = [];
+
   for (const { m, px, py } of pts) {
     const line1 = compactLabels
       ? `${m.order}. ${m.location || m.activityName || '点位'}`.trim()
@@ -1118,25 +1256,57 @@ export async function renderAnnotatedMapToDataUrl(
     const boxW = Math.max(compactLabels ? 86 : 120, Math.min(maxBoxW, Math.max(w1, w2) + 20));
     const boxH = t2 ? 44 : 26;
 
-    const resolvedPos: PlanMapLabelPosition =
-      m.labelPos ?? (px > width * 0.64 ? 'left' : 'right');
+    const hasCustomOffset =
+      typeof m.labelOffsetX === 'number' || typeof m.labelOffsetY === 'number';
 
     let bx = px + 20;
     let by = py - boxH / 2;
-    if (resolvedPos === 'left') {
-      bx = px - boxW - 20;
-      by = py - boxH / 2;
-    } else if (resolvedPos === 'top') {
-      bx = px - boxW / 2;
-      by = py - boxH - 22;
-    } else if (resolvedPos === 'bottom') {
-      bx = px - boxW / 2;
-      by = py + 22;
+
+    if (hasCustomOffset) {
+      const cx = px + ((m.labelOffsetX ?? 0) / 100) * width;
+      const cy = py + ((m.labelOffsetY ?? 0) / 100) * height;
+      bx = cx - boxW / 2;
+      by = cy - boxH / 2;
+    } else {
+      const resolvedPos: PlanMapLabelPosition =
+        m.labelPos ?? (px > width * 0.64 ? 'left' : 'right');
+      if (resolvedPos === 'left') {
+        bx = px - boxW - 20;
+        by = py - boxH / 2;
+      } else if (resolvedPos === 'top') {
+        bx = px - boxW / 2;
+        by = py - boxH - 22;
+      } else if (resolvedPos === 'bottom') {
+        bx = px - boxW / 2;
+        by = py + 22;
+      }
     }
 
     bx = Math.max(10, Math.min(width - boxW - 10, bx));
     by = Math.max(title ? 48 : 10, Math.min(height - boxH - 10, by));
+    labelCards.push({ px, py, bx, by, boxW, boxH, t1, t2 });
+  }
 
+  // 2a. 绘制圆点到偏移标签的细虚线引线（位于卡片和圆点下方）
+  for (const card of labelCards) {
+    const labelCx = card.bx + card.boxW / 2;
+    const labelCy = card.by + card.boxH / 2;
+    const dist = Math.hypot(labelCx - card.px, labelCy - card.py);
+    if (dist > Math.max(card.boxW / 2 + 12, 28)) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.setLineDash([4, 4]);
+      ctx.moveTo(card.px, card.py);
+      ctx.lineTo(labelCx, labelCy);
+      ctx.strokeStyle = 'rgba(24, 51, 37, 0.5)';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // 2b. 绘制信息标签卡片
+  for (const { bx, by, boxW, boxH, t1, t2 } of labelCards) {
     ctx.save();
     ctx.shadowColor = 'rgba(0,0,0,0.18)';
     ctx.shadowBlur = 8;

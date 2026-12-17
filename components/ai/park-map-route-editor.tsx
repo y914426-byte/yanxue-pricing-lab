@@ -32,6 +32,7 @@ import {
   CloudRain,
   Tag,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
 import type {
   PlanMapLabelPosition,
@@ -41,6 +42,7 @@ import type {
 import {
   applyRouteTemplateFull,
   applyRouteTemplateWaypointsToMarkers,
+  autoLayoutMarkerLabels,
   buildSmoothPathPoints,
   buildSvgPathD,
   clearAllWaypoints,
@@ -103,6 +105,15 @@ type DragState =
       fromMarkerId: string;
       waypointId: string;
       container: HTMLDivElement;
+    }
+  | {
+      kind: 'label';
+      id: string;
+      container: HTMLDivElement;
+      startClientX: number;
+      startClientY: number;
+      startOffsetX: number;
+      startOffsetY: number;
     };
 
 function clampPct(val: number, min: number, max: number): number {
@@ -502,6 +513,43 @@ export function ParkMapRouteEditor({
     draggingRef.current = { kind: 'marker', id, container };
   };
 
+  const handleLabelPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    marker: PlanMapMarker,
+    container: HTMLDivElement | null
+  ) => {
+    e.stopPropagation();
+    setSelectedId(marker.id);
+    setSelectedWaypoint(null);
+    if (!container) return;
+
+    const cRect = container.getBoundingClientRect();
+    if (!cRect.width || !cRect.height) return;
+
+    let startOx = marker.labelOffsetX;
+    let startOy = marker.labelOffsetY;
+    if (typeof startOx !== 'number' || typeof startOy !== 'number') {
+      const lRect = e.currentTarget.getBoundingClientRect();
+      const labelCxPct = ((lRect.left + lRect.width / 2 - cRect.left) / cRect.width) * 100;
+      const labelCyPct = ((lRect.top + lRect.height / 2 - cRect.top) / cRect.height) * 100;
+      startOx = clampPct(labelCxPct - marker.x, -35, 35);
+      startOy = clampPct(labelCyPct - marker.y, -30, 30);
+    }
+
+    captureContainerPointer(container, e.pointerId);
+    dragSnapshotRef.current = markersRef.current;
+    dragMovedRef.current = false;
+    draggingRef.current = {
+      kind: 'label',
+      id: marker.id,
+      container,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startOffsetX: startOx,
+      startOffsetY: startOy,
+    };
+  };
+
   const handleWaypointPointerDown = (
     e: React.PointerEvent<HTMLButtonElement>,
     fromMarkerId: string,
@@ -548,6 +596,27 @@ export function ParkMapRouteEditor({
   const handleContainerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = draggingRef.current;
     if (!drag) return;
+
+    if (drag.kind === 'label') {
+      const rect = drag.container.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const dxPct = ((e.clientX - drag.startClientX) / rect.width) * 100;
+      const dyPct = ((e.clientY - drag.startClientY) / rect.height) * 100;
+      if (Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY) > 2) {
+        dragMovedRef.current = true;
+      }
+      const nextOx = clampPct(drag.startOffsetX + dxPct, -35, 35);
+      const nextOy = clampPct(drag.startOffsetY + dyPct, -30, 30);
+      onChange(
+        markersRef.current.map((m) =>
+          m.id === drag.id
+            ? { ...m, labelPos: undefined, labelOffsetX: nextOx, labelOffsetY: nextOy }
+            : m
+        )
+      );
+      return;
+    }
+
     const pt = getClientPercent(e.clientX, e.clientY, drag.container);
     if (!pt) return;
     dragMovedRef.current = true;
@@ -699,6 +768,22 @@ export function ParkMapRouteEditor({
         <Minus className="w-3.5 h-3.5" />
         <span>减少折点{totalWaypoints > 0 ? `(${totalWaypoints})` : ''}</span>
       </button>
+
+      {showLabels && markers.length >= 2 && (
+        <button
+          type="button"
+          onClick={() => {
+            const arranged = autoLayoutMarkerLabels(markers, imgRatio);
+            commitMarkers(arranged);
+            onApplyTemplateNotice?.('已自动把重叠的点位标签围绕序号分散重排，您也可直接拖动微调！');
+          }}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold transition-colors"
+          title="自动把相互重叠的标签围绕序号散开重新排版，也可在图上直接拖动任意标签"
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span>防重叠排版</span>
+        </button>
+      )}
 
       <div ref={moreMenuRef} className="relative">
         <button
@@ -1045,6 +1130,28 @@ export function ParkMapRouteEditor({
               </g>
             );
           })}
+          {showLabels &&
+            markers.map((m) => {
+              const hasCustomOffset =
+                typeof m.labelOffsetX === 'number' || typeof m.labelOffsetY === 'number';
+              if (!hasCustomOffset) return null;
+              const ox = m.labelOffsetX ?? 0;
+              const oy = m.labelOffsetY ?? 0;
+              if (Math.hypot(ox, oy) <= 6) return null;
+              return (
+                <line
+                  key={`leader-${m.id}`}
+                  x1={m.x}
+                  y1={m.y}
+                  x2={Math.max(2, Math.min(98, m.x + ox))}
+                  y2={Math.max(3, Math.min(97, m.y + oy))}
+                  stroke="rgba(24,51,37,0.48)"
+                  strokeWidth="1.5"
+                  strokeDasharray="3 3"
+                  vectorEffect="non-scaling-stroke"
+                />
+              );
+            })}
         </svg>
       )}
 
@@ -1170,24 +1277,125 @@ export function ParkMapRouteEditor({
           })
         )}
 
-      {/* 可拖拽主点位标与悬浮信息标签 */}
+      {/* 独立悬浮信息标签层（置于圆点之下，永远不盖住序号；支持直接拖拽与选中快捷四向换位） */}
+      {showLabels &&
+        markers.map((m) => {
+          const selected = selectedId === m.id;
+          const hasCustomOffset =
+            typeof m.labelOffsetX === 'number' || typeof m.labelOffsetY === 'number';
+          const resolvedPos: PlanMapLabelPosition =
+            m.labelPos ?? (m.x > 64 ? 'left' : 'right');
+
+          const anchorStyle: React.CSSProperties = hasCustomOffset
+            ? {
+                left: `${Math.max(6, Math.min(94, m.x + (m.labelOffsetX ?? 0)))}%`,
+                top: `${Math.max(5, Math.min(95, m.y + (m.labelOffsetY ?? 0)))}%`,
+              }
+            : { left: `${m.x}%`, top: `${m.y}%` };
+
+          const cardPosClass = hasCustomOffset
+            ? '-translate-x-1/2 -translate-y-1/2'
+            : resolvedPos === 'left'
+              ? '-translate-y-1/2 -translate-x-full -ml-5'
+              : resolvedPos === 'top'
+                ? '-translate-x-1/2 -translate-y-full -mt-5'
+                : resolvedPos === 'bottom'
+                  ? '-translate-x-1/2 mt-5'
+                  : '-translate-y-1/2 ml-5';
+
+          return (
+            <div
+              key={`lbl-${m.id}`}
+              style={anchorStyle}
+              className={`absolute ${selected ? 'z-25' : 'z-20'}`}
+            >
+              <div
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedWaypoint(null);
+                  setSelectedId(m.id);
+                }}
+                onPointerDown={(e) => handleLabelPointerDown(e, m, containerRef.current)}
+                className={`relative px-2 py-1 rounded-lg border shadow-sm text-[10px] leading-tight whitespace-nowrap cursor-grab active:cursor-grabbing transition-colors ${
+                  activeCompactLabels ? 'max-w-[140px]' : 'max-w-[190px]'
+                } ${cardPosClass} ${
+                  selected
+                    ? 'bg-amber-50/95 border-amber-400 text-amber-950 ring-2 ring-amber-300/60'
+                    : 'bg-white/92 border-[#183325]/40 text-stone-800 hover:border-[#183325]'
+                }`}
+                title="按住可直接拖动标签位置；点击选中后可在上方快速切换左/上/下/右方位"
+              >
+                {selected && !addMode && (
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute -top-6 left-1/2 -translate-x-1/2 inline-flex items-center gap-0.5 px-1 py-0.5 rounded-md bg-[#183325] text-white shadow-md text-[9px]"
+                  >
+                    {(
+                      [
+                        { pos: 'left', icon: '←', title: '放到序号左侧' },
+                        { pos: 'top', icon: '↑', title: '放到序号上方' },
+                        { pos: 'bottom', icon: '↓', title: '放到序号下方' },
+                        { pos: 'right', icon: '→', title: '放到序号右侧' },
+                      ] as { pos: PlanMapLabelPosition; icon: string; title: string }[]
+                    ).map((btn) => {
+                      const activeBtn = !hasCustomOffset && resolvedPos === btn.pos;
+                      return (
+                        <button
+                          key={btn.pos}
+                          type="button"
+                          title={btn.title}
+                          onClick={() =>
+                            commitMarkers(
+                              markers.map((item) =>
+                                item.id === m.id
+                                  ? {
+                                      ...item,
+                                      labelPos: btn.pos,
+                                      labelOffsetX: undefined,
+                                      labelOffsetY: undefined,
+                                    }
+                                  : item
+                              )
+                            )
+                          }
+                          className={`px-1 rounded font-bold leading-tight ${
+                            activeBtn ? 'bg-amber-500 text-white' : 'hover:bg-white/20'
+                          }`}
+                        >
+                          {btn.icon}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {activeCompactLabels ? (
+                  <div className="font-bold truncate">
+                    {m.order}. {m.location || m.activityName}
+                  </div>
+                ) : (
+                  <>
+                    <div className="font-bold truncate">
+                      {m.timeRange ? `${m.timeRange} ` : ''}
+                      {m.location}
+                    </div>
+                    <div className="text-[9.5px] text-stone-600 truncate">{m.activityName}</div>
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })}
+
+      {/* 编号圆形点位层（始终处于标签之上，确保序号永远不被遮挡） */}
       {markers.map((m) => {
         const selected = selectedId === m.id;
-        const resolvedPos: PlanMapLabelPosition =
-          m.labelPos ?? (m.x > 64 ? 'left' : 'right');
-        const labelPosClass =
-          resolvedPos === 'left'
-            ? 'top-1/2 -translate-y-1/2 right-8'
-            : resolvedPos === 'top'
-              ? 'left-1/2 -translate-x-1/2 bottom-8'
-              : resolvedPos === 'bottom'
-                ? 'left-1/2 -translate-x-1/2 top-8'
-                : 'top-1/2 -translate-y-1/2 left-8';
         return (
           <div
             key={m.id}
             style={{ left: `${m.x}%`, top: `${m.y}%` }}
-            className="absolute -translate-x-1/2 -translate-y-1/2 z-20"
+            className={`absolute -translate-x-1/2 -translate-y-1/2 ${selected ? 'z-35' : 'z-30'}`}
           >
             <button
               type="button"
@@ -1220,37 +1428,6 @@ export function ParkMapRouteEditor({
               >
                 <X className="w-2.5 h-2.5" />
               </button>
-            )}
-
-            {showLabels && (
-              <div
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedWaypoint(null);
-                  setSelectedId(m.id);
-                }}
-                className={`absolute px-2 py-1 rounded-lg border shadow-sm text-[10px] leading-tight whitespace-nowrap cursor-pointer transition-colors ${
-                  activeCompactLabels ? 'max-w-[140px]' : 'max-w-[190px]'
-                } ${labelPosClass} ${
-                  selected
-                    ? 'bg-amber-50/95 border-amber-400 text-amber-950'
-                    : 'bg-white/92 border-[#183325]/40 text-stone-800 hover:border-[#183325]'
-                }`}
-              >
-                {activeCompactLabels ? (
-                  <div className="font-bold truncate">
-                    {m.order}. {m.location || m.activityName}
-                  </div>
-                ) : (
-                  <>
-                    <div className="font-bold truncate">
-                      {m.timeRange ? `${m.timeRange} ` : ''}
-                      {m.location}
-                    </div>
-                    <div className="text-[9.5px] text-stone-600 truncate">{m.activityName}</div>
-                  </>
-                )}
-              </div>
             )}
           </div>
         );
@@ -1549,7 +1726,11 @@ export function ParkMapRouteEditor({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              updateMarkerField(m.id, { labelPos: opt.val });
+                              updateMarkerField(m.id, {
+                                labelPos: opt.val,
+                                labelOffsetX: undefined,
+                                labelOffsetY: undefined,
+                              });
                             }}
                             className={`px-2 py-0.5 rounded border font-semibold transition-colors ${
                               activePos
