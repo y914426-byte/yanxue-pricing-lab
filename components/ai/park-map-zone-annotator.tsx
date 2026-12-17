@@ -153,6 +153,7 @@ export function ParkMapZoneAnnotator({
   // 专属「真实道路连接」区块显隐与聚焦控制
   const [showAllLabelsInRoadTab, setShowAllLabelsInRoadTab] = useState<boolean>(false);
   const [focusActiveRoad, setFocusActiveRoad] = useState<boolean>(true);
+  const [showRoadDurationBadges, setShowRoadDurationBadges] = useState<boolean>(true);
 
   // 下拉快速新建道路表单状态
   const [newRoadFromIdx, setNewRoadFromIdx] = useState<number>(0);
@@ -182,7 +183,20 @@ export function ParkMapZoneAnnotator({
   }, [zones.length, newRoadFromIdx, newRoadToIdx]);
 
   const zoneCoords = useMemo(() => {
-    return zones.map((z, idx) => inferZoneCoordinates(z, idx, zones.length));
+    return zones.map((z, idx) => {
+      if (
+        typeof z.x === 'number' &&
+        typeof z.y === 'number' &&
+        Number.isFinite(z.x) &&
+        Number.isFinite(z.y)
+      ) {
+        return {
+          x: clampPct(z.x, 1, 99),
+          y: clampPct(z.y, 1, 99),
+        };
+      }
+      return inferZoneCoordinates(z, idx, zones.length);
+    });
   }, [zones]);
 
   const zoneIndexByTitle = useMemo(() => {
@@ -589,6 +603,19 @@ export function ParkMapZoneAnnotator({
                 <Crosshair className="w-3.5 h-3.5" />
                 <span>聚焦当前道路</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setShowRoadDurationBadges((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-lg font-bold inline-flex items-center gap-1 border ${
+                  showRoadDurationBadges
+                    ? 'bg-white text-teal-800 border-teal-200 hover:bg-teal-50'
+                    : 'bg-stone-100 text-stone-500 border-stone-200 hover:bg-stone-200'
+                }`}
+                title="近距离连接多个点位时可隐藏分钟胶囊，避免与线条和圆点重叠"
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>{showRoadDurationBadges ? '隐藏分钟标签' : '显示分钟标签'}</span>
+              </button>
             </>
           )}
 
@@ -725,7 +752,7 @@ export function ParkMapZoneAnnotator({
                       d={d}
                       fill="none"
                       stroke={isSelected ? '#ffffff' : 'rgba(255,255,255,0.88)'}
-                      strokeWidth={isSelected ? 1.9 : 1.1}
+                      strokeWidth={isSelected ? 1.55 : 0.9}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
@@ -733,7 +760,7 @@ export function ParkMapZoneAnnotator({
                       d={d}
                       fill="none"
                       stroke={isSelected ? '#ea580c' : meta.stroke}
-                      strokeWidth={isSelected ? 1.15 : 0.65}
+                      strokeWidth={isSelected ? 0.95 : 0.5}
                       strokeDasharray={meta.dash}
                       strokeLinecap="round"
                       strokeLinejoin="round"
@@ -762,9 +789,15 @@ export function ParkMapZoneAnnotator({
                 Boolean(activeEdge) &&
                 !isSelected;
 
+              // 沿线段垂直法线偏移时长标签，避开线条本体与中点「+」折点把手
+              const normalOffsetPx = isSelected ? 18 : 13;
+              const normalAngle = sample ? sample.angleRad - Math.PI / 2 : -Math.PI / 2;
+              const badgeShiftX = Math.round(Math.cos(normalAngle) * normalOffsetPx);
+              const badgeShiftY = Math.round(Math.sin(normalAngle) * normalOffsetPx);
+
               return (
                 <React.Fragment key={`overlay-${edge.id}`}>
-                  {sample && (
+                  {sample && showRoadDurationBadges && (
                     <button
                       type="button"
                       data-annotator-interactive="true"
@@ -777,12 +810,13 @@ export function ParkMapZoneAnnotator({
                       style={{
                         left: `${sample.x}%`,
                         top: `${sample.y}%`,
-                        opacity: dimmed ? 0.3 : 1,
+                        transform: `translate(calc(-50% + ${badgeShiftX}px), calc(-50% + ${badgeShiftY}px))`,
+                        opacity: dimmed ? 0.25 : 1,
                       }}
-                      className={`absolute -translate-x-1/2 -translate-y-1/2 z-20 px-1.5 py-0.5 rounded-full text-[9px] font-bold shadow border border-white transition-transform ${
+                      className={`absolute z-20 px-1.5 py-0 rounded-full text-[9px] font-bold shadow border transition-transform leading-4 ${
                         isSelected
-                          ? 'bg-orange-600 text-white scale-110 ring-2 ring-orange-200'
-                          : meta.badgeBg
+                          ? 'bg-white/95 text-orange-700 border-orange-400 ring-1 ring-orange-200'
+                          : `${meta.badgeBg} border-white`
                       }`}
                       title={`${edge.fromZone} ↔ ${edge.toZone}：步行约 ${edge.walkingMinutes} 分钟`}
                     >
@@ -844,7 +878,7 @@ export function ParkMapZoneAnnotator({
               );
             })}
 
-            {/* 分区点位图层：在「真实道路连接」模式下大幅缩小成极简节点避免遮挡园路 */}
+            {/* 分区点位图层：外层改为纯点位坐标锚点 (0×0)，确保圆点圆心 100% 锁死在 (coord.x%, coord.y%) */}
             {zones.map((z, idx) => {
               const coord = zoneCoords[idx];
               const isSelected = activeTab === 'pins' && selectedZoneIdx === idx;
@@ -871,6 +905,18 @@ export function ParkMapZoneAnnotator({
                   !isRoadStart &&
                   !isHovered;
 
+                // 近距离两端点自动一上一下反向错开标签，避免相互压盖并遮住中间道路
+                let placeLabelAbove = false;
+                if (activeEdge && isActiveRoadEndpoint) {
+                  const idxFrom = zoneIndexByTitle.get(normalizeZoneKey(activeEdge.fromZone));
+                  const idxTo = zoneIndexByTitle.get(normalizeZoneKey(activeEdge.toZone));
+                  if (idxFrom !== undefined && idxTo !== undefined) {
+                    const peerCoord = idx === idxFrom ? zoneCoords[idxTo] : zoneCoords[idxFrom];
+                    placeLabelAbove =
+                      coord.y < peerCoord.y || (coord.y === peerCoord.y && idx === idxFrom);
+                  }
+                }
+
                 return (
                   <div
                     key={`zone-mini-${idx}`}
@@ -882,19 +928,19 @@ export function ParkMapZoneAnnotator({
                       top: `${coord.y}%`,
                       opacity: dimmedPin ? 0.35 : 1,
                     }}
-                    className={`absolute -translate-x-1/2 -translate-y-1/2 ${
+                    className={`absolute w-0 h-0 ${
                       isRoadStart || isActiveRoadEndpoint || isHovered ? 'z-40' : 'z-25'
                     }`}
                   >
                     <button
                       type="button"
                       onPointerDown={(ev) => handleZonePinPointerDown(ev, idx)}
-                      className={`rounded-full border-2 border-white shadow transition-transform cursor-crosshair flex items-center justify-center ${
+                      className={`absolute left-0 top-0 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow transition-transform cursor-crosshair flex items-center justify-center ${
                         isRoadStart
-                          ? 'w-5 h-5 bg-teal-600 text-white text-[9px] font-black ring-4 ring-teal-300 scale-125'
+                          ? 'w-4.5 h-4.5 bg-teal-600 text-white text-[9px] font-black ring-4 ring-teal-300 scale-115'
                           : isActiveRoadEndpoint
-                            ? 'w-4.5 h-4.5 bg-orange-600 text-white text-[8px] font-black ring-2 ring-orange-200 scale-115'
-                            : `w-3.5 h-3.5 ${pinColor} hover:scale-150`
+                            ? 'w-4 h-4 bg-orange-600 text-white text-[8px] font-black ring-2 ring-orange-200'
+                            : `w-3 h-3 ${pinColor} hover:scale-150`
                       }`}
                       title={`点击连线：${idx + 1}. ${z.title}`}
                     >
@@ -902,7 +948,9 @@ export function ParkMapZoneAnnotator({
                     </button>
                     {showName && (
                       <div
-                        className={`mt-0.5 px-1.5 py-0.5 rounded text-[9px] font-bold whitespace-nowrap shadow-xs -translate-x-1/2 left-1/2 relative pointer-events-none ${
+                        className={`absolute left-0 -translate-x-1/2 px-1.5 py-0.5 rounded text-[9px] font-bold whitespace-nowrap shadow-xs pointer-events-none ${
+                          placeLabelAbove ? 'bottom-3' : 'top-3'
+                        } ${
                           isRoadStart
                             ? 'bg-teal-700 text-white'
                             : isActiveRoadEndpoint
@@ -922,20 +970,20 @@ export function ParkMapZoneAnnotator({
                   key={`zone-pin-${idx}`}
                   data-annotator-interactive="true"
                   style={{ left: `${coord.x}%`, top: `${coord.y}%` }}
-                  className={`absolute -translate-x-1/2 -translate-y-1/2 ${
+                  className={`absolute w-0 h-0 ${
                     isSelected ? 'z-40' : 'z-30'
                   }`}
                 >
                   {needsCalibration && (
                     <span
-                      className="pointer-events-none absolute -inset-1 rounded-full border-2 border-dashed border-amber-500 animate-pulse"
+                      className="pointer-events-none absolute left-0 top-0 -translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full border-2 border-dashed border-amber-500 animate-pulse"
                       title="来自园区实景设施库，请拖动圆点到实际位置"
                     />
                   )}
                   <button
                     type="button"
                     onPointerDown={(ev) => handleZonePinPointerDown(ev, idx)}
-                    className={`w-6 h-6 rounded-full text-white text-[11px] font-black border-2 border-white shadow-md flex items-center justify-center transition-transform cursor-grab active:cursor-grabbing ${pinColor} ${
+                    className={`absolute left-0 top-0 -translate-x-1/2 -translate-y-1/2 w-6 h-6 rounded-full text-white text-[11px] font-black border-2 border-white shadow-md flex items-center justify-center transition-transform cursor-grab active:cursor-grabbing ${pinColor} ${
                       isSelected ? 'ring-4 ring-amber-300 scale-115' : 'hover:scale-110'
                     }`}
                     title={`${z.title}（${z.indoorOutdoor} · ${z.capacity}${needsCalibration ? ' · 待拖动校准坐标' : ''}）`}
@@ -949,7 +997,7 @@ export function ParkMapZoneAnnotator({
                       setSelectedZoneIdx(idx);
                       setSelectedEdgeId(null);
                     }}
-                    className={`mt-0.5 px-1.5 py-0.5 rounded bg-white/95 border text-[10px] font-bold whitespace-nowrap shadow-xs block -translate-x-1/2 left-1/2 relative max-w-[130px] truncate ${
+                    className={`absolute left-0 top-3.5 -translate-x-1/2 px-1.5 py-0.5 rounded bg-white/95 border text-[10px] font-bold whitespace-nowrap shadow-xs max-w-[130px] truncate ${
                       isSelected
                         ? 'border-amber-500 text-amber-900'
                         : needsCalibration
