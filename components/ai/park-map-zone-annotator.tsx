@@ -686,6 +686,7 @@ export function ParkMapZoneAnnotator({
               const coord = zoneCoords[idx];
               const isSelected = selectedZoneIdx === idx;
               const isRoadStart = mode === 'draw_road' && roadFromZoneIdx === idx;
+              const needsCalibration = z.x === undefined || z.y === undefined;
               const pinColor =
                 z.indoorOutdoor === '室内'
                   ? 'bg-blue-600'
@@ -702,6 +703,12 @@ export function ParkMapZoneAnnotator({
                     isSelected || isRoadStart ? 'z-40' : 'z-30'
                   }`}
                 >
+                  {needsCalibration && (
+                    <span
+                      className="pointer-events-none absolute -inset-1 rounded-full border-2 border-dashed border-amber-500 animate-pulse"
+                      title="来自园区实景设施库，请拖动圆点到实际位置"
+                    />
+                  )}
                   <button
                     type="button"
                     onPointerDown={(ev) => handleZonePinPointerDown(ev, idx)}
@@ -712,7 +719,7 @@ export function ParkMapZoneAnnotator({
                           ? 'ring-4 ring-amber-300 scale-115'
                           : 'hover:scale-110'
                     } ${mode === 'draw_road' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}`}
-                    title={`${z.title}（${z.indoorOutdoor} · ${z.capacity}）`}
+                    title={`${z.title}（${z.indoorOutdoor} · ${z.capacity}${needsCalibration ? ' · 待拖动校准坐标' : ''}）`}
                   >
                     {idx + 1}
                   </button>
@@ -723,12 +730,17 @@ export function ParkMapZoneAnnotator({
                       setSelectedZoneIdx(idx);
                       setSelectedEdgeId(null);
                     }}
-                    className={`mt-0.5 px-1.5 py-0.5 rounded bg-white/95 border text-[10px] font-bold whitespace-nowrap shadow-xs block -translate-x-1/2 left-1/2 relative max-w-[110px] truncate ${
+                    className={`mt-0.5 px-1.5 py-0.5 rounded bg-white/95 border text-[10px] font-bold whitespace-nowrap shadow-xs block -translate-x-1/2 left-1/2 relative max-w-[130px] truncate ${
                       isSelected
                         ? 'border-amber-500 text-amber-900'
-                        : 'border-stone-200 text-stone-800'
+                        : needsCalibration
+                          ? 'border-amber-300 text-amber-900'
+                          : 'border-stone-200 text-stone-800'
                     }`}
                   >
+                    {needsCalibration && (
+                      <span className="text-[9px] text-amber-700 mr-0.5">[待定位]</span>
+                    )}
                     {z.title || `分区 ${idx + 1}`}
                   </button>
                 </div>
@@ -739,6 +751,47 @@ export function ParkMapZoneAnnotator({
 
         {/* 右侧：点位/道路实地实况编辑面板 */}
         <div className="lg:col-span-5 rounded-xl border border-stone-200 bg-white p-3 space-y-3 max-h-[540px] overflow-y-auto">
+          {zones.length > 0 && (
+            <div className="pb-2 border-b border-stone-100 space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] font-bold text-stone-500">
+                <span>全部点位快速切换（含设施库同步，{zones.length} 个）</span>
+                {zones.some((z) => z.x === undefined || z.y === undefined) && (
+                  <span className="text-amber-700">橙点为待拖动校准坐标</span>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                {zones.map((z, idx) => {
+                  const isCurrent = selectedZoneIdx === idx && !activeEdge;
+                  const uncalibrated = z.x === undefined || z.y === undefined;
+                  return (
+                    <button
+                      key={`quick-zone-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        setSelectedZoneIdx(idx);
+                        setSelectedEdgeId(null);
+                      }}
+                      className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold inline-flex items-center gap-1 transition-colors ${
+                        isCurrent
+                          ? 'bg-[#183325] text-white border-[#183325]'
+                          : uncalibrated
+                            ? 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                            : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-emerald-50'
+                      }`}
+                    >
+                      {uncalibrated && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
+                      )}
+                      <span>
+                        {idx + 1}. {z.title || `分区 ${idx + 1}`}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {activeEdge ? (
             <div className="space-y-3">
               <div className="flex items-center justify-between border-b border-stone-100 pb-2">
@@ -859,18 +912,24 @@ export function ParkMapZoneAnnotator({
             </div>
           ) : activeZone && selectedZoneIdx !== null ? (
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between border-b border-stone-100 pb-2">
-                <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-stone-100 pb-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span className="w-5 h-5 rounded-full bg-emerald-700 text-white text-[10px] font-black flex items-center justify-center">
                     {selectedZoneIdx + 1}
                   </span>
                   <span className="font-extrabold text-stone-900 text-xs">
                     点位实况描述
                   </span>
-                  {activeZoneCoord && (
-                    <span className="text-[10px] font-mono text-stone-400">
-                      ({activeZoneCoord.x}%, {activeZoneCoord.y}%)
+                  {(activeZone.x === undefined || activeZone.y === undefined) ? (
+                    <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold">
+                      来自设施库 · 请拖动校准坐标
                     </span>
+                  ) : (
+                    activeZoneCoord && (
+                      <span className="text-[10px] font-mono text-stone-400">
+                        ({activeZoneCoord.x}%, {activeZoneCoord.y}%)
+                      </span>
+                    )
                   )}
                 </div>
                 <button

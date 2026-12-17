@@ -7,6 +7,7 @@ import {
   mapKnowledgeRow,
   type KnowledgeScope,
 } from '@/lib/ai-planner';
+import { syncParkResourceToParkMap } from '@/app/api/ai-knowledge/park-map/route';
 
 export const dynamic = 'force-dynamic';
 
@@ -165,6 +166,12 @@ export async function POST(request: Request) {
     const now = new Date().toISOString();
     const imagesJson = JSON.stringify(sanitizeImages(body.images));
 
+    const category = String(body.category || '通用').trim().slice(0, 40) || '通用';
+    const tags = String(body.tags || '').trim().slice(0, 200);
+    const capacity = String(body.capacity || '').trim().slice(0, 80);
+    const durationHint = String(body.durationHint || '').trim().slice(0, 80);
+    const seasonHint = String(body.seasonHint || '').trim().slice(0, 80);
+
     await db
       .prepare(
         `INSERT INTO knowledge_entries
@@ -175,11 +182,11 @@ export async function POST(request: Request) {
         id,
         scope,
         title,
-        String(body.category || '通用').trim().slice(0, 40) || '通用',
-        String(body.tags || '').trim().slice(0, 200),
-        String(body.capacity || '').trim().slice(0, 80),
-        String(body.durationHint || '').trim().slice(0, 80),
-        String(body.seasonHint || '').trim().slice(0, 80),
+        category,
+        tags,
+        capacity,
+        durationHint,
+        seasonHint,
         content,
         String(body.sourceName || '').trim().slice(0, 100),
         imagesJson,
@@ -188,6 +195,23 @@ export async function POST(request: Request) {
         now
       )
       .run();
+
+    if (scope === 'park_resource') {
+      await syncParkResourceToParkMap(
+        db,
+        'upsert',
+        {
+          title,
+          category,
+          tags,
+          capacity,
+          durationHint,
+          seasonHint,
+          content,
+        },
+        user.email
+      );
+    }
 
     return authReply({ ok: true, id });
   } catch (err) {
@@ -225,6 +249,29 @@ export async function PATCH(request: Request) {
       ? JSON.stringify(sanitizeImages(body.images))
       : existing.images_json ?? '[]';
 
+    const nextTitle =
+      typeof body.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 120)
+        : existing.title;
+    const nextCategory =
+      typeof body.category === 'string' ? body.category.trim().slice(0, 40) : existing.category;
+    const nextTags =
+      typeof body.tags === 'string' ? body.tags.trim().slice(0, 200) : existing.tags;
+    const nextCapacity =
+      typeof body.capacity === 'string' ? body.capacity.trim().slice(0, 80) : existing.capacity;
+    const nextDurationHint =
+      typeof body.durationHint === 'string'
+        ? body.durationHint.trim().slice(0, 80)
+        : existing.duration_hint;
+    const nextSeasonHint =
+      typeof body.seasonHint === 'string'
+        ? body.seasonHint.trim().slice(0, 80)
+        : existing.season_hint;
+    const nextContent =
+      typeof body.content === 'string' && body.content.trim()
+        ? body.content.trim().slice(0, 20000)
+        : existing.content;
+
     await db
       .prepare(
         `UPDATE knowledge_entries
@@ -233,13 +280,13 @@ export async function PATCH(request: Request) {
       )
       .bind(
         scope,
-        typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 120) : existing.title,
-        typeof body.category === 'string' ? body.category.trim().slice(0, 40) : existing.category,
-        typeof body.tags === 'string' ? body.tags.trim().slice(0, 200) : existing.tags,
-        typeof body.capacity === 'string' ? body.capacity.trim().slice(0, 80) : existing.capacity,
-        typeof body.durationHint === 'string' ? body.durationHint.trim().slice(0, 80) : existing.duration_hint,
-        typeof body.seasonHint === 'string' ? body.seasonHint.trim().slice(0, 80) : existing.season_hint,
-        typeof body.content === 'string' && body.content.trim() ? body.content.trim().slice(0, 20000) : existing.content,
+        nextTitle,
+        nextCategory,
+        nextTags,
+        nextCapacity,
+        nextDurationHint,
+        nextSeasonHint,
+        nextContent,
         typeof body.sourceName === 'string' ? body.sourceName.trim().slice(0, 100) : existing.source_name,
         imagesJson,
         isActive,
@@ -247,6 +294,30 @@ export async function PATCH(request: Request) {
         id
       )
       .run();
+
+    if (scope === 'park_resource') {
+      if (isActive === 1) {
+        await syncParkResourceToParkMap(
+          db,
+          'upsert',
+          {
+            title: nextTitle,
+            previousTitle: existing.title,
+            category: nextCategory,
+            tags: nextTags,
+            capacity: nextCapacity,
+            durationHint: nextDurationHint,
+            seasonHint: nextSeasonHint,
+            content: nextContent,
+          },
+          auth.user.email
+        );
+      } else {
+        await syncParkResourceToParkMap(db, 'delete', { title: existing.title }, auth.user.email);
+      }
+    } else if (existing.scope === 'park_resource') {
+      await syncParkResourceToParkMap(db, 'delete', { title: existing.title }, auth.user.email);
+    }
 
     return authReply({ ok: true });
   } catch (err) {
@@ -267,7 +338,22 @@ export async function DELETE(request: Request) {
     const id = (url.searchParams.get('id') || '').trim();
     if (!id) return authReply({ error: '缺少条目 ID' }, 400);
 
+    const existing = await auth.db
+      .prepare('SELECT scope, title FROM knowledge_entries WHERE id = ?')
+      .bind(id)
+      .first<{ scope: string; title: string }>();
+
     await auth.db.prepare('DELETE FROM knowledge_entries WHERE id = ?').bind(id).run();
+
+    if (existing?.scope === 'park_resource' && existing.title) {
+      await syncParkResourceToParkMap(
+        auth.db,
+        'delete',
+        { title: existing.title },
+        auth.user.email
+      );
+    }
+
     return authReply({ ok: true });
   } catch (err) {
     return authReply(

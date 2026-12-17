@@ -28,6 +28,7 @@ import {
   insertMarkerAfter,
   insertWaypointOnSegment,
   isMarkersOutOfSyncWithSchedule,
+  mergeParkResourcesIntoMapZones,
   moveMarkerOrder,
   removeLastWaypointFromSegment,
   removeLastWaypointOverall,
@@ -36,6 +37,7 @@ import {
   samplePolylineAtFraction,
   sanitizeRoadEdges,
   sanitizeRouteMarkers,
+  stripZoneAttributeHeader,
   syncMarkersFromSchedule,
   syncPlanSectionsWithSchedule,
   syncScheduleFromMarkers,
@@ -1001,5 +1003,59 @@ assert.equal(extractedBack.roadEdges.length, 3);
 const addedEdge = extractedBack.roadEdges.find((e) => e.toZone === '作坊街');
 assert.ok(addedEdge);
 assert.equal(addedEdge.waypoints.length, 1);
+
+// 21. 图一地图打点与图二「园区实景设施」双向合并与属性头防重复解析
+const stripped = stripZoneAttributeHeader(
+  '【空间属性】室内 ｜ 相邻分区：阳光草坪、农家乐园 ｜ 真实道路直达：阳光草坪(步行3分)\n包含豆腐坊与豆浆体验。'
+);
+assert.equal(stripped.indoorOutdoor, '室内');
+assert.equal(stripped.adjacentZones, '阳光草坪、农家乐园');
+assert.equal(stripped.cleanContent, '包含豆腐坊与豆浆体验。');
+
+const mergedZonesRes = mergeParkResourcesIntoMapZones(
+  [
+    {
+      title: '作坊街',
+      category: '室内工坊',
+      indoorOutdoor: '室内',
+      capacity: '400人',
+      durationHint: '20分钟',
+      seasonHint: '全年',
+      adjacentZones: '农家乐园',
+      tags: '室内,作坊',
+      content: '已有地图说明',
+      x: 72.2,
+      y: 43,
+      selected: true,
+    },
+  ],
+  [
+    {
+      title: '作坊街',
+      category: '室内工坊',
+      content: '【空间属性】室内 ｜ 相邻分区：农家乐园\n被包裹的新描述',
+    },
+    {
+      title: '海狮表演场',
+      category: '园区实景场地',
+      capacity: '最多400人',
+      durationHint: '20分钟',
+      seasonHint: '全年',
+      tags: '户外,萌宠',
+      content: '在萌宠乐园（南区块），序号3，平日10:00/13:00/15:00',
+    },
+  ]
+);
+assert.equal(mergedZonesRes.addedCount, 1);
+assert.equal(mergedZonesRes.zones.length, 2);
+// 已存在的分区保留原有地图打点坐标且不覆盖已有详细说明
+assert.equal(mergedZonesRes.zones[0].x, 72.2);
+assert.equal(mergedZonesRes.zones[0].y, 43);
+assert.equal(mergedZonesRes.zones[0].content, '已有地图说明');
+// 图二手工录入的新设施进入图一清单并保持待定位状态
+assert.equal(mergedZonesRes.zones[1].title, '海狮表演场');
+assert.equal(mergedZonesRes.zones[1].indoorOutdoor, '户外');
+assert.equal(mergedZonesRes.zones[1].x, undefined);
+assert.equal(mergedZonesRes.zones[1].y, undefined);
 
 console.log('Passed: demand auto-extract, resource matching, audience profiles, dual-edition export & park-map route tests.');

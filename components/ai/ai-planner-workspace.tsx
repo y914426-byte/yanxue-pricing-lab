@@ -60,6 +60,7 @@ import {
   detectCalendarDateConflicts,
   extractRoadEdgesFromMarkers,
   isMarkersOutOfSyncWithSchedule,
+  mergeParkResourcesIntoMapZones,
   renderAnnotatedMapToDataUrl,
   renderPlanWechatPosterToDataUrl,
   syncPlanSectionsWithSchedule,
@@ -2093,6 +2094,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       setEditingEntry(null);
       setFeedback({ type: 'success', text: isNewEntry ? '已添加到知识库' : '知识条目已更新' });
       void loadKnowledge();
+      void loadParkMap();
     } catch {
       setFeedback({ type: 'error', text: '保存请求失败' });
     } finally {
@@ -2397,19 +2399,27 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const openParkMapModal = () => {
     setMapNotice(null);
     setMapPdfTextHint('');
+    const parkResources = knowledgeItems.filter(
+      (k) => k.scope === 'park_resource' && k.isActive !== false
+    );
     if (parkMap) {
+      const merged = mergeParkResourcesIntoMapZones(
+        parkMap.zones.map((z) => ({ ...z, selected: true })),
+        parkResources
+      );
       setMapDraft({
         ...parkMap,
-        zones: parkMap.zones.map((z) => ({ ...z, selected: true })),
+        zones: merged.zones,
         roadEdges: parkMap.roadEdges || [],
       });
     } else {
+      const merged = mergeParkResourcesIntoMapZones<ParkMapZoneItem>([], parkResources);
       setMapDraft({
         mapName: '苏州江南农耕文化园平面图',
         imageDataUrl: '',
         overallLayoutSummary: '',
         walkingRoutes: [],
-        zones: [],
+        zones: merged.zones,
         roadEdges: [],
       });
     }
@@ -2579,6 +2589,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     if (res.ok) {
       setFeedback({ type: 'success', text: `已删除「${entry.title}」` });
       void loadKnowledge();
+      if (entry.scope === 'park_resource') {
+        void loadParkMap();
+      }
     }
   };
 

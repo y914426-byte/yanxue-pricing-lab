@@ -2383,3 +2383,137 @@ export function applyEditedScheduleToPlan(
     ...(nextMarkers ? { mapRouteMarkers: nextMarkers } : {}),
   };
 }
+
+export type ParkResourceSyncItem = {
+  id?: string;
+  title: string;
+  category?: string;
+  tags?: string;
+  capacity?: string;
+  durationHint?: string;
+  seasonHint?: string;
+  content?: string;
+  updatedAt?: string;
+};
+
+export type ParkMapZoneSyncable = {
+  title: string;
+  category: string;
+  indoorOutdoor: '室内' | '户外' | '半室内';
+  capacity: string;
+  durationHint: string;
+  seasonHint: string;
+  adjacentZones: string;
+  tags: string;
+  content: string;
+  x?: number;
+  y?: number;
+  selected?: boolean;
+};
+
+/**
+ * 剥离由地图同步写入知识库时附加的【空间属性】首行，避免反复保存叠加重复前缀
+ */
+export function stripZoneAttributeHeader(content: string): {
+  indoorOutdoor?: '室内' | '户外' | '半室内';
+  adjacentZones?: string;
+  cleanContent: string;
+} {
+  const raw = String(content || '').trim();
+  if (!raw.startsWith('【空间属性】')) {
+    return { cleanContent: raw };
+  }
+  const lines = raw.split(/\r?\n/);
+  const header = lines[0] || '';
+  const body = lines.slice(1).join('\n').trim();
+
+  let indoorOutdoor: '室内' | '户外' | '半室内' | undefined;
+  if (/【空间属性】\s*半室内/.test(header)) indoorOutdoor = '半室内';
+  else if (/【空间属性】\s*室内/.test(header)) indoorOutdoor = '室内';
+  else if (/【空间属性】\s*户外/.test(header)) indoorOutdoor = '户外';
+
+  const adjMatch = /相邻分区[:：]\s*([^|\｜\n]+)/.exec(header);
+  const adjacentZones = adjMatch ? adjMatch[1].trim() : undefined;
+
+  return {
+    ...(indoorOutdoor ? { indoorOutdoor } : {}),
+    ...(adjacentZones ? { adjacentZones } : {}),
+    cleanContent: body,
+  };
+}
+
+/**
+ * 根据园区实景设施条目字段推断空间属性（室内 / 户外 / 半室内）
+ */
+export function inferIndoorOutdoorFromResource(
+  item: ParkResourceSyncItem,
+  parsedHeader?: '室内' | '户外' | '半室内'
+): '室内' | '户外' | '半室内' {
+  if (parsedHeader === '室内' || parsedHeader === '半室内' || parsedHeader === '户外') {
+    return parsedHeader;
+  }
+  const hay = `${item.tags || ''} ${item.category || ''} ${item.title || ''} ${item.content || ''}`;
+  if (/半室内|棚|顶棚|雨棚|连廊|亭/.test(hay)) return '半室内';
+  if (/室内|工坊|作坊|教室|餐厅|展馆|礼堂|报告厅|客厅/.test(hay)) return '室内';
+  return '户外';
+}
+
+/**
+ * 将「园区实景设施」知识库中手工新增/修改的点位合并入园区地图 zones（保留原有地图坐标）
+ */
+export function mergeParkResourcesIntoMapZones<T extends ParkMapZoneSyncable>(
+  mapZones: T[],
+  parkResources: ParkResourceSyncItem[]
+): { zones: T[]; addedCount: number } {
+  const result = mapZones.map((z) => ({ ...z }));
+  const indexByKey = new Map<string, number>();
+
+  result.forEach((z, idx) => {
+    const key = z.title.trim().toLowerCase();
+    if (key) indexByKey.set(key, idx);
+  });
+
+  let addedCount = 0;
+  for (const res of parkResources || []) {
+    const title = String(res.title || '').trim();
+    if (!title) continue;
+    const key = title.toLowerCase();
+    const parsed = stripZoneAttributeHeader(res.content || '');
+    const inferredIo = inferIndoorOutdoorFromResource(res, parsed.indoorOutdoor);
+
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx !== undefined) {
+      const target = result[existingIdx];
+      result[existingIdx] = {
+        ...target,
+        category: target.category || res.category || '园区功能分区',
+        capacity: target.capacity || res.capacity || '待核定',
+        durationHint: target.durationHint || res.durationHint || '30-60 分钟',
+        seasonHint: target.seasonHint || res.seasonHint || '全年可用',
+        adjacentZones: target.adjacentZones || parsed.adjacentZones || '',
+        tags: target.tags || res.tags || '',
+        content: target.content?.trim() ? target.content : parsed.cleanContent,
+      };
+    } else {
+      indexByKey.set(key, result.length);
+      const newZone: ParkMapZoneSyncable = {
+        title,
+        category: String(res.category || '园区实景场地').trim() || '园区实景场地',
+        indoorOutdoor: inferredIo,
+        capacity: String(res.capacity || '待核定').trim() || '待核定',
+        durationHint: String(res.durationHint || '30-60 分钟').trim() || '30-60 分钟',
+        seasonHint: String(res.seasonHint || '全年可用').trim() || '全年可用',
+        adjacentZones: parsed.adjacentZones || '',
+        tags: String(res.tags || '园区实景设施').trim() || '园区实景设施',
+        content: parsed.cleanContent,
+        x: undefined,
+        y: undefined,
+        selected: true,
+      };
+      result.push(newZone as T);
+      addedCount += 1;
+    }
+  }
+
+  return { zones: result, addedCount };
+}

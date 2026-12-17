@@ -5,7 +5,14 @@ import { checkCalendarUserRole } from '@/lib/calendar-auth';
 import { ensureAdminSchema, isAdminGoogleUser } from '@/lib/admin-auth';
 import { callOpenAIJson } from '@/lib/ai/openai';
 import { ensureKnowledgeSchema } from '@/lib/ai-planner';
-import { sanitizeRoadEdges, type ParkMapRoadEdge } from '@/lib/park-map-route';
+import {
+  inferIndoorOutdoorFromResource,
+  mergeParkResourcesIntoMapZones,
+  sanitizeRoadEdges,
+  stripZoneAttributeHeader,
+  type ParkMapRoadEdge,
+  type ParkResourceSyncItem,
+} from '@/lib/park-map-route';
 import { DEFAULT_AI_ANALYSIS_MODEL, DEFAULT_OPENAI_API_BASE } from '@/lib/scheme-analyzer';
 
 export const dynamic = 'force-dynamic';
@@ -124,7 +131,7 @@ function sanitizeZone(raw: unknown, idx: number): ParkMapZone | null {
     adjacentZones: String(r.adjacentZones || '').trim().slice(0, 120),
     tags: String(r.tags || '').trim().slice(0, 120),
     content:
-      String(r.content || '').trim().slice(0, 1200) ||
+      stripZoneAttributeHeader(String(r.content || '')).cleanContent.slice(0, 1200) ||
       `地图识别分区 ${idx + 1}：${title}（${indoorOutdoor}）`,
     ...(hasValidCoords
       ? {
@@ -216,11 +223,158 @@ async function requireEditorOrAdmin(request: Request) {
   return { user, db };
 }
 
+async function readActiveParkResourceItems(db: D1Database): Promise<ParkResourceSyncItem[]> {
+  await ensureKnowledgeSchema(db);
+  const res = await db
+    .prepare(
+      `SELECT id, title, category, tags, capacity, duration_hint, season_hint, content, updated_at
+       FROM knowledge_entries
+       WHERE scope = 'park_resource' AND is_active = 1
+       ORDER BY updated_at DESC
+       LIMIT 200`
+    )
+    .all<{
+      id: string;
+      title: string;
+      category: string;
+      tags: string;
+      capacity: string;
+      duration_hint: string;
+      season_hint: string;
+      content: string;
+      updated_at: string;
+    }>();
+  return (res.results || []).map((r) => ({
+    id: r.id,
+    title: r.title,
+    category: r.category,
+    tags: r.tags,
+    capacity: r.capacity,
+    durationHint: r.duration_hint,
+    seasonHint: r.season_hint,
+    content: r.content,
+    updatedAt: r.updated_at,
+  }));
+}
+
+/**
+ * 将「园区实景设施」（图二）的新增/修改/删除实时同步到「园区地图打点」（图一）
+ */
+export async function syncParkResourceToParkMap(
+  db: D1Database,
+  op: 'upsert' | 'delete',
+  payload: {
+    title: string;
+    previousTitle?: string;
+    category?: string;
+    tags?: string;
+    capacity?: string;
+    durationHint?: string;
+    seasonHint?: string;
+    content?: string;
+  },
+  userEmail: string
+): Promise<void> {
+  try {
+    const existingMap = await readParkMapRecord(db);
+    if (!existingMap) return;
+
+    const targetTitle = String(payload.title || '').trim().slice(0, 80);
+    const prevKey = String(payload.previousTitle || targetTitle).trim().toLowerCase();
+    const targetKey = targetTitle.toLowerCase();
+    if (!prevKey && !targetKey) return;
+
+    let nextZones = [...(existingMap.zones || [])];
+    let nextRoadEdges = [...(existingMap.roadEdges || [])];
+
+    if (op === 'delete') {
+      const delKey = targetKey || prevKey;
+      nextZones = nextZones.filter((z) => z.title.trim().toLowerCase() !== delKey);
+      nextRoadEdges = nextRoadEdges.filter(
+        (e) =>
+          e.fromZone.trim().toLowerCase() !== delKey &&
+          e.toZone.trim().toLowerCase() !== delKey
+      );
+    } else if (targetTitle) {
+      const parsed = stripZoneAttributeHeader(payload.content || '');
+      const inferredIo = inferIndoorOutdoorFromResource(payload, parsed.indoorOutdoor);
+      const matchIdx = nextZones.findIndex((z) => {
+        const key = z.title.trim().toLowerCase();
+        return key === prevKey || key === targetKey;
+      });
+
+      if (matchIdx >= 0) {
+        const prevZone = nextZones[matchIdx];
+        const renamed =
+          prevZone.title.trim().toLowerCase() !== targetTitle.toLowerCase();
+        nextZones[matchIdx] = {
+          ...prevZone,
+          title: targetTitle,
+          category: String(payload.category || prevZone.category || '园区实景场地').trim().slice(0, 40),
+          indoorOutdoor: parsed.indoorOutdoor || prevZone.indoorOutdoor || inferredIo,
+          capacity: String(payload.capacity || prevZone.capacity || '待核定').trim().slice(0, 60),
+          durationHint: String(payload.durationHint || prevZone.durationHint || '30-60 分钟').trim().slice(0, 40),
+          seasonHint: String(payload.seasonHint || prevZone.seasonHint || '全年可用').trim().slice(0, 40),
+          adjacentZones: (parsed.adjacentZones || prevZone.adjacentZones || '').slice(0, 120),
+          tags: String(payload.tags || prevZone.tags || '').trim().slice(0, 120),
+          content: parsed.cleanContent.slice(0, 1200) || prevZone.content,
+          // 严格保留原有打点坐标
+          ...(prevZone.x !== undefined ? { x: prevZone.x } : {}),
+          ...(prevZone.y !== undefined ? { y: prevZone.y } : {}),
+        };
+
+        if (renamed) {
+          const oldKey = prevZone.title.trim().toLowerCase();
+          nextRoadEdges = nextRoadEdges.map((e) => ({
+            ...e,
+            fromZone: e.fromZone.trim().toLowerCase() === oldKey ? targetTitle : e.fromZone,
+            toZone: e.toZone.trim().toLowerCase() === oldKey ? targetTitle : e.toZone,
+          }));
+        }
+      } else {
+        nextZones.push({
+          title: targetTitle,
+          category: String(payload.category || '园区实景场地').trim().slice(0, 40) || '园区实景场地',
+          indoorOutdoor: inferredIo,
+          capacity: String(payload.capacity || '待核定').trim().slice(0, 60) || '待核定',
+          durationHint: String(payload.durationHint || '30-60 分钟').trim().slice(0, 40) || '30-60 分钟',
+          seasonHint: String(payload.seasonHint || '全年可用').trim().slice(0, 40) || '全年可用',
+          adjacentZones: (parsed.adjacentZones || '').slice(0, 120),
+          tags: String(payload.tags || '园区实景设施').trim().slice(0, 120),
+          content: parsed.cleanContent.slice(0, 1200) || `园区实景设施：${targetTitle}`,
+        });
+      }
+    }
+
+    const updatedRecord: ParkMapRecord = {
+      ...existingMap,
+      zones: nextZones,
+      roadEdges: sanitizeRoadEdges(nextRoadEdges),
+      updatedAt: new Date().toISOString(),
+      updatedBy: userEmail || existingMap.updatedBy,
+    };
+    await writeParkMapRecord(db, updatedRecord, userEmail || existingMap.updatedBy);
+  } catch {
+    // 双向同步辅助异常不阻断知识库主保存流程
+  }
+}
+
 export async function GET() {
   try {
     const db = getDb();
     const parkMap = await readParkMapRecord(db);
-    return authReply({ ok: true, parkMap });
+    if (!parkMap) {
+      return authReply({ ok: true, parkMap: null });
+    }
+    const resources = await readActiveParkResourceItems(db);
+    const merged = mergeParkResourcesIntoMapZones(parkMap.zones, resources);
+    return authReply({
+      ok: true,
+      parkMap: {
+        ...parkMap,
+        zones: merged.zones,
+      },
+    });
   } catch (err) {
     return authReply(
       { error: err instanceof Error ? err.message : '读取园区地图失败' },
@@ -476,10 +630,13 @@ export async function POST(request: Request) {
             return `${peer}(${kind}${e.walkingMinutes}分)`;
           });
 
+        const cleanBody = stripZoneAttributeHeader(z.content).cleanContent;
         const enrichedContent = [
           `【空间属性】${z.indoorOutdoor}${z.adjacentZones ? ` ｜ 相邻分区：${z.adjacentZones}` : ''}${linkedRoadHints.length > 0 ? ` ｜ 真实道路直达：${linkedRoadHints.join('、')}` : ''}`,
-          z.content,
-        ].join('\n');
+          cleanBody,
+        ]
+          .filter(Boolean)
+          .join('\n');
         const tags = Array.from(
           new Set(
             [z.indoorOutdoor, '园区地图分区', ...z.tags.split(/[,，]/).map((s) => s.trim())].filter(
