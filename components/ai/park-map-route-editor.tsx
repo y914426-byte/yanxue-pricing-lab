@@ -24,9 +24,13 @@ import {
   Save,
   Check,
   Minus,
+  RefreshCw,
+  BookmarkPlus,
 } from 'lucide-react';
 import type { PlanMapMarker, PlanMapRouteStyle } from '@/lib/official-doc-export';
 import {
+  applyRouteTemplateFull,
+  applyRouteTemplateWaypointsToMarkers,
   buildSmoothPathPoints,
   buildSvgPathD,
   clearAllWaypoints,
@@ -42,6 +46,7 @@ import {
   renderAnnotatedMapToDataUrl,
   samplePolylineAtFraction,
   updateWaypointPosition,
+  type ParkRouteTemplate,
 } from '@/lib/park-map-route';
 
 type ParkMapRouteEditorProps = {
@@ -58,6 +63,13 @@ type ParkMapRouteEditorProps = {
   savingRoute?: boolean;
   routeDirty?: boolean;
   lastSavedAt?: string;
+  scheduleOutOfSync?: boolean;
+  onSyncToSchedule?: () => void;
+  routeTemplates?: ParkRouteTemplate[];
+  savingTemplate?: boolean;
+  onSaveTemplate?: (input: { name: string; description: string }) => Promise<boolean> | boolean;
+  onDeleteTemplate?: (id: string) => Promise<void> | void;
+  onApplyTemplateNotice?: (text: string) => void;
 };
 
 type SelectedWaypoint = {
@@ -109,6 +121,13 @@ export function ParkMapRouteEditor({
   savingRoute = false,
   routeDirty = false,
   lastSavedAt,
+  scheduleOutOfSync = false,
+  onSyncToSchedule,
+  routeTemplates = [],
+  savingTemplate = false,
+  onSaveTemplate,
+  onDeleteTemplate,
+  onApplyTemplateNotice,
 }: ParkMapRouteEditorProps) {
   const datalistId = useId();
   const inlineContainerRef = useRef<HTMLDivElement | null>(null);
@@ -122,6 +141,9 @@ export function ParkMapRouteEditor({
   const [addMode, setAddMode] = useState(false);
   const [editWaypoints, setEditWaypoints] = useState(true);
   const [expanded, setExpanded] = useState(false);
+  const [showTemplates, setShowTemplates] = useState(false);
+  const [templateName, setTemplateName] = useState('');
+  const [templateDesc, setTemplateDesc] = useState('');
   const [downloading, setDownloading] = useState(false);
   const [imgRatio, setImgRatio] = useState<number>(1.4);
   const [localRouteStyle, setLocalRouteStyle] = useState<PlanMapRouteStyle>(
@@ -360,6 +382,41 @@ export function ParkMapRouteEditor({
     }));
     setSelectedWaypoint(null);
     onResetFromSchedule();
+  };
+
+  const handleSaveNewTemplate = async () => {
+    if (!onSaveTemplate) return;
+    const cleanName = templateName.trim() || `${mapName || '园区'}常用路线`.slice(0, 40);
+    const ok = await onSaveTemplate({
+      name: cleanName,
+      description: templateDesc.trim(),
+    });
+    if (ok !== false) {
+      setTemplateName('');
+      setTemplateDesc('');
+    }
+  };
+
+  const handleApplyTemplate = (tpl: ParkRouteTemplate, mode: 'full' | 'waypoints_only') => {
+    setSelectedWaypoint(null);
+    if (mode === 'full') {
+      const applied = applyRouteTemplateFull(tpl);
+      setActiveRouteStyle(applied.routeStyle);
+      commitMarkers(applied.markers);
+      onApplyTemplateNotice?.(
+        `已整线套用模板「${tpl.name}」（共 ${applied.markers.length} 个点位），支持随时撤销或微调！`
+      );
+      return;
+    }
+
+    const applied = applyRouteTemplateWaypointsToMarkers(markers, tpl);
+    setActiveRouteStyle(applied.routeStyle);
+    commitMarkers(applied.markers);
+    onApplyTemplateNotice?.(
+      applied.matchedStops > 0 || applied.matchedSegments > 0
+        ? `已按模板「${tpl.name}」套用坐标与折线（命中 ${applied.matchedStops} 个点位、${applied.matchedSegments} 段折线），原时间轴活动保留不变！`
+        : `模板「${tpl.name}」未匹配到相同园区点位名称，可尝试「整线套用」或核对地点名称。`
+    );
   };
 
   const captureContainerPointer = (container: HTMLDivElement, pointerId: number) => {
@@ -677,6 +734,38 @@ export function ParkMapRouteEditor({
         <Download className="w-3.5 h-3.5" />
         <span>{downloading ? '合成中…' : '导出路线图'}</span>
       </button>
+
+      {onSyncToSchedule && (
+        <button
+          type="button"
+          onClick={onSyncToSchedule}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-bold transition-colors ${
+            scheduleOutOfSync
+              ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-xs'
+              : 'bg-white hover:bg-stone-50 text-stone-700 border-stone-200'
+          }`}
+          title="将地图上的点位顺序、时段、地点与活动名称同步更新到方案时间轴和 Word 排程表"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>{scheduleOutOfSync ? '同步至时间轴 *' : '同步时间轴'}</span>
+        </button>
+      )}
+
+      {onSaveTemplate && (
+        <button
+          type="button"
+          onClick={() => setShowTemplates((v) => !v)}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-bold transition-colors ${
+            showTemplates
+              ? 'bg-amber-600 text-white border-amber-600'
+              : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-200'
+          }`}
+          title="将当前折线存为模板，或套用历史常用路线模板"
+        >
+          <BookmarkPlus className="w-3.5 h-3.5" />
+          <span>路线模板{routeTemplates.length > 0 ? `(${routeTemplates.length})` : ''}</span>
+        </button>
+      )}
 
       {onSaveRoute && (
         <button
@@ -1019,6 +1108,116 @@ export function ParkMapRouteEditor({
 
         {renderToolbar(false)}
       </div>
+
+      {showTemplates && onSaveTemplate && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3.5 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-bold text-amber-950">
+              园区常用路线模板库（存为模板后，新方案可「仅套折线」或「整线套用」）
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowTemplates(false)}
+              className="text-stone-400 hover:text-stone-700"
+              title="收起模板面板"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={templateName}
+              onChange={(e) => setTemplateName(e.target.value)}
+              placeholder="输入模板名（如：亲子半日绕湖线 / 雨天室内线）"
+              className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg border border-amber-200 bg-white text-xs"
+            />
+            <input
+              type="text"
+              value={templateDesc}
+              onChange={(e) => setTemplateDesc(e.target.value)}
+              placeholder="适用场景备注（可选）"
+              className="w-48 px-2.5 py-1.5 rounded-lg border border-amber-200 bg-white text-xs"
+            />
+            <button
+              type="button"
+              disabled={savingTemplate || markers.length === 0}
+              onClick={() => void handleSaveNewTemplate()}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#183325] hover:bg-[#234935] text-white font-bold disabled:opacity-50"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5" />
+              <span>{savingTemplate ? '保存中…' : '将当前路线存为模板'}</span>
+            </button>
+          </div>
+
+          {routeTemplates.length === 0 ? (
+            <div className="text-[11px] text-stone-500 py-2">
+              暂无已保存模板。把路线折点调整满意后，输入名称点击「将当前路线存为模板」即可复用。
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {routeTemplates.map((tpl) => {
+                const wpTotal = tpl.markers.reduce(
+                  (s, m, i) => (i < tpl.markers.length - 1 ? s + (m.waypointsToNext?.length ?? 0) : s),
+                  0
+                );
+                return (
+                  <div
+                    key={tpl.id}
+                    className="rounded-lg border border-stone-200 bg-white p-2.5 flex flex-col justify-between gap-2"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-stone-900 truncate">{tpl.name}</span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
+                          {tpl.routeStyle === 'smooth' ? '平滑曲线' : '折线'} · {tpl.markers.length}点/{wpTotal}折点
+                        </span>
+                      </div>
+                      {tpl.description && (
+                        <div className="text-[11px] text-stone-500 truncate">{tpl.description}</div>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-stone-100">
+                      <span className="text-[10px] text-stone-400">
+                        {tpl.updatedAt.slice(0, 10)}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleApplyTemplate(tpl, 'waypoints_only')}
+                          className="px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold text-[11px]"
+                          title="保留当前方案的时间与活动，仅复用模板中的点位坐标与折线形状"
+                        >
+                          仅套折线
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleApplyTemplate(tpl, 'full')}
+                          className="px-2 py-0.5 rounded border border-stone-200 bg-stone-50 hover:bg-stone-100 text-stone-800 font-semibold text-[11px]"
+                          title="完整套用模板中的全部点位、时间与折线"
+                        >
+                          整线套用
+                        </button>
+                        {onDeleteTemplate && (
+                          <button
+                            type="button"
+                            onClick={() => void onDeleteTemplate(tpl.id)}
+                            className="p-1 text-stone-400 hover:text-red-600"
+                            title="删除该模板"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {renderMapViewport(inlineContainerRef, false)}
 

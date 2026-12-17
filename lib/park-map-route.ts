@@ -3,11 +3,22 @@ import type {
   PlanMapMarker,
   PlanMapRouteStyle,
   PlanMapWaypoint,
+  PlanScheduleStep,
 } from '@/lib/official-doc-export';
 
 export type Point2D = {
   x: number;
   y: number;
+};
+
+export type ParkRouteTemplate = {
+  id: string;
+  name: string;
+  description?: string;
+  routeStyle: PlanMapRouteStyle;
+  markers: PlanMapMarker[];
+  updatedAt: string;
+  updatedBy?: string;
 };
 
 export type ParkMapZoneCoord = {
@@ -623,6 +634,259 @@ export function moveMarkerOrder(
   });
 
   return reindexMarkers(cleaned);
+}
+
+/**
+ * 清洗并规范化点位数组（供 API 与本地缓存复用）
+ */
+export function sanitizeRouteMarkers(raw: unknown): PlanMapMarker[] {
+  if (!Array.isArray(raw)) return [];
+  const result: PlanMapMarker[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i] as Partial<PlanMapMarker> | null | undefined;
+    if (!item || typeof item !== 'object') continue;
+    const id =
+      typeof item.id === 'string' && item.id.trim()
+        ? item.id.trim().slice(0, 80)
+        : `stop-${i + 1}`;
+    const nx = Number(item.x);
+    const ny = Number(item.y);
+    result.push({
+      id,
+      order: i + 1,
+      x: clampCoord(Number.isFinite(nx) ? nx : 50, 3, 97),
+      y: clampCoord(Number.isFinite(ny) ? ny : 50, 4, 96),
+      timeRange: String(item.timeRange || '').trim().slice(0, 40),
+      duration: String(item.duration || '').trim().slice(0, 30),
+      activityName: String(item.activityName || `环节 ${i + 1}`).trim().slice(0, 120),
+      location: String(item.location || '园区点位').trim().slice(0, 80),
+      note: item.note ? String(item.note).trim().slice(0, 200) : '',
+      waypointsToNext: normalizeWaypoints(item.waypointsToNext, id),
+    });
+  }
+  return reindexMarkers(result);
+}
+
+function textOverlapScore(a: string, b: string): number {
+  const cleanA = a.trim().toLowerCase();
+  const cleanB = b.trim().toLowerCase();
+  if (!cleanA || !cleanB) return 0;
+  if (cleanA === cleanB) return 100;
+  if (cleanA.includes(cleanB) || cleanB.includes(cleanA)) return 40;
+  const tokensA = twoCharTokens(cleanA);
+  let hits = 0;
+  for (const tk of tokensA) {
+    if (cleanB.includes(tk)) hits += 1;
+  }
+  return hits * 5;
+}
+
+/**
+ * 将地图上调整后的点位列表同步回方案时间轴（保留原有教学内容与支持备注）
+ */
+export function syncScheduleFromMarkers(
+  markers: PlanMapMarker[],
+  currentSchedule: PlanScheduleStep[]
+): PlanScheduleStep[] {
+  const scheduleList = Array.isArray(currentSchedule) ? currentSchedule : [];
+  const usedIndices = new Set<number>();
+
+  return markers.map((marker) => {
+    let matchedIdx = -1;
+
+    // 1. 优先尝试 stop-N 原始编号对应关系（且活动名或地点相符）
+    const idMatch = /^stop-(\d+)$/.exec(marker.id);
+    if (idMatch) {
+      const candidateIdx = Number(idMatch[1]) - 1;
+      if (
+        candidateIdx >= 0 &&
+        candidateIdx < scheduleList.length &&
+        !usedIndices.has(candidateIdx)
+      ) {
+        const cand = scheduleList[candidateIdx];
+        const score =
+          textOverlapScore(marker.activityName, cand.activityName || '') +
+          textOverlapScore(marker.location, cand.location || '');
+        if (score > 0 || (!marker.activityName && !marker.location)) {
+          matchedIdx = candidateIdx;
+        }
+      }
+    }
+
+    // 2. 按活动名称与地点相似度匹配未被占用的原环节
+    if (matchedIdx < 0) {
+      let bestScore = 0;
+      for (let i = 0; i < scheduleList.length; i += 1) {
+        if (usedIndices.has(i)) continue;
+        const cand = scheduleList[i];
+        const actScore = textOverlapScore(marker.activityName, cand.activityName || '') * 2;
+        const locScore = textOverlapScore(marker.location, cand.location || '');
+        const total = actScore + locScore;
+        if (total > bestScore) {
+          bestScore = total;
+          matchedIdx = i;
+        }
+      }
+      if (bestScore < 10) {
+        matchedIdx = -1;
+      }
+    }
+
+    const matched = matchedIdx >= 0 ? scheduleList[matchedIdx] : null;
+    if (matchedIdx >= 0) {
+      usedIndices.add(matchedIdx);
+    }
+
+    const loc = marker.location.trim() || matched?.location || '园区点位';
+    const act = marker.activityName.trim() || matched?.activityName || '研学体验活动';
+    return {
+      timeRange: marker.timeRange.trim() || matched?.timeRange || '待定',
+      duration: marker.duration.trim() || matched?.duration || '30分钟',
+      activityName: act,
+      location: loc,
+      goalAndContent:
+        matched?.goalAndContent ||
+        `组织学生前往「${loc}」开展「${act}」研学实践与现场观察体验。`,
+      supportNotes:
+        matched?.supportNotes || '带队导师提前核对路线动线与点位安全，做好分组秩序引导。',
+    };
+  });
+}
+
+/**
+ * 判断当前地图点位是否与方案时间轴存在差异（用于高亮提示同步按钮）
+ */
+export function isMarkersOutOfSyncWithSchedule(
+  markers: PlanMapMarker[],
+  schedule: PlanScheduleStep[]
+): boolean {
+  if (!Array.isArray(markers) || !Array.isArray(schedule)) return false;
+  if (markers.length !== schedule.length) return true;
+  for (let i = 0; i < markers.length; i += 1) {
+    const m = markers[i];
+    const s = schedule[i];
+    if (
+      (m.timeRange || '').trim() !== (s.timeRange || '').trim() ||
+      (m.duration || '').trim() !== (s.duration || '').trim() ||
+      (m.location || '').trim() !== (s.location || '').trim() ||
+      (m.activityName || '').trim() !== (s.activityName || '').trim()
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function cloneWaypointsWithFreshIds(
+  waypoints: PlanMapWaypoint[] | undefined,
+  reverse = false
+): PlanMapWaypoint[] | undefined {
+  if (!waypoints || waypoints.length === 0) return undefined;
+  const source = reverse ? [...waypoints].reverse() : waypoints;
+  return source.map((wp) => ({
+    id: createId('wp'),
+    x: clampCoord(wp.x, 2, 98),
+    y: clampCoord(wp.y, 2, 98),
+  }));
+}
+
+/**
+ * 整线套用路线模板（深拷贝全部点位、折点与路线样式）
+ */
+export function applyRouteTemplateFull(template: ParkRouteTemplate): {
+  markers: PlanMapMarker[];
+  routeStyle: PlanMapRouteStyle;
+} {
+  const cloned = template.markers.map((m, idx) => ({
+    ...m,
+    id: createId(`stop-${idx + 1}`),
+    order: idx + 1,
+    waypointsToNext: cloneWaypointsWithFreshIds(m.waypointsToNext, false),
+  }));
+  return {
+    markers: reindexMarkers(cloned),
+    routeStyle: template.routeStyle === 'smooth' ? 'smooth' : 'polyline',
+  };
+}
+
+function findMatchingTemplateMarkerIndex(
+  location: string,
+  templateMarkers: PlanMapMarker[]
+): number {
+  const loc = location.trim().toLowerCase();
+  if (!loc) return -1;
+  let bestIdx = -1;
+  let bestScore = 0;
+  for (let i = 0; i < templateMarkers.length; i += 1) {
+    const tLoc = (templateMarkers[i].location || '').trim().toLowerCase();
+    if (!tLoc) continue;
+    const score = textOverlapScore(loc, tLoc);
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  return bestScore >= 5 ? bestIdx : -1;
+}
+
+/**
+ * 仅套用模板中的点位坐标与折线形状（保留当前方案的时段、时长、活动名称与点位顺序）
+ */
+export function applyRouteTemplateWaypointsToMarkers(
+  currentMarkers: PlanMapMarker[],
+  template: ParkRouteTemplate
+): {
+  markers: PlanMapMarker[];
+  routeStyle: PlanMapRouteStyle;
+  matchedStops: number;
+  matchedSegments: number;
+} {
+  const tplMarkers = template.markers || [];
+  const matchedIndices = currentMarkers.map((m) =>
+    findMatchingTemplateMarkerIndex(m.location, tplMarkers)
+  );
+
+  let matchedStops = 0;
+  let matchedSegments = 0;
+
+  const updated = currentMarkers.map((m, idx) => {
+    const tplIdx = matchedIndices[idx];
+    let nextX = m.x;
+    let nextY = m.y;
+    if (tplIdx >= 0) {
+      nextX = clampCoord(tplMarkers[tplIdx].x, 3, 97);
+      nextY = clampCoord(tplMarkers[tplIdx].y, 4, 96);
+      matchedStops += 1;
+    }
+
+    let nextWaypoints = m.waypointsToNext;
+    if (idx < currentMarkers.length - 1) {
+      const nextTplIdx = matchedIndices[idx + 1];
+      if (tplIdx >= 0 && nextTplIdx >= 0) {
+        if (nextTplIdx === tplIdx + 1 && tplMarkers[tplIdx]?.waypointsToNext?.length) {
+          nextWaypoints = cloneWaypointsWithFreshIds(tplMarkers[tplIdx].waypointsToNext, false);
+          matchedSegments += 1;
+        } else if (nextTplIdx === tplIdx - 1 && tplMarkers[nextTplIdx]?.waypointsToNext?.length) {
+          nextWaypoints = cloneWaypointsWithFreshIds(tplMarkers[nextTplIdx].waypointsToNext, true);
+          matchedSegments += 1;
+        }
+      }
+    }
+
+    return {
+      ...m,
+      x: nextX,
+      y: nextY,
+      waypointsToNext: nextWaypoints,
+    };
+  });
+
+  return {
+    markers: reindexMarkers(updated),
+    routeStyle: template.routeStyle === 'smooth' ? 'smooth' : 'polyline',
+    matchedStops,
+    matchedSegments,
+  };
 }
 
 function drawRoundedRect(

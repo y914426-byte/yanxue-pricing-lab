@@ -49,7 +49,10 @@ import {
 } from '@/lib/official-doc-export';
 import {
   buildInitialMapMarkersFromPlan,
+  isMarkersOutOfSyncWithSchedule,
   renderAnnotatedMapToDataUrl,
+  syncScheduleFromMarkers,
+  type ParkRouteTemplate,
 } from '@/lib/park-map-route';
 import { ParkMapRouteEditor } from '@/components/ai/park-map-route-editor';
 import type {
@@ -126,6 +129,31 @@ type SavedPlanRecord = {
 };
 
 const LOCAL_DRAFT_PLAN_KEY = 'yanxue_planner_last_plan_v1';
+const LOCAL_ROUTE_TEMPLATES_KEY = 'yanxue_park_route_templates_v1';
+
+function readLocalRouteTemplates(): ParkRouteTemplate[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LOCAL_ROUTE_TEMPLATES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ParkRouteTemplate[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalRouteTemplates(templates: ParkRouteTemplate[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      LOCAL_ROUTE_TEMPLATES_KEY,
+      JSON.stringify(templates.slice(0, 30))
+    );
+  } catch {
+    // 忽略本地存储异常
+  }
+}
 
 function savePlanToLocalDraft(plan: OfficialStudyPlan) {
   if (typeof window === 'undefined') return;
@@ -289,6 +317,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [savingRoute, setSavingRoute] = useState(false);
   const [routeLastSavedAt, setRouteLastSavedAt] = useState<string>('');
   const routeAutoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [routeTemplates, setRouteTemplates] = useState<ParkRouteTemplate[]>([]);
+  const [savingTemplate, setSavingTemplate] = useState(false);
   const [aiReady, setAiReady] = useState(false);
   const [warehouseMaterials, setWarehouseMaterials] = useState<WarehouseMaterialLite[]>([]);
   const [showInternalPicker, setShowInternalPicker] = useState(false);
@@ -362,11 +392,34 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     }
   }, []);
 
+  const loadRouteTemplates = useCallback(async () => {
+    const localFallback = readLocalRouteTemplates();
+    if (localFallback.length > 0) {
+      setRouteTemplates(localFallback);
+    }
+    try {
+      const res = await fetch('/api/ai-knowledge/route-templates', { cache: 'no-store' });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        templates?: ParkRouteTemplate[];
+      };
+      if (res.ok && Array.isArray(data.templates)) {
+        if (data.templates.length > 0 || localFallback.length === 0) {
+          setRouteTemplates(data.templates);
+          saveLocalRouteTemplates(data.templates);
+        }
+      }
+    } catch {
+      // 保留本地缓存模板
+    }
+  }, []);
+
   useEffect(() => {
     void loadKnowledge();
     void loadPlannerHistory();
     void loadParkMap();
-  }, [loadKnowledge, loadPlannerHistory, loadParkMap]);
+    void loadRouteTemplates();
+  }, [loadKnowledge, loadPlannerHistory, loadParkMap, loadRouteTemplates]);
 
   // 接收浏览器「小红书研学剪藏插件」一键传回的图文数据
   useEffect(() => {
@@ -960,6 +1013,193 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       }
     };
   }, [routeDirty, currentPlan, canEdit, handleSavePlanRoute]);
+
+  const handleSyncMarkersToSchedule = useCallback(() => {
+    if (!currentPlan) return;
+    const markers =
+      currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
+        ? currentPlan.mapRouteMarkers
+        : parkMap?.imageDataUrl
+          ? buildInitialMapMarkersFromPlan(currentPlan, parkMap)
+          : [];
+    if (markers.length === 0) return;
+
+    const nextSchedule = syncScheduleFromMarkers(markers, currentPlan.schedule || []);
+    const updatedPlan: OfficialStudyPlan = {
+      ...currentPlan,
+      mapRouteMarkers: markers,
+      schedule: nextSchedule,
+    };
+    setCurrentPlan(updatedPlan);
+    setRouteDirty(true);
+    savePlanToLocalDraft(updatedPlan);
+
+    if (canEdit) {
+      void handleSavePlanRoute(updatedPlan, false);
+    } else {
+      setFeedback({
+        type: 'success',
+        text: `已将地图上的 ${markers.length} 个点位同步更新至方案时间轴与 Word 排程表（已暂存本地）。`,
+      });
+    }
+  }, [currentPlan, parkMap, canEdit, handleSavePlanRoute]);
+
+  const handleSaveRouteTemplate = useCallback(
+    async ({ name, description }: { name: string; description: string }) => {
+      if (!currentPlan) return false;
+      const markers =
+        currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
+          ? currentPlan.mapRouteMarkers
+          : parkMap?.imageDataUrl
+            ? buildInitialMapMarkersFromPlan(currentPlan, parkMap)
+            : [];
+      if (markers.length === 0) {
+        setFeedback({ type: 'error', text: '当前路线没有可保存的点位' });
+        return false;
+      }
+
+      const routeStyle = currentPlan.mapRouteStyle ?? 'polyline';
+      if (!canEdit) {
+        const localTpl: ParkRouteTemplate = {
+          id: `tpl-${Date.now()}`,
+          name,
+          description,
+          routeStyle,
+          markers,
+          updatedAt: new Date().toISOString(),
+        };
+        const nextList = [localTpl, ...routeTemplates].slice(0, 30);
+        setRouteTemplates(nextList);
+        saveLocalRouteTemplates(nextList);
+        setFeedback({
+          type: 'success',
+          text: `已将「${name}」暂存为本机路线模板（登录后可同步至团队云端模板库）。`,
+        });
+        return true;
+      }
+
+      setSavingTemplate(true);
+      try {
+        const res = await fetch('/api/ai-knowledge/route-templates', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name,
+            description,
+            routeStyle,
+            markers,
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          templates?: ParkRouteTemplate[];
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          setFeedback({ type: 'error', text: data.error || '保存路线模板失败' });
+          return false;
+        }
+        const nextList = data.templates || [];
+        setRouteTemplates(nextList);
+        saveLocalRouteTemplates(nextList);
+        setFeedback({
+          type: 'success',
+          text: `已保存园区路线模板「${name}」，后续新建方案可一键整线套用或仅套用折线！`,
+        });
+        return true;
+      } catch {
+        setFeedback({ type: 'error', text: '保存路线模板时网络异常' });
+        return false;
+      } finally {
+        setSavingTemplate(false);
+      }
+    },
+    [currentPlan, parkMap, canEdit, routeTemplates]
+  );
+
+  const handleDeleteRouteTemplate = useCallback(
+    async (id: string) => {
+      if (!canEdit) {
+        const nextList = routeTemplates.filter((t) => t.id !== id);
+        setRouteTemplates(nextList);
+        saveLocalRouteTemplates(nextList);
+        return;
+      }
+      try {
+        const res = await fetch(
+          `/api/ai-knowledge/route-templates?id=${encodeURIComponent(id)}`,
+          { method: 'DELETE' }
+        );
+        const data = (await res.json()) as {
+          ok?: boolean;
+          templates?: ParkRouteTemplate[];
+        };
+        if (res.ok && data.ok && Array.isArray(data.templates)) {
+          setRouteTemplates(data.templates);
+          saveLocalRouteTemplates(data.templates);
+        }
+      } catch {
+        setFeedback({ type: 'error', text: '删除路线模板失败' });
+      }
+    },
+    [canEdit, routeTemplates]
+  );
+
+  const renderPlanMapRouteEditor = () => {
+    if (!currentPlan || !parkMap?.imageDataUrl) return null;
+    const activeMarkers =
+      currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
+        ? currentPlan.mapRouteMarkers
+        : buildInitialMapMarkersFromPlan(currentPlan, parkMap);
+    const outOfSync = isMarkersOutOfSyncWithSchedule(
+      activeMarkers,
+      currentPlan.schedule || []
+    );
+
+    return (
+      <ParkMapRouteEditor
+        mapImageDataUrl={parkMap.imageDataUrl}
+        mapName={parkMap.mapName}
+        planTitle={currentPlan.docTitle}
+        zones={parkMap.zones}
+        markers={activeMarkers}
+        routeStyle={currentPlan.mapRouteStyle ?? 'polyline'}
+        onRouteStyleChange={(style) => {
+          setRouteDirty(true);
+          setCurrentPlan((prev) => (prev ? { ...prev, mapRouteStyle: style } : prev));
+        }}
+        onChange={(nextMarkers: PlanMapMarker[]) => {
+          setRouteDirty(true);
+          setCurrentPlan((prev) => (prev ? { ...prev, mapRouteMarkers: nextMarkers } : prev));
+        }}
+        onResetFromSchedule={() => {
+          setRouteDirty(true);
+          setCurrentPlan((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  mapRouteMarkers: buildInitialMapMarkersFromPlan(
+                    { ...prev, mapRouteMarkers: undefined },
+                    parkMap
+                  ),
+                }
+              : prev
+          );
+        }}
+        onSaveRoute={() => void handleSavePlanRoute(currentPlan, false)}
+        savingRoute={savingRoute}
+        routeDirty={routeDirty}
+        lastSavedAt={routeLastSavedAt}
+        scheduleOutOfSync={outOfSync}
+        onSyncToSchedule={handleSyncMarkersToSchedule}
+        routeTemplates={routeTemplates}
+        savingTemplate={savingTemplate}
+        onSaveTemplate={handleSaveRouteTemplate}
+        onDeleteTemplate={handleDeleteRouteTemplate}
+        onApplyTemplateNotice={(text) => setFeedback({ type: 'success', text })}
+      />
+    );
+  };
 
   const handleSavePlanToKnowledge = async () => {
     if (!currentPlan) return;
@@ -2728,48 +2968,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
                     {/* 园区路线点位与走向标注（客户版） */}
                     {parkMap?.imageDataUrl ? (
-                      <ParkMapRouteEditor
-                        mapImageDataUrl={parkMap.imageDataUrl}
-                        mapName={parkMap.mapName}
-                        planTitle={currentPlan.docTitle}
-                        zones={parkMap.zones}
-                        markers={
-                          currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
-                            ? currentPlan.mapRouteMarkers
-                            : buildInitialMapMarkersFromPlan(currentPlan, parkMap)
-                        }
-                        routeStyle={currentPlan.mapRouteStyle ?? 'polyline'}
-                        onRouteStyleChange={(style) => {
-                          setRouteDirty(true);
-                          setCurrentPlan((prev) =>
-                            prev ? { ...prev, mapRouteStyle: style } : prev
-                          );
-                        }}
-                        onChange={(nextMarkers: PlanMapMarker[]) => {
-                          setRouteDirty(true);
-                          setCurrentPlan((prev) =>
-                            prev ? { ...prev, mapRouteMarkers: nextMarkers } : prev
-                          );
-                        }}
-                        onResetFromSchedule={() => {
-                          setRouteDirty(true);
-                          setCurrentPlan((prev) =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  mapRouteMarkers: buildInitialMapMarkersFromPlan(
-                                    { ...prev, mapRouteMarkers: undefined },
-                                    parkMap
-                                  ),
-                                }
-                              : prev
-                          );
-                        }}
-                        onSaveRoute={() => void handleSavePlanRoute(currentPlan, false)}
-                        savingRoute={savingRoute}
-                        routeDirty={routeDirty}
-                        lastSavedAt={routeLastSavedAt}
-                      />
+                      renderPlanMapRouteEditor()
                     ) : (
                       <div className="bg-white rounded-2xl border border-dashed border-emerald-200 p-4 flex items-center justify-between gap-3 text-xs">
                         <span className="text-stone-600">
@@ -3003,50 +3202,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     )}
 
                     {/* 园区路线点位与走向标注（工作人员执行版） */}
-                    {parkMap?.imageDataUrl && (
-                      <ParkMapRouteEditor
-                        mapImageDataUrl={parkMap.imageDataUrl}
-                        mapName={parkMap.mapName}
-                        planTitle={currentPlan.docTitle}
-                        zones={parkMap.zones}
-                        markers={
-                          currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
-                            ? currentPlan.mapRouteMarkers
-                            : buildInitialMapMarkersFromPlan(currentPlan, parkMap)
-                        }
-                        routeStyle={currentPlan.mapRouteStyle ?? 'polyline'}
-                        onRouteStyleChange={(style) => {
-                          setRouteDirty(true);
-                          setCurrentPlan((prev) =>
-                            prev ? { ...prev, mapRouteStyle: style } : prev
-                          );
-                        }}
-                        onChange={(nextMarkers: PlanMapMarker[]) => {
-                          setRouteDirty(true);
-                          setCurrentPlan((prev) =>
-                            prev ? { ...prev, mapRouteMarkers: nextMarkers } : prev
-                          );
-                        }}
-                        onResetFromSchedule={() => {
-                          setRouteDirty(true);
-                          setCurrentPlan((prev) =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  mapRouteMarkers: buildInitialMapMarkersFromPlan(
-                                    { ...prev, mapRouteMarkers: undefined },
-                                    parkMap
-                                  ),
-                                }
-                              : prev
-                          );
-                        }}
-                        onSaveRoute={() => void handleSavePlanRoute(currentPlan, false)}
-                        savingRoute={savingRoute}
-                        routeDirty={routeDirty}
-                        lastSavedAt={routeLastSavedAt}
-                      />
-                    )}
+                    {parkMap?.imageDataUrl && renderPlanMapRouteEditor()}
 
                     {/* 实施时间轴 */}
                     <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-3">

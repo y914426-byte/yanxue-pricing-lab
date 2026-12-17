@@ -8,6 +8,8 @@ import {
 } from '../lib/demand-resource-match.ts';
 import { renderOfficialDocHtml } from '../lib/official-doc-export.ts';
 import {
+  applyRouteTemplateFull,
+  applyRouteTemplateWaypointsToMarkers,
   buildInitialMapMarkersFromPlan,
   buildSmoothPathPoints,
   buildSvgPathD,
@@ -16,12 +18,14 @@ import {
   getSegmentPoints,
   insertMarkerAfter,
   insertWaypointOnSegment,
+  isMarkersOutOfSyncWithSchedule,
   moveMarkerOrder,
   removeLastWaypointFromSegment,
   removeLastWaypointOverall,
   removeMarkerCleanly,
   removeWaypointFromSegment,
   samplePolylineAtFraction,
+  syncScheduleFromMarkers,
   updateWaypointPosition,
 } from '../lib/park-map-route.ts';
 
@@ -497,5 +501,134 @@ assert.equal(reduceMarkers[1].waypointsToNext, undefined);
 // 单段移除最后一个折点直至为空
 reduceMarkers = removeLastWaypointFromSegment(reduceMarkers, 'm1');
 assert.equal(reduceMarkers[0].waypointsToNext, undefined);
+
+// 14. 地图点位同步至方案时间轴 & 路线模板复用验证
+const baseSchedule = [
+  {
+    timeRange: '09:00-09:30',
+    duration: '30分钟',
+    activityName: '集合签到',
+    location: '北门主入口',
+    goalAndContent: '原有签到目标与分组规则',
+    supportNotes: '原有接车与队旗分工',
+  },
+  {
+    timeRange: '09:30-10:30',
+    duration: '60分钟',
+    activityName: '农耕采摘',
+    location: '稻田餐厅小菜地',
+    goalAndContent: '原有蔬菜认知教学目标',
+    supportNotes: '原有手套与篮筐准备',
+  },
+];
+
+const editedMarkersForSync = [
+  {
+    id: 'stop-2',
+    order: 1,
+    x: 40,
+    y: 55,
+    timeRange: '09:15-10:15',
+    duration: '60分钟',
+    activityName: '农耕采摘（先采后学）',
+    location: '稻田餐厅小菜地',
+  },
+  {
+    id: 'stop-new',
+    order: 2,
+    x: 68,
+    y: 42,
+    timeRange: '10:15-10:45',
+    duration: '30分钟',
+    activityName: '草坪拓展热身',
+    location: '阳光大草坪',
+  },
+];
+
+assert.equal(isMarkersOutOfSyncWithSchedule(editedMarkersForSync, baseSchedule), true);
+const syncedSchedule = syncScheduleFromMarkers(editedMarkersForSync, baseSchedule);
+assert.equal(syncedSchedule.length, 2);
+// 匹配到“农耕采摘”并保留原有教学目标与支持备注
+assert.equal(syncedSchedule[0].timeRange, '09:15-10:15');
+assert.equal(syncedSchedule[0].goalAndContent, '原有蔬菜认知教学目标');
+assert.equal(syncedSchedule[0].supportNotes, '原有手套与篮筐准备');
+// 全新插入点位自动生成清晰默认内容
+assert.equal(syncedSchedule[1].location, '阳光大草坪');
+assert.ok(syncedSchedule[1].goalAndContent.includes('阳光大草坪'));
+assert.equal(isMarkersOutOfSyncWithSchedule(editedMarkersForSync, syncedSchedule), false);
+
+// 路线模板：整线套用 & 仅套折线
+const sampleTemplate = {
+  id: 'tpl-1',
+  name: '标准绕湖亲子线',
+  routeStyle: 'smooth',
+  updatedAt: '2026-12-17T00:00:00Z',
+  markers: [
+    {
+      id: 't1',
+      order: 1,
+      x: 52,
+      y: 16,
+      timeRange: '09:00-09:30',
+      duration: '30分钟',
+      activityName: '模板集合',
+      location: '北门主入口',
+      waypointsToNext: [{ id: 'tw1', x: 42, y: 30 }],
+    },
+    {
+      id: 't2',
+      order: 2,
+      x: 36,
+      y: 62,
+      timeRange: '09:30-10:30',
+      duration: '60分钟',
+      activityName: '模板采摘',
+      location: '稻田餐厅小菜地',
+    },
+  ],
+};
+
+const fullApplied = applyRouteTemplateFull(sampleTemplate);
+assert.equal(fullApplied.routeStyle, 'smooth');
+assert.equal(fullApplied.markers.length, 2);
+assert.equal(fullApplied.markers[0].waypointsToNext?.length, 1);
+assert.notEqual(fullApplied.markers[0].id, 't1');
+
+const currentPlanMarkers = [
+  {
+    id: 'c1',
+    order: 1,
+    x: 10,
+    y: 10,
+    timeRange: '13:30-14:00',
+    duration: '30分钟',
+    activityName: '下午开营',
+    location: '北门主入口',
+  },
+  {
+    id: 'c2',
+    order: 2,
+    x: 90,
+    y: 90,
+    timeRange: '14:00-15:00',
+    duration: '60分钟',
+    activityName: '干花相框',
+    location: '稻田餐厅小菜地',
+  },
+];
+
+const wpOnlyApplied = applyRouteTemplateWaypointsToMarkers(currentPlanMarkers, sampleTemplate);
+assert.equal(wpOnlyApplied.matchedStops, 2);
+assert.equal(wpOnlyApplied.matchedSegments, 1);
+assert.equal(wpOnlyApplied.routeStyle, 'smooth');
+// 保留原时间与活动名称，复用模板坐标与折线
+assert.equal(wpOnlyApplied.markers[0].timeRange, '13:30-14:00');
+assert.equal(wpOnlyApplied.markers[0].activityName, '下午开营');
+assert.equal(wpOnlyApplied.markers[0].x, 52);
+assert.equal(wpOnlyApplied.markers[0].y, 16);
+assert.equal(wpOnlyApplied.markers[0].waypointsToNext?.length, 1);
+assert.equal(wpOnlyApplied.markers[0].waypointsToNext?.[0].x, 42);
+assert.equal(wpOnlyApplied.markers[1].x, 36);
+assert.equal(wpOnlyApplied.markers[1].y, 62);
 
 console.log('Passed: demand auto-extract, resource matching, audience profiles, dual-edition export & park-map route tests.');
