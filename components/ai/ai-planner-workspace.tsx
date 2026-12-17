@@ -5547,21 +5547,26 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                 )}
               </div>
 
-              <div className="pt-3 border-t border-stone-100 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowParkMapModal(false)}
-                  className="px-4 py-2 rounded-xl border border-stone-200 text-stone-600 font-semibold"
-                >
-                  关闭
-                </button>
-                <button
-                  type="submit"
-                  disabled={mapSaving}
-                  className="px-4 py-2 rounded-xl bg-[#183325] hover:bg-[#234935] text-white font-bold disabled:opacity-50"
-                >
-                  {mapSaving ? '保存同步中…' : '保存地图并同步至园区设施库'}
-                </button>
+              <div className="sticky bottom-0 -mx-5 -mb-5 px-5 py-3 border-t border-stone-200 bg-white/95 backdrop-blur-xs z-30 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-stone-500">
+                  提示：打点定位或连接真实道路后，点击右侧保存按钮即可生效并同步设施库
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowParkMapModal(false)}
+                    className="px-4 py-2 rounded-xl border border-stone-200 text-stone-600 font-semibold hover:bg-stone-50"
+                  >
+                    关闭
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={mapSaving}
+                    className="px-4 py-2 rounded-xl bg-[#183325] hover:bg-[#234935] text-white font-bold disabled:opacity-50"
+                  >
+                    {mapSaving ? '保存同步中…' : '保存地图并同步至园区设施库'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

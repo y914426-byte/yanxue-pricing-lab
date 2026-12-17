@@ -20,6 +20,7 @@ import {
   Minimize2,
   Minus,
   Crosshair,
+  Move,
 } from 'lucide-react';
 import {
   buildSvgPathD,
@@ -154,6 +155,8 @@ export function ParkMapZoneAnnotator({
   const [showAllLabelsInRoadTab, setShowAllLabelsInRoadTab] = useState<boolean>(false);
   const [focusActiveRoad, setFocusActiveRoad] = useState<boolean>(true);
   const [showRoadDurationBadges, setShowRoadDurationBadges] = useState<boolean>(true);
+  const [allowDragPinsInRoadTab, setAllowDragPinsInRoadTab] = useState<boolean>(false);
+  const [showLabelsInPinTab, setShowLabelsInPinTab] = useState<boolean>(true);
 
   // 下拉快速新建道路表单状态
   const [newRoadFromIdx, setNewRoadFromIdx] = useState<number>(0);
@@ -173,6 +176,7 @@ export function ParkMapZoneAnnotator({
   useEffect(() => {
     setActiveTab(initialTab);
     setRoadFromZoneIdx(null);
+    setAllowDragPinsInRoadTab(false);
   }, [initialTab]);
 
   useEffect(() => {
@@ -367,7 +371,7 @@ export function ParkMapZoneAnnotator({
 
   const handleZonePinPointerDown = (e: React.PointerEvent<HTMLButtonElement>, idx: number) => {
     e.stopPropagation();
-    if (activeTab === 'roads') {
+    if (activeTab === 'roads' && !allowDragPinsInRoadTab) {
       if (roadFromZoneIdx === null) {
         setRoadFromZoneIdx(idx);
       } else if (roadFromZoneIdx === idx) {
@@ -379,8 +383,12 @@ export function ParkMapZoneAnnotator({
       return;
     }
 
-    setSelectedZoneIdx(idx);
-    setSelectedEdgeId(null);
+    if (activeTab === 'roads') {
+      setHoveredZoneIdx(idx);
+    } else {
+      setSelectedZoneIdx(idx);
+      setSelectedEdgeId(null);
+    }
     if (!canvasRef.current) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = {
@@ -570,9 +578,42 @@ export function ParkMapZoneAnnotator({
                 <Plus className="w-3.5 h-3.5" />
                 <span>点击地图加点</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setShowLabelsInPinTab((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-lg font-bold inline-flex items-center gap-1 border ${
+                  showLabelsInPinTab
+                    ? 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
+                    : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                }`}
+                title="收起其它名称标签可看清建筑地标，精准把圆点拖到准确位置"
+              >
+                {showLabelsInPinTab ? (
+                  <EyeOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5" />
+                )}
+                <span>{showLabelsInPinTab ? '隐藏文字标签' : '显示文字标签'}</span>
+              </button>
             </>
           ) : (
             <>
+              <button
+                type="button"
+                onClick={() => {
+                  setAllowDragPinsInRoadTab((v) => !v);
+                  setRoadFromZoneIdx(null);
+                }}
+                className={`px-2.5 py-1.5 rounded-lg font-bold inline-flex items-center gap-1 border transition-colors ${
+                  allowDragPinsInRoadTab
+                    ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                    : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                }`}
+                title="开启后可在当前清爽视图直接按住任意圆点拖动修改坐标，关联道路会自动跟随"
+              >
+                <Move className="w-3.5 h-3.5" />
+                <span>{allowDragPinsInRoadTab ? '微调点位中（完成点此）' : '修改点位位置'}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setShowAllLabelsInRoadTab((v) => !v)}
@@ -667,12 +708,14 @@ export function ParkMapZoneAnnotator({
       <div className="px-3 py-1.5 rounded-xl bg-white/95 border border-stone-200 text-[11px] text-stone-600 flex flex-wrap items-center justify-between gap-2">
         <span>
           {activeTab === 'roads'
-            ? roadFromZoneIdx !== null
-              ? `🛣️ 已选起点「${zones[roadFromZoneIdx]?.title}」：请点击图上另一个小圆点即可连线（或直接用右侧下拉框选起终点）。`
-              : '🛣️ 专属道路连接视图：大标签已隐藏以露出完整园路与桥梁！可在右侧下拉直接选起点/终点建路，或在图上点两个小圆点建路，再拖动橙线上的「+」沿真实道路弯折。'
+            ? allowDragPinsInRoadTab
+              ? '🖐️ 已开启「修改点位位置」权限：现在可以直接按住地图上任意小圆点拖动放到精准地标（如大门/草坪/作坊/表演场），调好后再点上方「微调点位中」即可切回连线。'
+              : roadFromZoneIdx !== null
+                ? `🛣️ 已选起点「${zones[roadFromZoneIdx]?.title}」：请点击图上另一个小圆点即可连线（或直接用右侧下拉框选起终点）。`
+                : '🛣️ 专属道路连接视图：点击上方「修改点位位置」可直接拖动校准圆点；或在右侧下拉选起点/终点建路，拖动橙线上的「+」沿园路弯折。'
             : pinMode === 'add_pin'
               ? '👆 请直接在地图空白处点击打下新分区点位，随后在右侧完善容量与实地情况。'
-              : '📍 拖动编号圆点校准点位坐标；右侧顶部可快速切换包括「设施库同步」在内的全部点位。'}
+              : '📍 拖动编号圆点校准点位坐标；可点「隐藏文字标签」看清地标精准对齐。'}
         </span>
       </div>
 
@@ -935,14 +978,24 @@ export function ParkMapZoneAnnotator({
                     <button
                       type="button"
                       onPointerDown={(ev) => handleZonePinPointerDown(ev, idx)}
-                      className={`absolute left-0 top-0 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow transition-transform cursor-crosshair flex items-center justify-center ${
+                      className={`absolute left-0 top-0 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow transition-transform flex items-center justify-center ${
+                        allowDragPinsInRoadTab
+                          ? 'cursor-grab active:cursor-grabbing ring-2 ring-amber-300'
+                          : 'cursor-crosshair'
+                      } ${
                         isRoadStart
                           ? 'w-4.5 h-4.5 bg-teal-600 text-white text-[9px] font-black ring-4 ring-teal-300 scale-115'
                           : isActiveRoadEndpoint
                             ? 'w-4 h-4 bg-orange-600 text-white text-[8px] font-black ring-2 ring-orange-200'
-                            : `w-3 h-3 ${pinColor} hover:scale-150`
+                            : allowDragPinsInRoadTab
+                              ? `w-3.5 h-3.5 ${pinColor} hover:scale-150`
+                              : `w-3 h-3 ${pinColor} hover:scale-150`
                       }`}
-                      title={`点击连线：${idx + 1}. ${z.title}`}
+                      title={
+                        allowDragPinsInRoadTab
+                          ? `按住拖动微调位置：${idx + 1}. ${z.title}（${coord.x}%, ${coord.y}%）`
+                          : `点击连线：${idx + 1}. ${z.title}`
+                      }
                     >
                       {(isRoadStart || isActiveRoadEndpoint) && <span>{idx + 1}</span>}
                     </button>
@@ -990,26 +1043,28 @@ export function ParkMapZoneAnnotator({
                   >
                     {idx + 1}
                   </button>
-                  <button
-                    type="button"
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      setSelectedZoneIdx(idx);
-                      setSelectedEdgeId(null);
-                    }}
-                    className={`absolute left-0 top-3.5 -translate-x-1/2 px-1.5 py-0.5 rounded bg-white/95 border text-[10px] font-bold whitespace-nowrap shadow-xs max-w-[130px] truncate ${
-                      isSelected
-                        ? 'border-amber-500 text-amber-900'
-                        : needsCalibration
-                          ? 'border-amber-300 text-amber-900'
-                          : 'border-stone-200 text-stone-800'
-                    }`}
-                  >
-                    {needsCalibration && (
-                      <span className="text-[9px] text-amber-700 mr-0.5">[待定位]</span>
-                    )}
-                    {z.title || `分区 ${idx + 1}`}
-                  </button>
+                  {(showLabelsInPinTab || isSelected || needsCalibration) && (
+                    <button
+                      type="button"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        setSelectedZoneIdx(idx);
+                        setSelectedEdgeId(null);
+                      }}
+                      className={`absolute left-0 top-3.5 -translate-x-1/2 px-1.5 py-0.5 rounded bg-white/95 border text-[10px] font-bold whitespace-nowrap shadow-xs max-w-[130px] truncate ${
+                        isSelected
+                          ? 'border-amber-500 text-amber-900'
+                          : needsCalibration
+                            ? 'border-amber-300 text-amber-900'
+                            : 'border-stone-200 text-stone-800'
+                      }`}
+                    >
+                      {needsCalibration && (
+                        <span className="text-[9px] text-amber-700 mr-0.5">[待定位]</span>
+                      )}
+                      {z.title || `分区 ${idx + 1}`}
+                    </button>
+                  )}
                 </div>
               );
             })}
