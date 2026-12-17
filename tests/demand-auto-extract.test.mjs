@@ -7,7 +7,21 @@ import {
   synthesizeCleanStudyPlanTitle,
 } from '../lib/demand-resource-match.ts';
 import { renderOfficialDocHtml } from '../lib/official-doc-export.ts';
-import { buildInitialMapMarkersFromPlan } from '../lib/park-map-route.ts';
+import {
+  buildInitialMapMarkersFromPlan,
+  buildSmoothPathPoints,
+  buildSvgPathD,
+  clearAllWaypoints,
+  clearSegmentWaypoints,
+  getSegmentPoints,
+  insertMarkerAfter,
+  insertWaypointOnSegment,
+  moveMarkerOrder,
+  removeMarkerCleanly,
+  removeWaypointFromSegment,
+  samplePolylineAtFraction,
+  updateWaypointPosition,
+} from '../lib/park-map-route.ts';
 
 // 1. 空白文本安全返回空对象
 assert.deepEqual(extractDemandFieldsFromText(''), {});
@@ -279,5 +293,185 @@ const htmlWithMap = renderOfficialDocHtml(
 );
 assert.ok(htmlWithMap.includes('附图：园区研学路线与点位动线标注图'));
 assert.ok(htmlWithMap.includes('data:image/png;base64,iVBORw0KGgo='));
+
+// 13. 园区折线路径、折点增删改、点位插删与方向采样验证
+const preservedWithWaypoints = buildInitialMapMarkersFromPlan(
+  {
+    ...samplePlan,
+    mapRouteMarkers: [
+      {
+        id: 'p1',
+        order: 1,
+        x: 10,
+        y: 20,
+        timeRange: '09:00-09:30',
+        duration: '30分钟',
+        activityName: '集合',
+        location: '北门',
+        waypointsToNext: [
+          { id: '', x: -5, y: 105.44 },
+          { id: 'wp-valid', x: 30.26, y: 40.82 },
+          { id: 'wp-bad', x: Number.NaN, y: 50 },
+        ],
+      },
+      {
+        id: 'p2',
+        order: 2,
+        x: 60,
+        y: 80,
+        timeRange: '09:30-10:30',
+        duration: '60分钟',
+        activityName: '手工',
+        location: '作坊区',
+        waypointsToNext: [{ id: 'wp-tail', x: 50, y: 50 }],
+      },
+    ],
+  },
+  null
+);
+assert.equal(preservedWithWaypoints.length, 2);
+assert.equal(preservedWithWaypoints[0].waypointsToNext?.length, 2);
+assert.deepEqual(preservedWithWaypoints[0].waypointsToNext?.[0], {
+  id: 'p1-wp-1',
+  x: 2,
+  y: 98,
+});
+assert.deepEqual(preservedWithWaypoints[0].waypointsToNext?.[1], {
+  id: 'wp-valid',
+  x: 30.3,
+  y: 40.8,
+});
+// 最后一个点位不应保留指向下一段的折点
+assert.equal(preservedWithWaypoints[1].waypointsToNext, undefined);
+
+// 折点插入、更新、单删、单段拉直、全部拉直
+let routeMarkers = [
+  {
+    id: 'm1',
+    order: 1,
+    x: 10,
+    y: 10,
+    timeRange: '09:00',
+    duration: '30分钟',
+    activityName: '点1',
+    location: '北门',
+  },
+  {
+    id: 'm2',
+    order: 2,
+    x: 50,
+    y: 10,
+    timeRange: '10:00',
+    duration: '30分钟',
+    activityName: '点2',
+    location: '草坪',
+  },
+  {
+    id: 'm3',
+    order: 3,
+    x: 80,
+    y: 60,
+    timeRange: '11:00',
+    duration: '30分钟',
+    activityName: '点3',
+    location: '作坊区',
+  },
+];
+
+const insWp1 = insertWaypointOnSegment(routeMarkers, 'm1', 0, { x: 30, y: 25 });
+routeMarkers = insWp1.markers;
+assert.equal(routeMarkers[0].waypointsToNext?.length, 1);
+assert.equal(routeMarkers[0].waypointsToNext?.[0].id, insWp1.waypointId);
+
+routeMarkers = updateWaypointPosition(routeMarkers, 'm1', insWp1.waypointId, 32.34, 28.66);
+assert.equal(routeMarkers[0].waypointsToNext?.[0].x, 32.3);
+assert.equal(routeMarkers[0].waypointsToNext?.[0].y, 28.7);
+
+const insWp2 = insertWaypointOnSegment(routeMarkers, 'm2', 0, { x: 65, y: 40 });
+routeMarkers = insWp2.markers;
+assert.equal(routeMarkers[1].waypointsToNext?.length, 1);
+
+routeMarkers = removeWaypointFromSegment(routeMarkers, 'm1', insWp1.waypointId);
+assert.equal(routeMarkers[0].waypointsToNext, undefined);
+assert.equal(routeMarkers[1].waypointsToNext?.length, 1);
+
+routeMarkers = insertWaypointOnSegment(routeMarkers, 'm1', 0, { x: 25, y: 35 }).markers;
+routeMarkers = clearSegmentWaypoints(routeMarkers, 'm1');
+assert.equal(routeMarkers[0].waypointsToNext, undefined);
+assert.equal(routeMarkers[1].waypointsToNext?.length, 1);
+
+routeMarkers = clearAllWaypoints(routeMarkers);
+assert.equal(routeMarkers[1].waypointsToNext, undefined);
+
+// 点位插入、移动重排、清理删除与受影响路段折点清理
+routeMarkers = insertWaypointOnSegment(routeMarkers, 'm1', 0, { x: 28, y: 20 }).markers;
+routeMarkers = insertWaypointOnSegment(routeMarkers, 'm2', 0, { x: 68, y: 35 }).markers;
+
+const moved = moveMarkerOrder(routeMarkers, 0, 1);
+assert.deepEqual(
+  moved.map((m) => [m.id, m.order]),
+  [
+    ['m2', 1],
+    ['m1', 2],
+    ['m3', 3],
+  ]
+);
+// m2->m1 与 m1->m3 的端点对都已变化，旧折点应被清理
+assert.equal(moved[0].waypointsToNext, undefined);
+assert.equal(moved[1].waypointsToNext, undefined);
+
+const insertedMid = insertMarkerAfter(routeMarkers, 0, '游客中心');
+assert.equal(insertedMid.markers.length, 4);
+assert.deepEqual(
+  insertedMid.markers.map((m) => m.order),
+  [1, 2, 3, 4]
+);
+// 被拆分的 m1->m2 旧折点清空，未受影响的 m2->m3 保留
+assert.equal(insertedMid.markers[0].waypointsToNext, undefined);
+assert.equal(insertedMid.markers[1].x, 30);
+assert.equal(insertedMid.markers[1].y, 10);
+assert.equal(insertedMid.markers[2].waypointsToNext?.length, 1);
+
+const removedMid = removeMarkerCleanly(insertedMid.markers, 'm2');
+assert.deepEqual(
+  removedMid.map((m) => [m.id, m.order]),
+  [
+    ['m1', 1],
+    [insertedMid.markerId, 2],
+    ['m3', 3],
+  ]
+);
+// m2 被删后，其前驱新点位的 waypointsToNext 应保持为空
+assert.equal(removedMid[1].waypointsToNext, undefined);
+
+// SVG 折线与平滑曲线路径生成 & L 型折线中点箭头采样
+const lShapePoints = [
+  { x: 10, y: 10 },
+  { x: 50, y: 10 },
+  { x: 50, y: 50 },
+];
+const polyD = buildSvgPathD(lShapePoints, 'polyline');
+assert.equal(polyD, 'M 10 10 L 50 10 L 50 50');
+
+const smoothPts = buildSmoothPathPoints(lShapePoints, 6);
+assert.ok(smoothPts.length > lShapePoints.length);
+assert.deepEqual(smoothPts[0], lShapePoints[0]);
+assert.deepEqual(smoothPts[smoothPts.length - 1], lShapePoints[2]);
+const smoothD = buildSvgPathD(lShapePoints, 'smooth');
+assert.ok(smoothD.startsWith('M 10 10 L '));
+
+const segPts = getSegmentPoints(
+  { ...routeMarkers[0], x: 10, y: 10, waypointsToNext: [{ id: 'w1', x: 50, y: 10 }] },
+  { ...routeMarkers[1], x: 50, y: 50 }
+);
+assert.equal(segPts.length, 3);
+
+// L 型等长两段（横40 + 竖40 = 80），50% 弧长恰好落在拐点 (50, 10)，75% 落在竖直段中点 (50, 30) 向下 (+90°)
+const lMid = samplePolylineAtFraction(lShapePoints, 0.75, 1);
+assert.ok(lMid);
+assert.equal(Math.round(lMid.x), 50);
+assert.equal(Math.round(lMid.y), 30);
+assert.equal(Math.round(lMid.angleDeg), 90);
+assert.equal(Math.round(lMid.totalLength), 80);
 
 console.log('Passed: demand auto-extract, resource matching, audience profiles, dual-edition export & park-map route tests.');

@@ -753,7 +753,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     void renderAnnotatedMapToDataUrl(
       parkMap.imageDataUrl,
       currentPlan.mapRouteMarkers,
-      currentPlan.docTitle
+      currentPlan.docTitle,
+      currentPlan.mapRouteStyle ?? 'polyline'
     )
       .then((url) => {
         if (!cancelled) setOfficialMapPreviewUrl(url);
@@ -777,7 +778,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       const routeMapImageDataUrl = await renderAnnotatedMapToDataUrl(
         parkMap.imageDataUrl,
         markers,
-        plan.docTitle
+        plan.docTitle,
+        plan.mapRouteStyle ?? 'polyline'
       );
       return { ...plan, mapRouteMarkers: markers, routeMapImageDataUrl };
     } catch {
@@ -2558,6 +2560,12 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                             ? currentPlan.mapRouteMarkers
                             : buildInitialMapMarkersFromPlan(currentPlan, parkMap)
                         }
+                        routeStyle={currentPlan.mapRouteStyle ?? 'polyline'}
+                        onRouteStyleChange={(style) =>
+                          setCurrentPlan((prev) =>
+                            prev ? { ...prev, mapRouteStyle: style } : prev
+                          )
+                        }
                         onChange={(nextMarkers: PlanMapMarker[]) =>
                           setCurrentPlan((prev) =>
                             prev ? { ...prev, mapRouteMarkers: nextMarkers } : prev
@@ -2820,6 +2828,12 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                           currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
                             ? currentPlan.mapRouteMarkers
                             : buildInitialMapMarkersFromPlan(currentPlan, parkMap)
+                        }
+                        routeStyle={currentPlan.mapRouteStyle ?? 'polyline'}
+                        onRouteStyleChange={(style) =>
+                          setCurrentPlan((prev) =>
+                            prev ? { ...prev, mapRouteStyle: style } : prev
+                          )
                         }
                         onChange={(nextMarkers: PlanMapMarker[]) =>
                           setCurrentPlan((prev) =>

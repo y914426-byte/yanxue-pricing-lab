@@ -56,6 +56,14 @@ export type PlanKnowledgeSource = {
   adaptationNote: string;
 };
 
+export type PlanMapWaypoint = {
+  id: string;
+  x: number;
+  y: number;
+};
+
+export type PlanMapRouteStyle = 'polyline' | 'smooth';
+
 export type PlanMapMarker = {
   id: string;
   order: number;
@@ -66,6 +74,8 @@ export type PlanMapMarker = {
   activityName: string;
   location: string;
   note?: string;
+  /** 从当前点位到下一顺序点位之间的折线中间拐点（百分比坐标 0-100） */
+  waypointsToNext?: PlanMapWaypoint[];
 };
 
 export type OfficialStudyPlan = {
@@ -87,6 +97,7 @@ export type OfficialStudyPlan = {
   staffExecutionNotes?: string[];
   pricingEstimate?: PlanPricingEstimate;
   mapRouteMarkers?: PlanMapMarker[];
+  mapRouteStyle?: PlanMapRouteStyle;
   routeMapImageDataUrl?: string;
   landingChecks: string[];
   knowledgeSources: PlanKnowledgeSource[];

@@ -1,4 +1,14 @@
-import type { OfficialStudyPlan, PlanMapMarker } from '@/lib/official-doc-export';
+import type {
+  OfficialStudyPlan,
+  PlanMapMarker,
+  PlanMapRouteStyle,
+  PlanMapWaypoint,
+} from '@/lib/official-doc-export';
+
+export type Point2D = {
+  x: number;
+  y: number;
+};
 
 export type ParkMapZoneCoord = {
   title: string;
@@ -17,6 +27,41 @@ export type ParkMapSource = {
 
 function clampCoord(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(val * 10) / 10));
+}
+
+function createId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+}
+
+function normalizeWaypoints(raw: unknown, prefixId: string): PlanMapWaypoint[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const cleaned: PlanMapWaypoint[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i] as Partial<PlanMapWaypoint> | null | undefined;
+    if (!item || typeof item !== 'object') continue;
+    const nx = Number(item.x);
+    const ny = Number(item.y);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) continue;
+    cleaned.push({
+      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `${prefixId}-wp-${i + 1}`,
+      x: clampCoord(nx, 2, 98),
+      y: clampCoord(ny, 2, 98),
+    });
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function reindexMarkers(list: PlanMapMarker[]): PlanMapMarker[] {
+  return list.map((m, idx) => ({
+    ...m,
+    order: idx + 1,
+    waypointsToNext:
+      idx === list.length - 1
+        ? undefined
+        : m.waypointsToNext && m.waypointsToNext.length > 0
+          ? m.waypointsToNext
+          : undefined,
+  }));
 }
 
 function twoCharTokens(text: string): string[] {
@@ -125,17 +170,23 @@ export function buildInitialMapMarkersFromPlan(
   parkMap: ParkMapSource | null
 ): PlanMapMarker[] {
   if (Array.isArray(plan.mapRouteMarkers) && plan.mapRouteMarkers.length > 0) {
-    return plan.mapRouteMarkers.map((m, idx) => ({
-      id: m.id || `stop-${idx + 1}`,
-      order: idx + 1,
-      x: clampCoord(Number(m.x) || 50, 3, 97),
-      y: clampCoord(Number(m.y) || 50, 4, 96),
-      timeRange: String(m.timeRange || ''),
-      duration: String(m.duration || ''),
-      activityName: String(m.activityName || ''),
-      location: String(m.location || ''),
-      note: m.note ? String(m.note) : '',
-    }));
+    return reindexMarkers(
+      plan.mapRouteMarkers.map((m, idx) => {
+        const id = m.id || `stop-${idx + 1}`;
+        return {
+          id,
+          order: idx + 1,
+          x: clampCoord(Number(m.x) || 50, 3, 97),
+          y: clampCoord(Number(m.y) || 50, 4, 96),
+          timeRange: String(m.timeRange || ''),
+          duration: String(m.duration || ''),
+          activityName: String(m.activityName || ''),
+          location: String(m.location || ''),
+          note: m.note ? String(m.note) : '',
+          waypointsToNext: normalizeWaypoints(m.waypointsToNext, id),
+        };
+      })
+    );
   }
 
   const steps = Array.isArray(plan.schedule) ? plan.schedule : [];
@@ -188,6 +239,345 @@ export function buildInitialMapMarkersFromPlan(
   return markers;
 }
 
+/**
+ * 获取从当前点位到下一个点位的完整折点序列（起点 + 中间折点 + 终点）
+ */
+export function getSegmentPoints(from: PlanMapMarker, to: PlanMapMarker): Point2D[] {
+  const mids = (from.waypointsToNext || []).map((w) => ({ x: w.x, y: w.y }));
+  return [{ x: from.x, y: from.y }, ...mids, { x: to.x, y: to.y }];
+}
+
+function interpolateCatmullRomPoint(
+  p0: Point2D,
+  p1: Point2D,
+  p2: Point2D,
+  p3: Point2D,
+  t0: number,
+  t1: number,
+  t2: number,
+  t3: number,
+  t: number
+): Point2D {
+  const lerp = (a: Point2D, b: Point2D, ta: number, tb: number): Point2D => {
+    const denom = tb - ta;
+    if (Math.abs(denom) < 1e-6) return { x: a.x, y: a.y };
+    const w1 = (tb - t) / denom;
+    const w2 = (t - ta) / denom;
+    return {
+      x: w1 * a.x + w2 * b.x,
+      y: w1 * a.y + w2 * b.y,
+    };
+  };
+
+  const A1 = lerp(p0, p1, t0, t1);
+  const A2 = lerp(p1, p2, t1, t2);
+  const A3 = lerp(p2, p3, t2, t3);
+  const B1 = lerp(A1, A2, t0, t2);
+  const B2 = lerp(A2, A3, t1, t3);
+  const C = lerp(B1, B2, t1, t2);
+  return {
+    x: clampCoord(C.x, 1, 99),
+    y: clampCoord(C.y, 1, 99),
+  };
+}
+
+/**
+ * 使用向心 Catmull-Rom 样条为 >= 3 点的折线生成经过每个控制点的平滑曲线点列
+ */
+export function buildSmoothPathPoints(points: Point2D[], samplesPerSpan = 10): Point2D[] {
+  if (points.length < 3) return points.map((p) => ({ x: p.x, y: p.y }));
+  const steps = Math.max(2, Math.round(samplesPerSpan));
+  const result: Point2D[] = [{ x: points[0].x, y: points[0].y }];
+
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p0 =
+      i === 0
+        ? { x: 2 * points[0].x - points[1].x, y: 2 * points[0].y - points[1].y }
+        : points[i - 1];
+    const p3 =
+      i + 2 < points.length
+        ? points[i + 2]
+        : {
+            x: 2 * points[points.length - 1].x - points[points.length - 2].x,
+            y: 2 * points[points.length - 1].y - points[points.length - 2].y,
+          };
+
+    const t0 = 0;
+    const dt01 = Math.max(0.001, Math.sqrt(Math.hypot(p1.x - p0.x, p1.y - p0.y)));
+    const dt12 = Math.max(0.001, Math.sqrt(Math.hypot(p2.x - p1.x, p2.y - p1.y)));
+    const dt23 = Math.max(0.001, Math.sqrt(Math.hypot(p3.x - p2.x, p3.y - p2.y)));
+    const t1 = t0 + dt01;
+    const t2 = t1 + dt12;
+    const t3 = t2 + dt23;
+
+    for (let s = 1; s < steps; s += 1) {
+      const t = t1 + (s / steps) * (t2 - t1);
+      result.push(interpolateCatmullRomPoint(p0, p1, p2, p3, t0, t1, t2, t3, t));
+    }
+    result.push({ x: p2.x, y: p2.y });
+  }
+
+  return result;
+}
+
+/**
+ * 生成 SVG <path d="..." /> 字符串，支持折线与平滑曲线两种模式
+ */
+export function buildSvgPathD(
+  points: Point2D[],
+  style: PlanMapRouteStyle = 'polyline'
+): string {
+  if (points.length === 0) return '';
+  const displayPoints = style === 'smooth' ? buildSmoothPathPoints(points) : points;
+  return displayPoints
+    .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${Number(p.x.toFixed(2))} ${Number(p.y.toFixed(2))}`)
+    .join(' ');
+}
+
+/**
+ * 在按 aspectRatio 校正的坐标系中按总弧长比例采样点位置和切线方向角
+ */
+export function samplePolylineAtFraction(
+  points: Point2D[],
+  fraction = 0.58,
+  aspectRatio = 1
+): {
+  x: number;
+  y: number;
+  angleDeg: number;
+  angleRad: number;
+  totalLength: number;
+} | null {
+  if (points.length < 2) return null;
+  const ratio = Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 1;
+  const clampedFraction = Math.max(0, Math.min(1, fraction));
+
+  const spans: { p1: Point2D; p2: Point2D; dx: number; dy: number; len: number }[] = [];
+  let totalLength = 0;
+
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const dx = (p2.x - p1.x) * ratio;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy);
+    spans.push({ p1, p2, dx, dy, len });
+    totalLength += len;
+  }
+
+  if (totalLength <= 0.0001) return null;
+
+  const target = clampedFraction * totalLength;
+  let accumulated = 0;
+
+  for (const span of spans) {
+    if (span.len <= 0) continue;
+    if (accumulated + span.len >= target || span === spans[spans.length - 1]) {
+      const localT = Math.max(0, Math.min(1, (target - accumulated) / span.len));
+      const x = span.p1.x + (span.p2.x - span.p1.x) * localT;
+      const y = span.p1.y + (span.p2.y - span.p1.y) * localT;
+      const angleRad = Math.atan2(span.dy, span.dx);
+      const angleDeg = (angleRad * 180) / Math.PI;
+      return { x, y, angleDeg, angleRad, totalLength };
+    }
+    accumulated += span.len;
+  }
+
+  return null;
+}
+
+/**
+ * 在指定路段的第 insertIndex 位置插入新折点
+ */
+export function insertWaypointOnSegment(
+  markers: PlanMapMarker[],
+  fromMarkerId: string,
+  insertIndex: number,
+  point: Point2D
+): { markers: PlanMapMarker[]; waypointId: string } {
+  const waypointId = createId('wp');
+  const clampedPoint: PlanMapWaypoint = {
+    id: waypointId,
+    x: clampCoord(point.x, 2, 98),
+    y: clampCoord(point.y, 2, 98),
+  };
+
+  const nextMarkers = markers.map((m) => {
+    if (m.id !== fromMarkerId) return m;
+    const current = [...(m.waypointsToNext || [])];
+    const safeIdx = Math.max(0, Math.min(current.length, insertIndex));
+    current.splice(safeIdx, 0, clampedPoint);
+    return { ...m, waypointsToNext: current };
+  });
+
+  return { markers: reindexMarkers(nextMarkers), waypointId };
+}
+
+/**
+ * 更新指定路段中单个折点的坐标
+ */
+export function updateWaypointPosition(
+  markers: PlanMapMarker[],
+  fromMarkerId: string,
+  waypointId: string,
+  x: number,
+  y: number
+): PlanMapMarker[] {
+  const cx = clampCoord(x, 2, 98);
+  const cy = clampCoord(y, 2, 98);
+  return markers.map((m) => {
+    if (m.id !== fromMarkerId || !m.waypointsToNext?.length) return m;
+    return {
+      ...m,
+      waypointsToNext: m.waypointsToNext.map((wp) =>
+        wp.id === waypointId ? { ...wp, x: cx, y: cy } : wp
+      ),
+    };
+  });
+}
+
+/**
+ * 删除指定路段中的单个折点
+ */
+export function removeWaypointFromSegment(
+  markers: PlanMapMarker[],
+  fromMarkerId: string,
+  waypointId: string
+): PlanMapMarker[] {
+  return reindexMarkers(
+    markers.map((m) => {
+      if (m.id !== fromMarkerId || !m.waypointsToNext?.length) return m;
+      const filtered = m.waypointsToNext.filter((wp) => wp.id !== waypointId);
+      return {
+        ...m,
+        waypointsToNext: filtered.length > 0 ? filtered : undefined,
+      };
+    })
+  );
+}
+
+/**
+ * 清空单段路线的中间折点（拉直该段）
+ */
+export function clearSegmentWaypoints(
+  markers: PlanMapMarker[],
+  fromMarkerId: string
+): PlanMapMarker[] {
+  return reindexMarkers(
+    markers.map((m) => (m.id === fromMarkerId ? { ...m, waypointsToNext: undefined } : m))
+  );
+}
+
+/**
+ * 清空全部路段的中间折点（全部拉直）
+ */
+export function clearAllWaypoints(markers: PlanMapMarker[]): PlanMapMarker[] {
+  return reindexMarkers(markers.map((m) => ({ ...m, waypointsToNext: undefined })));
+}
+
+/**
+ * 在指定下标之后插入新点位（自动取前后两点中点并清理被拆分路段的旧折点）
+ */
+export function insertMarkerAfter(
+  markers: PlanMapMarker[],
+  afterIndex: number,
+  defaultLocation = '园区点位'
+): { markers: PlanMapMarker[]; markerId: string } {
+  const markerId = createId('stop');
+  const safeAfter = Math.max(-1, Math.min(markers.length - 1, afterIndex));
+
+  let x = 50;
+  let y = 50;
+  if (markers.length === 0) {
+    x = 50;
+    y = 50;
+  } else if (safeAfter < 0) {
+    x = clampCoord(markers[0].x - 6, 6, 94);
+    y = clampCoord(markers[0].y - 6, 6, 94);
+  } else if (safeAfter === markers.length - 1) {
+    const prev = markers[safeAfter];
+    x = clampCoord(prev.x > 80 ? prev.x - 8 : prev.x + 8, 6, 94);
+    y = clampCoord(prev.y > 80 ? prev.y - 8 : prev.y + 8, 6, 94);
+  } else {
+    const prev = markers[safeAfter];
+    const next = markers[safeAfter + 1];
+    x = clampCoord((prev.x + next.x) / 2, 4, 96);
+    y = clampCoord((prev.y + next.y) / 2, 4, 96);
+  }
+
+  const insertPos = safeAfter + 1;
+  const newMarker: PlanMapMarker = {
+    id: markerId,
+    order: insertPos + 1,
+    x,
+    y,
+    timeRange: '待定',
+    duration: '30分钟',
+    activityName: `新增活动点位 ${markers.length + 1}`,
+    location: defaultLocation || '园区点位',
+    note: '',
+  };
+
+  const next = markers.map((m, idx) =>
+    idx === safeAfter ? { ...m, waypointsToNext: undefined } : m
+  );
+  next.splice(insertPos, 0, newMarker);
+
+  return { markers: reindexMarkers(next), markerId };
+}
+
+/**
+ * 删除点位并自动清理受影响前驱路段的旧折点
+ */
+export function removeMarkerCleanly(markers: PlanMapMarker[], id: string): PlanMapMarker[] {
+  const removeIdx = markers.findIndex((m) => m.id === id);
+  if (removeIdx < 0) return markers;
+  const filtered = markers
+    .filter((m) => m.id !== id)
+    .map((m, idx) => {
+      if (removeIdx > 0 && idx === removeIdx - 1) {
+        return { ...m, waypointsToNext: undefined };
+      }
+      return m;
+    });
+  return reindexMarkers(filtered);
+}
+
+/**
+ * 调整点位顺序并清理端点发生变化的路段折点
+ */
+export function moveMarkerOrder(
+  markers: PlanMapMarker[],
+  idx: number,
+  delta: -1 | 1
+): PlanMapMarker[] {
+  const target = idx + delta;
+  if (idx < 0 || idx >= markers.length || target < 0 || target >= markers.length) {
+    return markers;
+  }
+
+  const oldPairs = new Map<string, string | null>();
+  for (let i = 0; i < markers.length; i += 1) {
+    oldPairs.set(markers[i].id, i + 1 < markers.length ? markers[i + 1].id : null);
+  }
+
+  const next = [...markers];
+  [next[idx], next[target]] = [next[target], next[idx]];
+
+  const cleaned = next.map((m, i) => {
+    const newNextId = i + 1 < next.length ? next[i + 1].id : null;
+    const oldNextId = oldPairs.get(m.id) ?? null;
+    if (!newNextId || newNextId !== oldNextId) {
+      return { ...m, waypointsToNext: undefined };
+    }
+    return m;
+  });
+
+  return reindexMarkers(cleaned);
+}
+
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -221,7 +611,8 @@ function truncateText(ctx: CanvasRenderingContext2D, text: string, maxWidth: num
 export async function renderAnnotatedMapToDataUrl(
   mapImageDataUrl: string,
   markers: PlanMapMarker[],
-  title?: string
+  title?: string,
+  routeStyle: PlanMapRouteStyle = 'polyline'
 ): Promise<string> {
   if (typeof document === 'undefined') {
     throw new Error('仅支持在浏览器端渲染路线标注图');
@@ -258,45 +649,53 @@ export async function renderAnnotatedMapToDataUrl(
     py: (m.y / 100) * height,
   }));
 
-  // 1. 绘制动线连线与方向箭头
+  // 1. 绘制动线连线与方向箭头（支持多折点折线与平滑曲线）
   if (pts.length >= 2) {
     for (let i = 0; i < pts.length - 1; i += 1) {
       const p1 = pts[i];
       const p2 = pts[i + 1];
+      const rawPercentPts = getSegmentPoints(p1.m, p2.m);
+      const displayPercentPts =
+        routeStyle === 'smooth' ? buildSmoothPathPoints(rawPercentPts) : rawPercentPts;
+      const pixelPts = displayPercentPts.map((pt) => ({
+        x: (pt.x / 100) * width,
+        y: (pt.y / 100) * height,
+      }));
 
       // 白色外描边增强在复杂底图上的可读性
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(p1.px, p1.py);
-      ctx.lineTo(p2.px, p2.py);
+      pixelPts.forEach((pt, idx) => {
+        if (idx === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
+      });
       ctx.strokeStyle = 'rgba(255,255,255,0.92)';
       ctx.lineWidth = 8;
       ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       ctx.stroke();
 
-      // 深绿实线或虚线路径
+      // 深绿虚线路径
       ctx.beginPath();
       ctx.setLineDash([10, 6]);
-      ctx.moveTo(p1.px, p1.py);
-      ctx.lineTo(p2.px, p2.py);
+      pixelPts.forEach((pt, idx) => {
+        if (idx === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
+      });
       ctx.strokeStyle = '#059669';
       ctx.lineWidth = 4;
       ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       ctx.stroke();
       ctx.restore();
 
-      // 方向箭头（放在线段 62% 处，清晰指示走向）
-      const dx = p2.px - p1.px;
-      const dy = p2.py - p1.py;
-      const dist = Math.hypot(dx, dy);
-      if (dist > 26) {
-        const angle = Math.atan2(dy, dx);
-        const ax = p1.px + dx * 0.62;
-        const ay = p1.py + dy * 0.62;
+      // 方向箭头（沿实际折线/曲线弧长 58% 处绘制，清晰指示走向）
+      const sampled = samplePolylineAtFraction(pixelPts, 0.58, 1);
+      if (sampled && sampled.totalLength > 26) {
         const headLen = 15;
         ctx.save();
-        ctx.translate(ax, ay);
-        ctx.rotate(angle);
+        ctx.translate(sampled.x, sampled.y);
+        ctx.rotate(sampled.angleRad);
         ctx.beginPath();
         ctx.moveTo(6, 0);
         ctx.lineTo(-headLen, -9);
