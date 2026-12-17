@@ -56,6 +56,18 @@ export type PlanKnowledgeSource = {
   adaptationNote: string;
 };
 
+export type PlanMapMarker = {
+  id: string;
+  order: number;
+  x: number;
+  y: number;
+  timeRange: string;
+  duration: string;
+  activityName: string;
+  location: string;
+  note?: string;
+};
+
 export type OfficialStudyPlan = {
   id?: string;
   docTitle: string;
@@ -74,6 +86,8 @@ export type OfficialStudyPlan = {
   backupPlan?: string[];
   staffExecutionNotes?: string[];
   pricingEstimate?: PlanPricingEstimate;
+  mapRouteMarkers?: PlanMapMarker[];
+  routeMapImageDataUrl?: string;
   landingChecks: string[];
   knowledgeSources: PlanKnowledgeSource[];
   generationMode?: 'openai' | 'smart_engine';
@@ -314,6 +328,19 @@ export function renderOfficialDocHtml(
 
     <!-- 公文主正文 -->
     ${bodyNodes}
+
+    <!-- 附图：园区研学路线与点位动线标注图 -->
+    ${
+      plan.routeMapImageDataUrl && plan.routeMapImageDataUrl.startsWith('data:image/')
+        ? `
+    <p style="margin: 16pt 0 6pt 0; text-indent: 0; line-height: 28pt; font-size: 16pt; font-family: 'SimHei', '黑体', sans-serif; mso-line-height-rule: exactly;">
+      附图：园区研学路线与点位动线标注图
+    </p>
+    <div style="margin: 6pt 0 12pt 0; text-align: center; page-break-inside: avoid; break-inside: avoid;">
+      <img src="${escapeHtml(plan.routeMapImageDataUrl)}" alt="园区研学路线与点位动线标注图" style="width: 100%; max-width: 156mm; height: auto; border: 1pt solid #000000; display: block; margin: 0 auto;" />
+    </div>`
+        : ''
+    }
 
     <!-- 附件1：可落地时间轴与园区点位排程表 -->
     ${

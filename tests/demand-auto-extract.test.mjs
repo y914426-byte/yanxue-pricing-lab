@@ -7,6 +7,7 @@ import {
   synthesizeCleanStudyPlanTitle,
 } from '../lib/demand-resource-match.ts';
 import { renderOfficialDocHtml } from '../lib/official-doc-export.ts';
+import { buildInitialMapMarkersFromPlan } from '../lib/park-map-route.ts';
 
 // 1. 空白文本安全返回空对象
 assert.deepEqual(extractDemandFieldsFromText(''), {});
@@ -229,4 +230,54 @@ assert.ok(staffText.includes('儿童防护手套'));
 assert.ok(staffText.includes('预估成本与对外报价测算表'));
 assert.ok(staffText.includes('内部导师人工成本'));
 
-console.log('Passed: demand auto-extract, resource matching, audience profiles & dual-edition export tests.');
+// 12. 园区地图点位自动映射与附图嵌入验证
+const mappedMarkers = buildInitialMapMarkersFromPlan(
+  {
+    ...samplePlan,
+    schedule: [
+      {
+        timeRange: '09:00-09:30',
+        duration: '30分钟',
+        activityName: '集合整队',
+        location: '北门主入口与游客中心',
+        goalAndContent: '入园集合',
+        supportNotes: '导师接车',
+      },
+      {
+        timeRange: '09:30-11:00',
+        duration: '90分钟',
+        activityName: '田间拔萝卜',
+        location: '稻田餐厅小菜地',
+        goalAndContent: '体验拔萝卜',
+        supportNotes: '戴手套',
+      },
+    ],
+  },
+  {
+    mapName: '农耕园平面图',
+    imageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    zones: [
+      { title: '北门主入口与游客中心', x: 52, y: 14 },
+      { title: '稻田餐厅小菜地', content: '位于园区中部偏南', adjacentZones: '北门' },
+    ],
+  }
+);
+assert.equal(mappedMarkers.length, 2);
+assert.equal(mappedMarkers[0].order, 1);
+assert.equal(mappedMarkers[0].x, 52);
+assert.equal(mappedMarkers[0].y, 14);
+assert.equal(mappedMarkers[1].order, 2);
+assert.ok(mappedMarkers[1].x >= 3 && mappedMarkers[1].x <= 97);
+
+const htmlWithMap = renderOfficialDocHtml(
+  {
+    ...samplePlan,
+    routeMapImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+  },
+  true,
+  'client'
+);
+assert.ok(htmlWithMap.includes('附图：园区研学路线与点位动线标注图'));
+assert.ok(htmlWithMap.includes('data:image/png;base64,iVBORw0KGgo='));
+
+console.log('Passed: demand auto-extract, resource matching, audience profiles, dual-edition export & park-map route tests.');

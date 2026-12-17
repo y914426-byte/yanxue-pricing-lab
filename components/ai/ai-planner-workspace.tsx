@@ -44,7 +44,13 @@ import {
   renderOfficialDocHtml,
   type OfficialStudyPlan,
   type PlanExportVariant,
+  type PlanMapMarker,
 } from '@/lib/official-doc-export';
+import {
+  buildInitialMapMarkersFromPlan,
+  renderAnnotatedMapToDataUrl,
+} from '@/lib/park-map-route';
+import { ParkMapRouteEditor } from '@/components/ai/park-map-route-editor';
 import type {
   KnowledgeEntry,
   KnowledgeScope,
@@ -127,6 +133,8 @@ type ParkMapZoneItem = {
   adjacentZones: string;
   tags: string;
   content: string;
+  x?: number;
+  y?: number;
   selected?: boolean;
 };
 
@@ -261,6 +269,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
   const [currentPlan, setCurrentPlan] = useState<OfficialStudyPlan | null>(null);
   const [planVariant, setPlanVariant] = useState<PlanExportVariant>('client');
   const [previewMode, setPreviewMode] = useState<'structured' | 'official'>('structured');
+  const [officialMapPreviewUrl, setOfficialMapPreviewUrl] = useState<string>('');
+  const [exportingDoc, setExportingDoc] = useState(false);
   const [aiReady, setAiReady] = useState(false);
   const [warehouseMaterials, setWarehouseMaterials] = useState<WarehouseMaterialLite[]>([]);
   const [showInternalPicker, setShowInternalPicker] = useState(false);
@@ -693,7 +703,13 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         setFeedback({ type: 'error', text: data.error || '生成方案失败，请重试' });
         return;
       }
-      setCurrentPlan(data.plan);
+      const generatedPlan: OfficialStudyPlan = {
+        ...data.plan,
+        mapRouteMarkers: parkMap?.imageDataUrl
+          ? buildInitialMapMarkersFromPlan(data.plan, parkMap)
+          : data.plan.mapRouteMarkers,
+      };
+      setCurrentPlan(generatedPlan);
       setFeedback({
         type: 'success',
         text: data.saved
@@ -705,6 +721,87 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       setFeedback({ type: 'error', text: '网络请求失败，请稍后重试' });
     } finally {
       setGenerating(false);
+    }
+  };
+
+  // 若园区地图在方案加载后才到达，自动补全点位标注
+  useEffect(() => {
+    if (!currentPlan || !parkMap?.imageDataUrl) return;
+    if (currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0) return;
+    setCurrentPlan((prev) =>
+      prev
+        ? {
+            ...prev,
+            mapRouteMarkers: buildInitialMapMarkersFromPlan(prev, parkMap),
+          }
+        : prev
+    );
+  }, [currentPlan, parkMap]);
+
+  // 进入 A4 公文预览时实时合成路线标注附图
+  useEffect(() => {
+    let cancelled = false;
+    if (
+      previewMode !== 'official' ||
+      !currentPlan ||
+      !parkMap?.imageDataUrl ||
+      !currentPlan.mapRouteMarkers?.length
+    ) {
+      setOfficialMapPreviewUrl('');
+      return;
+    }
+    void renderAnnotatedMapToDataUrl(
+      parkMap.imageDataUrl,
+      currentPlan.mapRouteMarkers,
+      currentPlan.docTitle
+    )
+      .then((url) => {
+        if (!cancelled) setOfficialMapPreviewUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setOfficialMapPreviewUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [previewMode, currentPlan, parkMap]);
+
+  const preparePlanWithRouteMap = async (plan: OfficialStudyPlan): Promise<OfficialStudyPlan> => {
+    if (!parkMap?.imageDataUrl) return plan;
+    const markers =
+      plan.mapRouteMarkers && plan.mapRouteMarkers.length > 0
+        ? plan.mapRouteMarkers
+        : buildInitialMapMarkersFromPlan(plan, parkMap);
+    if (!markers.length) return plan;
+    try {
+      const routeMapImageDataUrl = await renderAnnotatedMapToDataUrl(
+        parkMap.imageDataUrl,
+        markers,
+        plan.docTitle
+      );
+      return { ...plan, mapRouteMarkers: markers, routeMapImageDataUrl };
+    } catch {
+      return plan;
+    }
+  };
+
+  const handleExportWord = async (plan: OfficialStudyPlan, variant: PlanExportVariant) => {
+    setExportingDoc(true);
+    try {
+      const ready = await preparePlanWithRouteMap(plan);
+      downloadOfficialWordDoc(ready, variant);
+    } finally {
+      setExportingDoc(false);
+    }
+  };
+
+  const handlePrintPlan = async (plan: OfficialStudyPlan, variant: PlanExportVariant) => {
+    setExportingDoc(true);
+    try {
+      const ready = await preparePlanWithRouteMap(plan);
+      printOfficialDoc(ready, variant);
+    } finally {
+      setExportingDoc(false);
     }
   };
 
@@ -2346,24 +2443,27 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       </button>
                       <button
                         type="button"
-                        onClick={() => printOfficialDoc(currentPlan, planVariant)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-stone-200 bg-white hover:bg-stone-50 text-stone-700 text-xs font-bold"
+                        disabled={exportingDoc}
+                        onClick={() => void handlePrintPlan(currentPlan, planVariant)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-stone-200 bg-white hover:bg-stone-50 text-stone-700 text-xs font-bold disabled:opacity-50"
                       >
                         <Printer className="w-3.5 h-3.5" />
                         打印 / PDF
                       </button>
                       <button
                         type="button"
-                        onClick={() => downloadOfficialWordDoc(currentPlan, 'client')}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#183325] hover:bg-[#234935] text-white text-xs font-bold"
+                        disabled={exportingDoc}
+                        onClick={() => void handleExportWord(currentPlan, 'client')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#183325] hover:bg-[#234935] text-white text-xs font-bold disabled:opacity-50"
                       >
                         <FileDown className="w-3.5 h-3.5" />
                         导出客户版 Word
                       </button>
                       <button
                         type="button"
-                        onClick={() => downloadOfficialWordDoc(currentPlan, 'staff')}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold"
+                        disabled={exportingDoc}
+                        onClick={() => void handleExportWord(currentPlan, 'staff')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold disabled:opacity-50"
                       >
                         <FileDown className="w-3.5 h-3.5" />
                         导出执行版 Word
@@ -2387,7 +2487,13 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         padding: '3.7cm 2.6cm 3.5cm 2.8cm',
                       }}
                       dangerouslySetInnerHTML={{
-                        __html: renderOfficialDocHtml(currentPlan, false, planVariant),
+                        __html: renderOfficialDocHtml(
+                          officialMapPreviewUrl
+                            ? { ...currentPlan, routeMapImageDataUrl: officialMapPreviewUrl }
+                            : currentPlan,
+                          false,
+                          planVariant
+                        ),
                       }}
                     />
                   </div>
@@ -2439,6 +2545,52 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         </div>
                       )}
                     </section>
+
+                    {/* 园区路线点位与走向标注（客户版） */}
+                    {parkMap?.imageDataUrl ? (
+                      <ParkMapRouteEditor
+                        mapImageDataUrl={parkMap.imageDataUrl}
+                        mapName={parkMap.mapName}
+                        planTitle={currentPlan.docTitle}
+                        zones={parkMap.zones}
+                        markers={
+                          currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
+                            ? currentPlan.mapRouteMarkers
+                            : buildInitialMapMarkersFromPlan(currentPlan, parkMap)
+                        }
+                        onChange={(nextMarkers: PlanMapMarker[]) =>
+                          setCurrentPlan((prev) =>
+                            prev ? { ...prev, mapRouteMarkers: nextMarkers } : prev
+                          )
+                        }
+                        onResetFromSchedule={() =>
+                          setCurrentPlan((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  mapRouteMarkers: buildInitialMapMarkersFromPlan(
+                                    { ...prev, mapRouteMarkers: undefined },
+                                    parkMap
+                                  ),
+                                }
+                              : prev
+                          )
+                        }
+                      />
+                    ) : (
+                      <div className="bg-white rounded-2xl border border-dashed border-emerald-200 p-4 flex items-center justify-between gap-3 text-xs">
+                        <span className="text-stone-600">
+                          上传园区平面图后，系统可直接在地图上为您自动标出活动点位、时间与箭头走向。
+                        </span>
+                        <button
+                          type="button"
+                          onClick={openParkMapModal}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold hover:bg-emerald-100 shrink-0"
+                        >
+                          去上传园区地图 →
+                        </button>
+                      </div>
+                    )}
 
                     {/* 活动实施时间轴与园区落地安排 */}
                     <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-3">
@@ -2655,6 +2807,39 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                           ))}
                         </ul>
                       </section>
+                    )}
+
+                    {/* 园区路线点位与走向标注（工作人员执行版） */}
+                    {parkMap?.imageDataUrl && (
+                      <ParkMapRouteEditor
+                        mapImageDataUrl={parkMap.imageDataUrl}
+                        mapName={parkMap.mapName}
+                        planTitle={currentPlan.docTitle}
+                        zones={parkMap.zones}
+                        markers={
+                          currentPlan.mapRouteMarkers && currentPlan.mapRouteMarkers.length > 0
+                            ? currentPlan.mapRouteMarkers
+                            : buildInitialMapMarkersFromPlan(currentPlan, parkMap)
+                        }
+                        onChange={(nextMarkers: PlanMapMarker[]) =>
+                          setCurrentPlan((prev) =>
+                            prev ? { ...prev, mapRouteMarkers: nextMarkers } : prev
+                          )
+                        }
+                        onResetFromSchedule={() =>
+                          setCurrentPlan((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  mapRouteMarkers: buildInitialMapMarkersFromPlan(
+                                    { ...prev, mapRouteMarkers: undefined },
+                                    parkMap
+                                  ),
+                                }
+                              : prev
+                          )
+                        }
+                      />
                     )}
 
                     {/* 实施时间轴 */}

@@ -21,6 +21,8 @@ export type ParkMapZone = {
   adjacentZones: string;
   tags: string;
   content: string;
+  x?: number;
+  y?: number;
 };
 
 export type ParkMapRecord = {
@@ -55,6 +57,8 @@ const PARK_MAP_VISION_SCHEMA = {
           'adjacentZones',
           'tags',
           'content',
+          'x',
+          'y',
         ],
         properties: {
           title: { type: 'string' },
@@ -66,6 +70,8 @@ const PARK_MAP_VISION_SCHEMA = {
           adjacentZones: { type: 'string' },
           tags: { type: 'string' },
           content: { type: 'string' },
+          x: { type: 'number' },
+          y: { type: 'number' },
         },
       },
     },
@@ -81,6 +87,16 @@ function sanitizeZone(raw: unknown, idx: number): ParkMapZone | null {
   const indoorOutdoor: '室内' | '户外' | '半室内' =
     io === '室内' || io === '半室内' ? io : '户外';
 
+  const rawX = typeof r.x === 'number' ? r.x : Number(r.x);
+  const rawY = typeof r.y === 'number' ? r.y : Number(r.y);
+  const hasValidCoords =
+    r.x !== undefined &&
+    r.x !== null &&
+    r.y !== undefined &&
+    r.y !== null &&
+    Number.isFinite(rawX) &&
+    Number.isFinite(rawY);
+
   return {
     title,
     category: String(r.category || '园区功能分区').trim().slice(0, 40) || '园区功能分区',
@@ -93,6 +109,12 @@ function sanitizeZone(raw: unknown, idx: number): ParkMapZone | null {
     content:
       String(r.content || '').trim().slice(0, 800) ||
       `地图识别分区 ${idx + 1}：${title}（${indoorOutdoor}）`,
+    ...(hasValidCoords
+      ? {
+          x: Math.max(0, Math.min(100, Math.round(rawX * 10) / 10)),
+          y: Math.max(0, Math.min(100, Math.round(rawY * 10) / 10)),
+        }
+      : {}),
   };
 }
 
@@ -279,6 +301,8 @@ export async function POST(request: Request) {
    - adjacentZones：紧邻或步行 3 分钟内可达的相邻分区名称（非常关键，用于防折返动线规划）
    - tags：逗号分隔关键词（包含适合的研学活动关键词）
    - content：详述该区在图中的位置、周边配套、雨天/防晒适应性及可开展的研学活动形式。
+   - x：该分区中心点在图片中的水平百分比位置（0 表示最左端，100 表示最右端）
+   - y：该分区中心点在图片中的垂直百分比位置（0 表示最顶端，100 表示最底端）
 必须严格输出符合 Schema 的 JSON。`;
 
         const pdfTextHint =
