@@ -13,6 +13,8 @@ export type DocParagraphNode = {
   text: string;
 };
 
+export type PlanExportVariant = 'client' | 'staff';
+
 export type PlanScheduleStep = {
   timeRange: string;
   duration: string;
@@ -28,9 +30,28 @@ export type PlanMaterialItem = {
   note: string;
 };
 
+export type PlanCostItem = {
+  item: string;
+  unitPrice: string;
+  qty: string;
+  subtotal: number;
+  source: string;
+};
+
+export type PlanPricingEstimate = {
+  perPersonCost: number;
+  totalCost: number;
+  suggestedPricePerPerson: number;
+  suggestedTotalPrice: number;
+  grossMarginHint: string;
+  costBreakdown: PlanCostItem[];
+  clientPriceIncludes: string;
+  pricingNotes: string;
+};
+
 export type PlanKnowledgeSource = {
   id: string;
-  scope: 'park_resource' | 'internal_case' | 'external_reference';
+  scope: 'park_resource' | 'internal_case' | 'external_reference' | 'cost_pricing';
   title: string;
   adaptationNote: string;
 };
@@ -50,6 +71,9 @@ export type OfficialStudyPlan = {
   schedule: PlanScheduleStep[];
   materials: PlanMaterialItem[];
   safetyPlan: string[];
+  backupPlan?: string[];
+  staffExecutionNotes?: string[];
+  pricingEstimate?: PlanPricingEstimate;
   landingChecks: string[];
   knowledgeSources: PlanKnowledgeSource[];
   generationMode?: 'openai' | 'smart_engine';
@@ -94,35 +118,127 @@ function renderNodeHtml(node: DocParagraphNode): string {
 
 /**
  * 将结构化研学方案渲染为符合国标公文 A4 规范的完整 HTML（兼顾网页仿真预览、打印与 Word .doc 导出）
+ * variant = 'client'：给客户看的方案（线路亮点、时间轴、园区点位、备选方案、对外参考报价；不含内部物资采购清单及内部成本）
+ * variant = 'staff'：给工作人员看的内部执行与成本手册（执行分工、安全应急、现场物资清单、预估成本与对外报价测算）
  */
-export function renderOfficialDocHtml(plan: OfficialStudyPlan, forWord = false): string {
-  const titleHtml = wrapLatinWithTimesNewRoman(plan.docTitle);
-  const bodyNodes = (plan.sections || []).map(renderNodeHtml).join('\n');
+export function renderOfficialDocHtml(
+  plan: OfficialStudyPlan,
+  forWord = false,
+  variant: PlanExportVariant = 'client'
+): string {
+  const isStaff = variant === 'staff';
+  const docHeading = isStaff
+    ? `${plan.docTitle}（内部执行与成本手册）`
+    : plan.docTitle;
+  const titleHtml = wrapLatinWithTimesNewRoman(docHeading);
+
+  const thBase =
+    "border: 1pt solid #000000; background-color: #f2f4f3; padding: 5pt 4pt; text-align: center; vertical-align: middle; font-size: 10.5pt; line-height: 16pt; font-family: 'SimHei', '黑体', sans-serif; font-weight: bold; mso-line-height-rule: exactly;";
+  const tdCenter =
+    "border: 1pt solid #000000; padding: 5pt 4pt; text-align: center; vertical-align: middle; font-size: 10.5pt; line-height: 16pt; font-family: '仿宋_GB2312', '仿宋', 'Times New Roman', serif; mso-line-height-rule: exactly;";
+  const tdContent =
+    "border: 1pt solid #000000; padding: 5pt 6pt; text-align: justify; vertical-align: top; font-size: 10.5pt; line-height: 17pt; font-family: '仿宋_GB2312', '仿宋', 'Times New Roman', serif; mso-line-height-rule: exactly;";
+
+  const backupList = (plan.backupPlan || []).filter(Boolean);
+  const staffNotes = (plan.staffExecutionNotes || []).filter(Boolean);
+  const pricing = plan.pricingEstimate;
+
+  let bodyNodes = '';
+  if (!isStaff) {
+    const clientNodes: DocParagraphNode[] = [...(plan.sections || [])];
+    if (backupList.length > 0) {
+      clientNodes.push({ level: 'h1', text: '备选方案与天气应急预案' });
+      backupList.forEach((b, i) => {
+        clientNodes.push({ level: 'body', text: `${i + 1}. ${b}` });
+      });
+    }
+    if (pricing && pricing.suggestedPricePerPerson > 0) {
+      clientNodes.push({ level: 'h1', text: '活动参考报价说明' });
+      clientNodes.push({
+        level: 'body',
+        text: `本次活动对外参考报价为每人 ${pricing.suggestedPricePerPerson} 元，按 ${plan.meta?.peopleCount || 0} 人计参考总价 ${pricing.suggestedTotalPrice} 元（具体以最终确认人数与服务菜单为准）。费用包含：${pricing.clientPriceIncludes || '园区场地使用、导师带队讲解、课程材料与安全保障'}。`,
+      });
+    }
+    bodyNodes = clientNodes.map(renderNodeHtml).join('\n');
+  } else {
+    const staffNodes: DocParagraphNode[] = [
+      {
+        level: 'body',
+        text: `本手册供园区带队导师、库房备货及统筹执行人员使用。活动对象：${plan.meta?.audience || '研学团队'}；预计人数：${plan.meta?.peopleCount || 0}人；总时长：${plan.meta?.totalDuration || ''}；排期：${plan.meta?.seasonOrDate || '近期'}；主场地：${plan.meta?.parkLocation || '苏州江南农耕文化园'}。`,
+      },
+      { level: 'h1', text: '一、线路执行与现场分工要点' },
+      ...staffNotes.map((n, i) => ({ level: 'body' as const, text: `${i + 1}. ${n}` })),
+      ...(plan.landingChecks || []).map((c) => ({ level: 'body' as const, text: `核验要点：${c}` })),
+      { level: 'h1', text: '二、安全防控、备选切换与应急处置' },
+      ...(plan.safetyPlan || []).map((s, i) => ({ level: 'body' as const, text: `${i + 1}. ${s}` })),
+      ...backupList.map((b, i) => ({ level: 'body' as const, text: `备选预案${i + 1}：${b}` })),
+    ];
+    bodyNodes = staffNodes.map(renderNodeHtml).join('\n');
+  }
 
   const scheduleRows = (plan.schedule || [])
     .map(
       (step, idx) => `
-      <tr>
-        <td style="border: 1pt solid #000000; padding: 4pt 5pt; text-align: center; font-size: 12pt; line-height: 20pt; font-family: 'Times New Roman', '仿宋_GB2312', serif;">${idx + 1}</td>
-        <td style="border: 1pt solid #000000; padding: 4pt 5pt; text-align: center; font-size: 12pt; line-height: 20pt; font-family: 'Times New Roman', '仿宋_GB2312', serif;">${wrapLatinWithTimesNewRoman(step.timeRange)}<br/>(${wrapLatinWithTimesNewRoman(step.duration)})</td>
-        <td style="border: 1pt solid #000000; padding: 4pt 5pt; font-size: 12pt; line-height: 20pt; font-family: '仿宋_GB2312', '仿宋', serif;"><strong>${wrapLatinWithTimesNewRoman(step.activityName)}</strong><br/>${wrapLatinWithTimesNewRoman(step.goalAndContent)}</td>
-        <td style="border: 1pt solid #000000; padding: 4pt 5pt; font-size: 12pt; line-height: 20pt; font-family: '仿宋_GB2312', '仿宋', serif;">${wrapLatinWithTimesNewRoman(step.location)}</td>
-        <td style="border: 1pt solid #000000; padding: 4pt 5pt; font-size: 12pt; line-height: 20pt; font-family: '仿宋_GB2312', '仿宋', serif;">${wrapLatinWithTimesNewRoman(step.supportNotes)}</td>
+      <tr style="page-break-inside: avoid; break-inside: avoid;">
+        <td width="7%" style="${tdCenter} font-family: 'Times New Roman', '仿宋_GB2312', serif; white-space: nowrap;">${idx + 1}</td>
+        <td width="15%" style="${tdCenter} font-family: 'Times New Roman', '仿宋_GB2312', serif;">${wrapLatinWithTimesNewRoman(step.timeRange)}<br/>（${wrapLatinWithTimesNewRoman(step.duration)}）</td>
+        <td width="46%" style="${tdContent}"><div style="font-weight: bold; margin-bottom: 2pt;">${wrapLatinWithTimesNewRoman(step.activityName)}</div><div>${wrapLatinWithTimesNewRoman(step.goalAndContent)}</div></td>
+        <td width="${isStaff ? '14%' : '16%'}" style="${tdCenter}">${wrapLatinWithTimesNewRoman(step.location)}</td>
+        <td width="${isStaff ? '18%' : '16%'}" style="${tdContent}">${wrapLatinWithTimesNewRoman(
+          isStaff
+            ? step.supportNotes
+            : step.supportNotes.replace(/主导师.*?随队。?/g, '园区专业导师全程带队').slice(0, 48) || '园区专业导师全程护航'
+        )}</td>
       </tr>`
     )
     .join('\n');
 
-  const materialRows = (plan.materials || [])
-    .map(
-      (m, idx) => `
-      <tr>
-        <td style="border: 1pt solid #000000; padding: 4pt 5pt; text-align: center; font-size: 12pt; line-height: 20pt; font-family: 'Times New Roman', serif;">${idx + 1}</td>
-        <td style="border: 1pt solid #000000; padding: 4pt 5pt; font-size: 12pt; line-height: 20pt; font-family: '仿宋_GB2312', '仿宋', serif;">${wrapLatinWithTimesNewRoman(m.name)}</td>
-        <td style="border: 1pt solid #000000; padding: 4pt 5pt; text-align: center; font-size: 12pt; line-height: 20pt; font-family: '仿宋_GB2312', '仿宋', serif;">${wrapLatinWithTimesNewRoman(m.qty)}</td>
-        <td style="border: 1pt solid #000000; padding: 4pt 5pt; font-size: 12pt; line-height: 20pt; font-family: '仿宋_GB2312', '仿宋', serif;">${wrapLatinWithTimesNewRoman(m.note)}</td>
+  const materialRows = isStaff
+    ? (plan.materials || [])
+        .map(
+          (m, idx) => `
+      <tr style="page-break-inside: avoid; break-inside: avoid;">
+        <td width="7%" style="${tdCenter} font-family: 'Times New Roman', serif; white-space: nowrap;">${idx + 1}</td>
+        <td width="23%" style="${tdCenter} font-weight: bold; text-align: left; padding-left: 6pt;">${wrapLatinWithTimesNewRoman(m.name)}</td>
+        <td width="15%" style="${tdCenter}">${wrapLatinWithTimesNewRoman(m.qty)}</td>
+        <td width="55%" style="${tdContent}">${wrapLatinWithTimesNewRoman(m.note)}</td>
       </tr>`
-    )
-    .join('\n');
+        )
+        .join('\n')
+    : '';
+
+  const clientPriceRows =
+    !isStaff && pricing && pricing.suggestedPricePerPerson > 0
+      ? `
+      <tr style="page-break-inside: avoid; break-inside: avoid;">
+        <td width="7%" style="${tdCenter} font-family: 'Times New Roman', serif; white-space: nowrap;">1</td>
+        <td width="25%" style="${tdCenter} font-weight: bold; text-align: left; padding-left: 6pt;">研学课程与活动套票</td>
+        <td width="18%" style="${tdCenter}">¥${wrapLatinWithTimesNewRoman(String(pricing.suggestedPricePerPerson))}/人</td>
+        <td width="50%" style="${tdContent}">按 ${wrapLatinWithTimesNewRoman(String(plan.meta?.peopleCount || 0))} 人计参考总价 ¥${wrapLatinWithTimesNewRoman(String(pricing.suggestedTotalPrice))}；包含：${wrapLatinWithTimesNewRoman(pricing.clientPriceIncludes || '场地、导师带队、课程体验材料及保险保障')}</td>
+      </tr>`
+      : '';
+
+  const staffCostRows =
+    isStaff && pricing
+      ? [
+          ...(pricing.costBreakdown || []).map(
+            (c, idx) => `
+      <tr style="page-break-inside: avoid; break-inside: avoid;">
+        <td width="7%" style="${tdCenter} font-family: 'Times New Roman', serif; white-space: nowrap;">${idx + 1}</td>
+        <td width="23%" style="${tdCenter} font-weight: bold; text-align: left; padding-left: 6pt;">${wrapLatinWithTimesNewRoman(c.item)}</td>
+        <td width="14%" style="${tdCenter}">${wrapLatinWithTimesNewRoman(c.unitPrice)}</td>
+        <td width="12%" style="${tdCenter}">${wrapLatinWithTimesNewRoman(c.qty)}</td>
+        <td width="14%" style="${tdCenter}">¥${wrapLatinWithTimesNewRoman(String(c.subtotal))}</td>
+        <td width="30%" style="${tdContent}">${wrapLatinWithTimesNewRoman(c.source)}</td>
+      </tr>`
+          ),
+          `<tr style="page-break-inside: avoid; break-inside: avoid; background-color: #f8f9f8;">
+        <td colspan="4" style="${tdCenter} font-weight: bold; text-align: right; padding-right: 8pt;">合计测算（参考毛利：${wrapLatinWithTimesNewRoman(pricing.grossMarginHint)}）</td>
+        <td width="14%" style="${tdCenter} font-weight: bold;">¥${wrapLatinWithTimesNewRoman(String(pricing.totalCost))}</td>
+        <td width="30%" style="${tdContent}">人均成本 ¥${wrapLatinWithTimesNewRoman(String(pricing.perPersonCost))} ｜ 建议对外售价 ¥${wrapLatinWithTimesNewRoman(String(pricing.suggestedPricePerPerson))}/人（总价 ¥${wrapLatinWithTimesNewRoman(String(pricing.suggestedTotalPrice))}）</td>
+      </tr>`,
+        ].join('\n')
+      : '';
 
   const wordAttrs = forWord
     ? `xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40"`
@@ -136,7 +252,7 @@ export function renderOfficialDocHtml(plan: OfficialStudyPlan, forWord = false):
 <html lang="zh-CN" ${wordAttrs}>
 <head>
   <meta charset="utf-8" />
-  <title>${escapeHtml(plan.docTitle)}</title>
+  <title>${escapeHtml(docHeading)}</title>
   ${wordXml}
   <style>
     @page {
@@ -166,11 +282,18 @@ export function renderOfficialDocHtml(plan: OfficialStudyPlan, forWord = false):
     table {
       width: 100%;
       border-collapse: collapse;
+      table-layout: fixed;
       margin-top: 8pt;
-      margin-bottom: 12pt;
+      margin-bottom: 14pt;
+      border: 1pt solid #000000;
+    }
+    tr {
+      page-break-inside: avoid;
+      break-inside: avoid;
     }
     th, td {
       word-break: break-word;
+      overflow-wrap: break-word;
     }
     @media print {
       body {
@@ -189,7 +312,7 @@ export function renderOfficialDocHtml(plan: OfficialStudyPlan, forWord = false):
       ${titleHtml}
     </h1>
 
-    <!-- 公文主正文（含一、/（一）/1./（1）各级标题与首行缩进正文） -->
+    <!-- 公文主正文 -->
     ${bodyNodes}
 
     <!-- 附件1：可落地时间轴与园区点位排程表 -->
@@ -197,16 +320,23 @@ export function renderOfficialDocHtml(plan: OfficialStudyPlan, forWord = false):
       scheduleRows
         ? `
     <p style="margin: 16pt 0 6pt 0; text-indent: 0; line-height: 28pt; font-size: 16pt; font-family: 'SimHei', '黑体', sans-serif; mso-line-height-rule: exactly;">
-      附件<span style="font-family: 'Times New Roman', serif;">1</span>：活动实施时间轴与园区落地安排表
+      附件<span style="font-family: 'Times New Roman', serif;">1</span>：${isStaff ? '活动实施时间轴与现场执行分工表' : '活动实施时间轴与园区落地安排表'}
     </p>
-    <table>
+    <table width="100%" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; table-layout: fixed;">
+      <colgroup>
+        <col style="width: 7%;" />
+        <col style="width: 15%;" />
+        <col style="width: 46%;" />
+        <col style="width: ${isStaff ? '14%' : '16%'};" />
+        <col style="width: ${isStaff ? '18%' : '16%'};" />
+      </colgroup>
       <thead>
         <tr>
-          <th style="border: 1pt solid #000000; padding: 4pt 5pt; width: 32pt; font-size: 12pt; font-family: 'SimHei', '黑体', sans-serif;">序号</th>
-          <th style="border: 1pt solid #000000; padding: 4pt 5pt; width: 92pt; font-size: 12pt; font-family: 'SimHei', '黑体', sans-serif;">时段与时长</th>
-          <th style="border: 1pt solid #000000; padding: 4pt 5pt; font-size: 12pt; font-family: 'SimHei', '黑体', sans-serif;">环节内容与教学目标</th>
-          <th style="border: 1pt solid #000000; padding: 4pt 5pt; width: 85pt; font-size: 12pt; font-family: 'SimHei', '黑体', sans-serif;">园区落地场地</th>
-          <th style="border: 1pt solid #000000; padding: 4pt 5pt; width: 95pt; font-size: 12pt; font-family: 'SimHei', '黑体', sans-serif;">落地保障与人员</th>
+          <th width="7%" style="${thBase} white-space: nowrap;">序号</th>
+          <th width="15%" style="${thBase}">时段与时长</th>
+          <th width="46%" style="${thBase}">${isStaff ? '环节执行内容与目标' : '环节内容与教学目标'}</th>
+          <th width="${isStaff ? '14%' : '16%'}" style="${thBase}">${isStaff ? '落地场地' : '园区点位'}</th>
+          <th width="${isStaff ? '18%' : '16%'}" style="${thBase}">${isStaff ? '保障与人员分工' : '温馨提示'}</th>
         </tr>
       </thead>
       <tbody>
@@ -216,26 +346,99 @@ export function renderOfficialDocHtml(plan: OfficialStudyPlan, forWord = false):
         : ''
     }
 
-    <!-- 附件2：现场物资与教具准备清单 -->
+    <!-- 客户版附件2：对外参考报价汇总表 -->
+    ${
+      clientPriceRows
+        ? `
+    <p style="margin: 16pt 0 6pt 0; text-indent: 0; line-height: 28pt; font-size: 16pt; font-family: 'SimHei', '黑体', sans-serif; mso-line-height-rule: exactly;">
+      附件<span style="font-family: 'Times New Roman', serif;">2</span>：活动参考报价汇总表
+    </p>
+    <table width="100%" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; table-layout: fixed;">
+      <colgroup>
+        <col style="width: 7%;" />
+        <col style="width: 25%;" />
+        <col style="width: 18%;" />
+        <col style="width: 50%;" />
+      </colgroup>
+      <thead>
+        <tr>
+          <th width="7%" style="${thBase} white-space: nowrap;">序号</th>
+          <th width="25%" style="${thBase}">报价项目</th>
+          <th width="18%" style="${thBase}">参考标准</th>
+          <th width="50%" style="${thBase}">费用包含与说明</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${clientPriceRows}
+      </tbody>
+    </table>`
+        : ''
+    }
+
+    <!-- 工作人员执行版附件2：现场物资与教具准备清单 -->
     ${
       materialRows
         ? `
     <p style="margin: 16pt 0 6pt 0; text-indent: 0; line-height: 28pt; font-size: 16pt; font-family: 'SimHei', '黑体', sans-serif; mso-line-height-rule: exactly;">
       附件<span style="font-family: 'Times New Roman', serif;">2</span>：现场物资与教具配置清单
     </p>
-    <table>
+    <table width="100%" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; table-layout: fixed;">
+      <colgroup>
+        <col style="width: 7%;" />
+        <col style="width: 23%;" />
+        <col style="width: 15%;" />
+        <col style="width: 55%;" />
+      </colgroup>
       <thead>
         <tr>
-          <th style="border: 1pt solid #000000; padding: 4pt 5pt; width: 36pt; font-size: 12pt; font-family: 'SimHei', '黑体', sans-serif;">序号</th>
-          <th style="border: 1pt solid #000000; padding: 4pt 5pt; font-size: 12pt; font-family: 'SimHei', '黑体', sans-serif;">物资名称</th>
-          <th style="border: 1pt solid #000000; padding: 4pt 5pt; width: 80pt; font-size: 12pt; font-family: 'SimHei', '黑体', sans-serif;">配置数量</th>
-          <th style="border: 1pt solid #000000; padding: 4pt 5pt; font-size: 12pt; font-family: 'SimHei', '黑体', sans-serif;">用途及核验说明</th>
+          <th width="7%" style="${thBase} white-space: nowrap;">序号</th>
+          <th width="23%" style="${thBase}">物资名称</th>
+          <th width="15%" style="${thBase}">配置数量</th>
+          <th width="55%" style="${thBase}">用途及领用核验说明</th>
         </tr>
       </thead>
       <tbody>
         ${materialRows}
       </tbody>
     </table>`
+        : ''
+    }
+
+    <!-- 工作人员执行版附件3：预估成本与对外报价测算表 -->
+    ${
+      staffCostRows
+        ? `
+    <p style="margin: 16pt 0 6pt 0; text-indent: 0; line-height: 28pt; font-size: 16pt; font-family: 'SimHei', '黑体', sans-serif; mso-line-height-rule: exactly;">
+      附件<span style="font-family: 'Times New Roman', serif;">3</span>：预估成本与对外报价测算表
+    </p>
+    <table width="100%" cellspacing="0" cellpadding="0" style="width: 100%; border-collapse: collapse; table-layout: fixed;">
+      <colgroup>
+        <col style="width: 7%;" />
+        <col style="width: 23%;" />
+        <col style="width: 14%;" />
+        <col style="width: 12%;" />
+        <col style="width: 14%;" />
+        <col style="width: 30%;" />
+      </colgroup>
+      <thead>
+        <tr>
+          <th width="7%" style="${thBase} white-space: nowrap;">序号</th>
+          <th width="23%" style="${thBase}">成本项目</th>
+          <th width="14%" style="${thBase}">单价/口径</th>
+          <th width="12%" style="${thBase}">数量</th>
+          <th width="14%" style="${thBase}">预估小计</th>
+          <th width="30%" style="${thBase}">定价依据与说明</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${staffCostRows}
+      </tbody>
+    </table>
+    ${
+      pricing?.pricingNotes
+        ? `<p style="margin: 6pt 0 0 0; text-indent: 0; font-size: 12pt; line-height: 20pt; font-family: '仿宋_GB2312', '仿宋', serif;">测算说明：${wrapLatinWithTimesNewRoman(pricing.pricingNotes)}</p>`
+        : ''
+    }`
         : ''
     }
   </div>
@@ -246,16 +449,20 @@ export function renderOfficialDocHtml(plan: OfficialStudyPlan, forWord = false):
 /**
  * 浏览器端：导出严格符合公文 A4 排版的 Word (.doc) 文件
  */
-export function downloadOfficialWordDoc(plan: OfficialStudyPlan): void {
-  const html = renderOfficialDocHtml(plan, true);
+export function downloadOfficialWordDoc(
+  plan: OfficialStudyPlan,
+  variant: PlanExportVariant = 'client'
+): void {
+  const html = renderOfficialDocHtml(plan, true, variant);
   const blob = new Blob(['\ufeff', html], {
     type: 'application/msword;charset=utf-8',
   });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
-  const safeName = (plan.docTitle || '研学方案').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
+  const safeName = (plan.docTitle || '研学方案').replace(/[\\/:*?"<>|]/g, '_').slice(0, 56);
+  const suffix = variant === 'staff' ? '执行版' : '客户版';
   link.href = url;
-  link.download = `${safeName}.doc`;
+  link.download = `${safeName}-${suffix}.doc`;
   document.body.appendChild(link);
   link.click();
   link.remove();
@@ -265,8 +472,11 @@ export function downloadOfficialWordDoc(plan: OfficialStudyPlan): void {
 /**
  * 浏览器端：打开 A4 标准公文排版打印/另存 PDF 窗口
  */
-export function printOfficialDoc(plan: OfficialStudyPlan): void {
-  const html = renderOfficialDocHtml(plan, false);
+export function printOfficialDoc(
+  plan: OfficialStudyPlan,
+  variant: PlanExportVariant = 'client'
+): void {
+  const html = renderOfficialDocHtml(plan, false, variant);
   const win = window.open('', '_blank', 'width=900,height=1000');
   if (!win) {
     alert('浏览器拦截了弹出窗口，请允许弹窗后重试打印。');

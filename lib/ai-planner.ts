@@ -6,8 +6,10 @@ import {
 import type {
   DocParagraphNode,
   OfficialStudyPlan,
+  PlanCostItem,
   PlanKnowledgeSource,
   PlanMaterialItem,
+  PlanPricingEstimate,
   PlanScheduleStep,
 } from '@/lib/official-doc-export';
 import {
@@ -15,8 +17,20 @@ import {
   formatWarehouseMaterialSummary,
   type WarehouseMaterialLite,
 } from '@/lib/warehouse-material-classify';
+import {
+  extractDemandFieldsFromText,
+  type ExtractedDemandFields,
+} from '@/lib/demand-auto-extract';
+import {
+  AUDIENCE_PROFILES,
+  synthesizeCleanStudyPlanTitle,
+} from '@/lib/demand-resource-match';
 
-export type KnowledgeScope = 'park_resource' | 'internal_case' | 'external_reference';
+export type KnowledgeScope =
+  | 'park_resource'
+  | 'internal_case'
+  | 'external_reference'
+  | 'cost_pricing';
 
 export type KnowledgeEntry = {
   id: string;
@@ -44,8 +58,13 @@ export type PlannerDemandInput = {
   startTime: string;
   seasonOrDate: string;
   specialConstraints: string;
+  suggestedTitle?: string;
+  audienceProfile?: string;
+  planDirections?: string[];
   useExternalReference: boolean;
   useWarehouseMaterials?: boolean;
+  selectedInternalCaseIds?: string[];
+  selectedExternalRefIds?: string[];
   selectedWarehouseMaterials?: string[];
 };
 
@@ -256,7 +275,8 @@ export function mapKnowledgeRow(row: DbKnowledgeRow): KnowledgeEntry {
   const scope: KnowledgeScope =
     row.scope === 'park_resource' ||
     row.scope === 'internal_case' ||
-    row.scope === 'external_reference'
+    row.scope === 'external_reference' ||
+    row.scope === 'cost_pricing'
       ? row.scope
       : 'internal_case';
   return {
@@ -307,6 +327,16 @@ function scoreEntry(entry: KnowledgeEntry, queryTokens: string[]): number {
   return score;
 }
 
+export type PriceLibraryItemLite = {
+  name: string;
+  category: string;
+  groupType: string;
+  mode: string;
+  amount: number;
+  capacity: number;
+  note: string;
+};
+
 export async function retrieveKnowledgeContext(
   db: D1Database,
   demand: PlannerDemandInput
@@ -314,6 +344,8 @@ export async function retrieveKnowledgeContext(
   parkResources: KnowledgeEntry[];
   internalCases: KnowledgeEntry[];
   externalReferences: KnowledgeEntry[];
+  costPricingKnowledge: KnowledgeEntry[];
+  priceLibraryItems: PriceLibraryItemLite[];
   warehouseSummary: string[];
   craftMaterials: string[];
   foodEduMaterials: string[];
@@ -337,24 +369,70 @@ export async function retrieveKnowledgeContext(
     .all<DbKnowledgeRow>();
   const all = (res.results || []).map(mapKnowledgeRow);
 
-  const queryText = `${demand.prompt} ${demand.audience} ${demand.seasonOrDate} ${demand.specialConstraints}`;
+  const queryText = `${demand.prompt} ${demand.audience} ${demand.seasonOrDate} ${demand.specialConstraints} ${(demand.planDirections || []).join(' ')}`;
   const tokens = tokenize(queryText);
 
   const parkResources = all
     .filter((e) => e.scope === 'park_resource')
     .sort((a, b) => scoreEntry(b, tokens) - scoreEntry(a, tokens));
 
-  const internalCases = all
-    .filter((e) => e.scope === 'internal_case')
-    .sort((a, b) => scoreEntry(b, tokens) - scoreEntry(a, tokens))
-    .slice(0, 6);
-
-  const externalReferences = demand.useExternalReference
-    ? all
-        .filter((e) => e.scope === 'external_reference')
+  const allInternalCases = all.filter((e) => e.scope === 'internal_case');
+  const internalCases = Array.isArray(demand.selectedInternalCaseIds)
+    ? demand.selectedInternalCaseIds
+        .map((id) => allInternalCases.find((e) => e.id === id))
+        .filter((e): e is KnowledgeEntry => Boolean(e))
+    : allInternalCases
         .sort((a, b) => scoreEntry(b, tokens) - scoreEntry(a, tokens))
-        .slice(0, 4)
-    : [];
+        .slice(0, 6);
+
+  const allExternalRefs = all.filter((e) => e.scope === 'external_reference');
+  const externalReferences = !demand.useExternalReference
+    ? []
+    : Array.isArray(demand.selectedExternalRefIds)
+      ? demand.selectedExternalRefIds
+          .map((id) => allExternalRefs.find((e) => e.id === id))
+          .filter((e): e is KnowledgeEntry => Boolean(e))
+      : allExternalRefs
+          .sort((a, b) => scoreEntry(b, tokens) - scoreEntry(a, tokens))
+          .slice(0, 4);
+
+  const costPricingKnowledge = all
+    .filter((e) => e.scope === 'cost_pricing')
+    .sort((a, b) => scoreEntry(b, tokens) - scoreEntry(a, tokens))
+    .slice(0, 12);
+
+  let priceLibraryItems: PriceLibraryItemLite[] = [];
+  try {
+    const priceRes = await db
+      .prepare(
+        `SELECT pi.name, pi.category, pi.group_type, pi.mode, pi.amount, pi.capacity, pi.note
+         FROM price_items pi
+         JOIN price_catalogs pc ON pi.catalog_id = pc.id
+         WHERE pc.is_active = 1
+         ORDER BY pi.sort_order ASC
+         LIMIT 100`
+      )
+      .all<{
+        name: string;
+        category: string;
+        group_type: string;
+        mode: string;
+        amount: number;
+        capacity: number;
+        note: string;
+      }>();
+    priceLibraryItems = (priceRes.results || []).map((r) => ({
+      name: String(r.name || '').trim(),
+      category: String(r.category || '').trim(),
+      groupType: String(r.group_type || '').trim(),
+      mode: String(r.mode || '').trim(),
+      amount: Number(r.amount ?? 0),
+      capacity: Math.max(1, Number(r.capacity ?? 1)),
+      note: String(r.note || '').trim(),
+    }));
+  } catch {
+    priceLibraryItems = [];
+  }
 
   let warehouseSummary: string[] = [];
   let craftMaterials: string[] = [];
@@ -455,6 +533,8 @@ export async function retrieveKnowledgeContext(
     parkResources,
     internalCases,
     externalReferences,
+    costPricingKnowledge,
+    priceLibraryItems,
     warehouseSummary,
     craftMaterials,
     foodEduMaterials,
@@ -473,6 +553,9 @@ const PLAN_JSON_SCHEMA = {
     'schedule',
     'materials',
     'safetyPlan',
+    'backupPlan',
+    'staffExecutionNotes',
+    'pricingEstimate',
     'landingChecks',
     'knowledgeSources',
   ],
@@ -521,6 +604,46 @@ const PLAN_JSON_SCHEMA = {
       },
     },
     safetyPlan: { type: 'array', items: { type: 'string' } },
+    backupPlan: { type: 'array', items: { type: 'string' } },
+    staffExecutionNotes: { type: 'array', items: { type: 'string' } },
+    pricingEstimate: {
+      type: 'object',
+      additionalProperties: false,
+      required: [
+        'perPersonCost',
+        'totalCost',
+        'suggestedPricePerPerson',
+        'suggestedTotalPrice',
+        'grossMarginHint',
+        'costBreakdown',
+        'clientPriceIncludes',
+        'pricingNotes',
+      ],
+      properties: {
+        perPersonCost: { type: 'number' },
+        totalCost: { type: 'number' },
+        suggestedPricePerPerson: { type: 'number' },
+        suggestedTotalPrice: { type: 'number' },
+        grossMarginHint: { type: 'string' },
+        costBreakdown: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['item', 'unitPrice', 'qty', 'subtotal', 'source'],
+            properties: {
+              item: { type: 'string' },
+              unitPrice: { type: 'string' },
+              qty: { type: 'string' },
+              subtotal: { type: 'number' },
+              source: { type: 'string' },
+            },
+          },
+        },
+        clientPriceIncludes: { type: 'string' },
+        pricingNotes: { type: 'string' },
+      },
+    },
     landingChecks: { type: 'array', items: { type: 'string' } },
     knowledgeSources: {
       type: 'array',
@@ -532,7 +655,7 @@ const PLAN_JSON_SCHEMA = {
           id: { type: 'string' },
           scope: {
             type: 'string',
-            enum: ['park_resource', 'internal_case', 'external_reference'],
+            enum: ['park_resource', 'internal_case', 'external_reference', 'cost_pricing'],
           },
           title: { type: 'string' },
           adaptationNote: { type: 'string' },
@@ -541,6 +664,155 @@ const PLAN_JSON_SCHEMA = {
     },
   },
 };
+
+function computeFallbackPricingEstimate(
+  demand: PlannerDemandInput,
+  ctx: Awaited<ReturnType<typeof retrieveKnowledgeContext>>
+): PlanPricingEstimate {
+  const people = Math.max(1, demand.peopleCount || 30);
+  const hours = Math.max(1, demand.durationHours || 3.5);
+  const combined = `${demand.prompt} ${demand.specialConstraints} ${(demand.planDirections || []).join(' ')}`;
+  const isLowCost = (demand.planDirections || []).some((d) => d.includes('控成本') || d.includes('性价比'));
+  const hasMeal = hours >= 5 || /含餐|午餐|农家餐|做饭|灶|烧烤/.test(combined);
+  const hasCraftOrFood = /手工|手作|食育|加工|烘焙|包饺子|磨豆浆|扎染|拓印|陶艺/.test(combined);
+  const hasAnimalFeed = /喂小动物|小动物|萌宠|胡萝卜/.test(combined);
+
+  const findPriceItem = (pattern: RegExp) =>
+    ctx.priceLibraryItems.find((p) => pattern.test(`${p.name} ${p.category} ${p.note}`));
+
+  const costBreakdown: PlanCostItem[] = [];
+
+  // 1. 导师与带班人员成本
+  const coachItem = findPriceItem(/导师|教官|老师|带队|人工|讲解/);
+  const coachCount = Math.max(1, Math.ceil(people / 20));
+  const coachUnit = coachItem && coachItem.amount > 0 ? coachItem.amount : hours >= 5 ? 300 : 200;
+  const coachSubtotal = Math.round(coachCount * coachUnit);
+  costBreakdown.push({
+    item: coachItem ? `${coachItem.name}（带队导师）` : '研学主导师与带班人员',
+    unitPrice: `¥${coachUnit}/人·场`,
+    qty: `${coachCount} 名`,
+    subtotal: coachSubtotal,
+    source: coachItem ? `价格库引用（${coachItem.category || '人工'}）` : '按每20人配1名导师标准估算',
+  });
+
+  // 2. 园区点位与基础体验成本
+  const venueItem = findPriceItem(/门票|入园|场地|菜地|稻田|农耕|拔萝卜|采摘/);
+  const venuePerPerson =
+    venueItem && venueItem.amount > 0 && /person|per_person|人/i.test(venueItem.mode)
+      ? venueItem.amount
+      : isLowCost
+      ? 10
+      : 15;
+  const venueSubtotal = Math.round(people * venuePerPerson);
+  costBreakdown.push({
+    item: venueItem ? venueItem.name : '园区场地使用与田间体验维护',
+    unitPrice: `¥${venuePerPerson}/人`,
+    qty: `${people} 人`,
+    subtotal: venueSubtotal,
+    source: venueItem ? `价格库引用（${venueItem.category || '场地项目'}）` : '园区基础点位与作物维护成本估算',
+  });
+
+  // 3. 课程材料、手工/食育耗材与喂养物料（扣除仓库现有复用的节省）
+  const reuseCount =
+    (demand.selectedWarehouseMaterials?.length || 0) +
+    Math.min(3, ctx.craftMaterials.length + ctx.foodEduMaterials.length);
+  const materialItem = findPriceItem(/材料|手工|食育|物料|手套|采摘|胡萝卜/);
+  const baseMatPerPerson =
+    materialItem && materialItem.amount > 0
+      ? Math.min(40, materialItem.amount)
+      : (hasCraftOrFood ? 12 : 8) + (hasAnimalFeed ? 4 : 0);
+  const effectiveMatPerPerson = Math.max(
+    4,
+    Math.round(baseMatPerPerson - (reuseCount > 0 ? Math.min(4, reuseCount * 0.8) : 0))
+  );
+  const materialSubtotal = Math.round(people * effectiveMatPerPerson);
+  costBreakdown.push({
+    item: hasAnimalFeed
+      ? '采摘物料、手套及萌宠投喂小胡萝卜'
+      : hasCraftOrFood
+      ? '手工/食育课程耗材与道具损耗'
+      : '农耕体验道具损耗与基础耗材',
+    unitPrice: `¥${effectiveMatPerPerson}/人`,
+    qty: `${people} 人`,
+    subtotal: materialSubtotal,
+    source:
+      reuseCount > 0
+        ? `已优先复用仓库现存道具（减少外采成本约¥${Math.round(people * 3)}）`
+        : materialItem
+        ? `价格库引用（${materialItem.name}）`
+        : '按在库耗材与生鲜物料核算',
+  });
+
+  // 4. 餐食或茶歇饮水
+  if (hasMeal) {
+    const mealItem = findPriceItem(/餐|午餐|农家|饭/);
+    const mealUnit = mealItem && mealItem.amount > 0 ? mealItem.amount : 32;
+    const mealSubtotal = Math.round(people * mealUnit);
+    costBreakdown.push({
+      item: mealItem ? mealItem.name : '稻田餐厅生态农家午餐',
+      unitPrice: `¥${mealUnit}/人`,
+      qty: `${people} 份`,
+      subtotal: mealSubtotal,
+      source: mealItem ? `价格库引用（${mealItem.category || '餐饮'}）` : '园区餐厅标准简餐口径',
+    });
+  } else {
+    const drinkSubtotal = Math.round(people * 3);
+    costBreakdown.push({
+      item: '饮用水补给及园区清扫消杀',
+      unitPrice: '¥3/人',
+      qty: `${people} 人`,
+      subtotal: drinkSubtotal,
+      source: '园区半日基础后勤标准',
+    });
+  }
+
+  // 5. 任务卡、证书与保险
+  const miscPerPerson = 5;
+  const miscSubtotal = Math.round(people * miscPerPerson);
+  costBreakdown.push({
+    item: '研学任务卡、结营证书及场地意外险',
+    unitPrice: `¥${miscPerPerson}/人`,
+    qty: `${people} 份`,
+    subtotal: miscSubtotal,
+    source: '标准教学物料与公共安全保险',
+  });
+
+  const totalCost = costBreakdown.reduce((sum, c) => sum + c.subtotal, 0);
+  const perPersonCost = Math.round((totalCost / people) * 10) / 10;
+
+  // 默认目标毛利率约 38%~42%，高性价比模式约 30%
+  const targetMargin = isLowCost ? 0.3 : 0.4;
+  const rawSuggestedPerPerson = perPersonCost / (1 - targetMargin);
+  const suggestedPricePerPerson = Math.max(
+    Math.ceil(perPersonCost + 10),
+    Math.ceil(rawSuggestedPerPerson / 5) * 5
+  );
+  const suggestedTotalPrice = Math.round(suggestedPricePerPerson * people);
+  const actualMarginPct =
+    suggestedPricePerPerson > 0
+      ? Math.round(((suggestedPricePerPerson - perPersonCost) / suggestedPricePerPerson) * 100)
+      : 35;
+
+  const costNoteRef =
+    ctx.costPricingKnowledge.length > 0
+      ? `已参考成本知识库《${ctx.costPricingKnowledge[0].title}》；`
+      : ctx.priceLibraryItems.length > 0
+      ? `已参考价格库 ${ctx.priceLibraryItems.length} 项标准报价；`
+      : '已按园区标准人效与物料口径测算；';
+
+  return {
+    perPersonCost,
+    totalCost,
+    suggestedPricePerPerson,
+    suggestedTotalPrice,
+    grossMarginHint: `约 ${actualMarginPct}%（单人毛利 ¥${Math.round((suggestedPricePerPerson - perPersonCost) * 10) / 10}）`,
+    costBreakdown,
+    clientPriceIncludes: hasMeal
+      ? '含园区点位体验、专业导师全程带队、课程耗材/道具、生态农家午餐、任务卡证书及保险'
+      : '含园区点位体验、专业导师全程带队、课程体验物料/道具、饮水补给、任务卡证书及保险',
+    pricingNotes: `${costNoteRef}当前为预估测算口径，具体可通过「成本与报价知识库」补充最新单价或去「方案与定价」精算核价。`,
+  };
+}
 
 function addMinutesToTime(hhmm: string, addMinutes: number): string {
   const parts = hhmm.split(':').map(Number);
@@ -591,12 +863,14 @@ function buildFallbackLandingPlan(
   });
   cursor += openMins;
 
+  const { docTitle, mainStepName } = synthesizeCleanStudyPlanTitle(demand);
+
   schedule.push({
     timeRange: `${addMinutesToTime(start, cursor)}-${addMinutesToTime(start, cursor + part1Mins)}`,
     duration: `${part1Mins}分钟`,
-    activityName: '核心田野实践：' + (demand.prompt.slice(0, 18) || '农耕劳作与生态观察'),
+    activityName: mainStepName,
     location: mainPark,
-    goalAndContent: `依托${mainPark}现有田块与水系设施开展沉浸式田间实践，结合任务卡完成作物观察、农事体验与数据记录。${topInternal ? `（吸收内部案例经验：${topInternal.title}）` : ''}`,
+    goalAndContent: `依托${mainPark}现有田块与场地设施开展沉浸式田间实践${demand.specialConstraints ? `，重点落实：${demand.specialConstraints.slice(0, 120)}` : '，结合任务卡完成作物观察、农事体验与数据记录'}。${topInternal ? `（吸收内部案例经验：${topInternal.title}）` : ''}`,
     supportNotes: needSplitGroups
       ? `人数${people}人拆分为两组轮转，确保每组实操空间充足。`
       : '现场配备农事导师与安全巡查员。',
@@ -627,12 +901,23 @@ function buildFallbackLandingPlan(
       ? `，优先调用仓库现有材料与设备（${citedMaterials.map((m) => m.split('（')[0]).join('、')}）`
       : '';
 
+  const profileObj = AUDIENCE_PROFILES.find((p) => p.id === demand.audienceProfile);
+  const directions = (demand.planDirections || []).filter(Boolean);
+  const styleHintText = [
+    profileObj ? `群体策略（${profileObj.label}）：${profileObj.guidance}` : '',
+    directions.length > 0 ? `方案侧重方向：${directions.join('、')}` : '',
+  ]
+    .filter(Boolean)
+    .join('；');
+
   schedule.push({
     timeRange: `${addMinutesToTime(start, cursor)}-${addMinutesToTime(start, cursor + part2Mins)}`,
     duration: `${part2Mins}分钟`,
-    activityName: '工坊手作与食育研学实践',
+    activityName: directions.some((d) => d.includes('团建'))
+      ? '趣味团队挑战与田园协作体验'
+      : '工坊手作与食育研学实践',
     location: workshopPark,
-    goalAndContent: `转场至${workshopPark}开展手工制作与食育研学体验${citedNamesText}${topExternal ? `，并融入经园区本地化改造的“${topExternal.title}”通关互动环节` : ''}，形成可带走的研学成果作品。`,
+    goalAndContent: `转场至${workshopPark}开展${profileObj?.id === 'kindergarten' || profileObj?.id === 'primary_low' ? '简单易上手的手作与趣味食育体验' : directions.some((d) => d.includes('团建')) ? '高趣味性团队协作闯关与手作共创' : '手工制作与食育研学体验'}${citedNamesText}${topExternal ? `，并融入经园区本地化改造的“${topExternal.title}”通关互动环节` : ''}，形成可带走的研学成果作品。`,
     supportNotes: '长桌分座操作，提前按库存清单领用现存物料并准备备用替换件；遇雨天可全员转入该室内空间执行。',
   });
   cursor += part2Mins;
@@ -646,9 +931,6 @@ function buildFallbackLandingPlan(
     supportNotes: '核对物资回收数量与现场遗留物品，完成带队复盘记录。',
   });
 
-  const cleanTopic = demand.prompt.replace(/[\r\n]+/g, ' ').trim().slice(0, 26) || '江南农耕文化实践';
-  const docTitle = `关于开展“${cleanTopic}”研学实践活动的实施方案`;
-
   const sections: DocParagraphNode[] = [
     {
       level: 'body',
@@ -658,7 +940,7 @@ function buildFallbackLandingPlan(
     { level: 'h2', text: '（一）实施对象与规模' },
     {
       level: 'body',
-      text: `本次研学面向${demand.audience || '中小学生及亲子团队'}，预计总人数${people}人，活动总时长${demand.durationHours}小时（建议${start}开始实施）。${needSplitGroups ? '鉴于单批人数超过35人，全程采用A/B双线交叉轮转机制，确保田间通道与工坊工位不拥挤。' : '人数规模适中，可采用整队推进与小组探究相结合的方式开展。'}`,
+      text: `本次研学面向${demand.audience || '中小学生及亲子团队'}，预计总人数${people}人，活动总时长${demand.durationHours}小时（建议${start}开始实施）。${needSplitGroups ? '鉴于单批人数超过35人，全程采用A/B双线交叉轮转机制，确保田间通道与工坊工位不拥挤。' : '人数规模适中，可采用整队推进与小组探究相结合的方式开展。'}${styleHintText ? `（${styleHintText}）` : ''}`,
     },
     { level: 'h2', text: '（二）园区实景落地资源匹配' },
     {
@@ -737,6 +1019,28 @@ function buildFallbackLandingPlan(
       title: e.title,
       adaptationNote: '外部创意已严格剥离外部场地前提，改造为适配本园田块与工坊的任务卡流程',
     })),
+    ...ctx.costPricingKnowledge.slice(0, 2).map((cp) => ({
+      id: cp.id,
+      scope: 'cost_pricing' as const,
+      title: cp.title,
+      adaptationNote: '已纳入本方案预估成本与对外参考售价测算依据',
+    })),
+  ];
+
+  const pricingEstimate = computeFallbackPricingEstimate(demand, ctx);
+
+  const backupPlan = [
+    `雨天/极端高温备选：若遇降雨或35℃以上高温，户外田间体验整体转场至“${workshopPark}”与“稻田餐厅”室内空间，改开展室内作物认知、趣味农耕知识竞赛与手工/食育课程，保证总时长与体验质量不变。`,
+    `人数/年龄动态调整：若到场人数波动超过10%或低龄学员体力下降，主导师可压缩转场等待时间，并在${outdoorPark}增设室内外休息补水点。`,
+  ];
+
+  const staffExecutionNotes = [
+    `人员分工：主导师1名负责全流程控场与安全宣导；按每20人配1名带班执行老师（共${Math.max(1, Math.ceil(people / 20))}名）负责队列安全、物资分发与时间卡点。`,
+    `开营前30分钟准备：库管按附件2物资清单提前核对并分装道具至${mainPark}与${workshopPark}工位，避免现场等待发料。`,
+    `转场衔接：上一环节结束前5分钟由助教提前前往下一场地${workshopPark}调试桌椅与物料，主导师带领队伍沿园区主步道有序转场。`,
+    ...(ctx.selectedMaterials.length > 0
+      ? [`必用仓库物料核验：重点确保 ${ctx.selectedMaterials.map((m) => m.split('（')[0]).join('、')} 提前出库到位。`]
+      : []),
   ];
 
   return {
@@ -758,10 +1062,14 @@ function buildFallbackLandingPlan(
       '单批超35人强制启用A/B双线轮转，并配置至少每20人1名安全带班老师。',
       '如遇中雨以上天气或雷电预警，10分钟内转场至农具工坊与稻田餐厅执行雨天备选课程。',
     ],
+    backupPlan,
+    staffExecutionNotes,
+    pricingEstimate,
     landingChecks: [
       `场地承载匹配：${people}人规模符合园区点位（${ctx.parkResources[0]?.capacity || '120人上限'}）要求${ctx.parkMapSummary ? `，并已结合《${ctx.parkMapSummary.mapName}》分区动线串联` : ''}。`,
       `总时长精确闭环：${schedule.map((s) => s.duration).join(' + ')} = ${totalMins}分钟（${demand.durationHours}小时）。`,
       `仓储物资对齐：${ctx.warehouseSummary.length > 0 ? `已对照仓库现存物资（${ctx.warehouseSummary.slice(0, 3).join('、')}等）` : '已生成按人数核算的标准配比清单'}。`,
+      `成本报价预估：预估总成本 ¥${pricingEstimate.totalCost}（人均 ¥${pricingEstimate.perPersonCost}），建议对外报价 ¥${pricingEstimate.suggestedPricePerPerson}/人。`,
     ],
     knowledgeSources,
     generationMode: 'smart_engine',
@@ -786,6 +1094,12 @@ function normalizeGeneratedPlan(
   const cleanSafety = Array.isArray(raw.safetyPlan)
     ? raw.safetyPlan.map((x) => String(x || '').trim()).filter(Boolean)
     : [];
+  const cleanBackup = Array.isArray(raw.backupPlan)
+    ? raw.backupPlan.map((x) => String(x || '').trim()).filter(Boolean)
+    : [];
+  const cleanStaffNotes = Array.isArray(raw.staffExecutionNotes)
+    ? raw.staffExecutionNotes.map((x) => String(x || '').trim()).filter(Boolean)
+    : [];
   const cleanLandingChecks = Array.isArray(raw.landingChecks)
     ? raw.landingChecks.map((x) => String(x || '').trim()).filter(Boolean)
     : [];
@@ -797,6 +1111,54 @@ function normalizeGeneratedPlan(
   if (cleanSchedule.length === 0 || cleanSections.length < 2) {
     throw new Error('AI 返回的方案结构不完整');
   }
+
+  const fallbackPricing = computeFallbackPricingEstimate(demand, ctx);
+  const rawPricing = raw.pricingEstimate;
+  let pricingEstimate: PlanPricingEstimate = fallbackPricing;
+  if (
+    rawPricing &&
+    typeof rawPricing === 'object' &&
+    Number.isFinite(Number(rawPricing.totalCost)) &&
+    Number(rawPricing.totalCost) > 0 &&
+    Number.isFinite(Number(rawPricing.suggestedPricePerPerson)) &&
+    Number(rawPricing.suggestedPricePerPerson) > 0 &&
+    Array.isArray(rawPricing.costBreakdown) &&
+    rawPricing.costBreakdown.length > 0
+  ) {
+    const people = Math.max(1, demand.peopleCount || 30);
+    const totalCost = Math.round(Number(rawPricing.totalCost));
+    const perPersonCost =
+      Number(rawPricing.perPersonCost) > 0
+        ? Math.round(Number(rawPricing.perPersonCost) * 10) / 10
+        : Math.round((totalCost / people) * 10) / 10;
+    const suggestedPricePerPerson = Math.round(Number(rawPricing.suggestedPricePerPerson));
+    const suggestedTotalPrice =
+      Number(rawPricing.suggestedTotalPrice) > 0
+        ? Math.round(Number(rawPricing.suggestedTotalPrice))
+        : Math.round(suggestedPricePerPerson * people);
+    pricingEstimate = {
+      perPersonCost,
+      totalCost,
+      suggestedPricePerPerson,
+      suggestedTotalPrice,
+      grossMarginHint: String(rawPricing.grossMarginHint || fallbackPricing.grossMarginHint).trim(),
+      costBreakdown: rawPricing.costBreakdown
+        .filter((c) => c && typeof c.item === 'string' && c.item.trim())
+        .map((c) => ({
+          item: String(c.item).trim(),
+          unitPrice: String(c.unitPrice || '').trim(),
+          qty: String(c.qty || '').trim(),
+          subtotal: Math.round(Number(c.subtotal) || 0),
+          source: String(c.source || 'AI测算').trim(),
+        })),
+      clientPriceIncludes: String(
+        rawPricing.clientPriceIncludes || fallbackPricing.clientPriceIncludes
+      ).trim(),
+      pricingNotes: String(rawPricing.pricingNotes || fallbackPricing.pricingNotes).trim(),
+    };
+  }
+
+  const people = Math.max(1, demand.peopleCount || 30);
 
   return {
     docTitle: String(raw.docTitle || '研学实践活动实施方案').trim(),
@@ -817,6 +1179,19 @@ function normalizeGeneratedPlan(
       cleanSafety.length > 0
         ? cleanSafety
         : ['活动前 5 分钟由主导师统一开展安全示范，每 20 名学员至少配备 1 名带班老师。'],
+    backupPlan:
+      cleanBackup.length > 0
+        ? cleanBackup
+        : [
+            '如遇雨天或高温天气，整体转场至农具工坊与稻田餐厅室内区执行备选课程，保障活动如期交付。',
+          ],
+    staffExecutionNotes:
+      cleanStaffNotes.length > 0
+        ? cleanStaffNotes
+        : [
+            `按每20人配置1名带班老师（共${Math.max(1, Math.ceil(people / 20))}名），开营前30分钟完成仓库物资出库与场地摆台。`,
+          ],
+    pricingEstimate,
     landingChecks: [
       ...cleanLandingChecks,
       ...(ctx.parkMapSummary && cleanLandingChecks.every((c) => !c.includes('园区地图'))
@@ -843,6 +1218,7 @@ export async function generateLandingStudyPlan(
     ...ctx.parkResources.map((x) => x.id),
     ...ctx.internalCases.map((x) => x.id),
     ...ctx.externalReferences.map((x) => x.id),
+    ...ctx.costPricingKnowledge.map((x) => x.id),
   ];
 
   if (!aiConfig.apiKey || !aiConfig.apiKey.trim()) {
@@ -852,40 +1228,46 @@ export async function generateLandingStudyPlan(
     };
   }
 
+  const profileObj = AUDIENCE_PROFILES.find((p) => p.id === demand.audienceProfile);
+  const directionStr = (demand.planDirections || []).filter(Boolean).join('、');
+
   const systemPrompt = `你是“苏州江南农耕文化园 · 研学落地总规划师”。
-你的任务是根据用户的突发研学需求，严格结合【园区地图空间拓扑】、【园区实景设施】、【内部历史案例】、【仓库现有物资】和【外部参考（如启用）】生成一份可直接落地执行、动线不走回头路的研学方案。
+你的任务是根据用户的突发研学需求，严格结合【园区地图空间拓扑】、【园区实景设施】、【内部历史案例】、【成本与报价知识库】、【价格库明细】、【仓库现有物资】和【外部参考（如启用）】生成一份同时支持「客户展示版」与「工作人员执行+成本版」的双版本可落地方案。
 
 必须严格遵守以下硬性规则：
 1. 【园区物理落地与空间动线边界】
    - 所有活动地点与设施只能使用下方提供的【园区实景与设施】或【parkMapTopology 已识别分区】，严禁虚构园区不存在的场馆、水域或机械。
-   - 若提供了 parkMapTopology，请按相邻分区（adjacentZones）和推荐步行线顺序编排 schedule，严禁跨区折返跑，并在 supportNotes 中注明转场步行距离与雨天室内备选点位（优先使用标注为“室内”或“半室内”的分区）。
+   - 若提供了 parkMapTopology，请按相邻分区（adjacentZones）和推荐步行线顺序编排 schedule，严禁跨区折返跑，并在 supportNotes 中注明转场步行距离与雨天室内备选点位。
    - 若参与人数（${demand.peopleCount}人）大于单个分区承载能力，必须强制拆分为 A/B（或 A/B/C）小组交叉轮转。
-2. 【内外知识分离】
+2. 【群体差异化与方案方向】
+   - 受众群体策略：${profileObj ? `${profileObj.label}（${profileObj.guidance}）` : '请结合受众年龄段合理匹配难度与节奏'}。
+   - 用户指定方案方向：${directionStr || '均衡兼顾体验感与落地效率'}。
+   - 如面向幼儿园/小学生，手工须简单安全易上手；如面向高中生/大学生或企业团建，须增强趣味性、团队协作竞技感与打卡氛围。
+3. 【内外知识分离】
    - “园区实景与设施”与“园区地图分区”是物理硬约束；
    - “内部案例与经验”是经过验证的成熟动线，优先复用其中的时间分配、轮转机制与防踩坑经验；
    - “外部借鉴知识库”仅作教学方法或互动创意参考，绝不能照搬外部场地，必须明确改造为在本园现有田块/工坊内可执行的环节，并在 knowledgeSources 中写明改造说明。
-3. 【仓库现有材料在手工 / 食育研学中的精准引用（${demand.useWarehouseMaterials === false ? '未启用仓库联动' : '已启用，严格执行'}）】
+4. 【仓库现有材料在手工 / 食育研学中的精准引用（${demand.useWarehouseMaterials === false ? '未启用仓库联动' : '已启用，严格执行'}）】
    ${
      demand.useWarehouseMaterials === false
        ? '- 当前用户未启用“优先引用仓库现有材料”，请按活动需求合理列明常规所需材料与准备清单。'
-       : `- 设计方案中的【手工研学】与【食育研学】活动环节时，必须优先从下方 craftMaterials（手工/研学道具）、foodEduMaterials（食育/厨具）与 warehouseMaterials 中选取真实在库材料和设备进行课程编排（例如直接利用库内现有的相框、干花、香包、纸鸢、冰皮预拌粉、月饼模具、空气炸锅、电磁炉、寿司卷帘等），避免凭空设计需大量外采的新道具。
+       : `- 设计方案中的【手工研学】与【食育研学】活动环节时，必须优先从下方 craftMaterials（手工/研学道具）、foodEduMaterials（食育/厨具）与 warehouseMaterials 中选取真实在库材料和设备进行课程编排，避免凭空设计需大量外采的新道具。
    - 若用户指定了 selectedMaterials（必用仓库材料），必须在 schedule 对应环节和 materials 清单中全部用到并设计具体玩法。
-   - 在 schedule 的 goalAndContent / supportNotes 以及 materials 清单的 note 中，必须明确写出引用的仓库材料原名、所在库区（如“摩天轮仓库”“稻田餐厅仓库”）与库存适配情况，确保库管可直接按单备货。
-   - 请在 landingChecks 中新增一条“现有材料复用核验”，说明本方案共直接复用了哪些仓库现有材料。`
+   - 在 schedule 的 goalAndContent / supportNotes 以及 materials 清单的 note 中，必须明确写出引用的仓库材料原名、所在库区与库存适配情况，确保库管可直接按单备货。`
    }
-4. 【时间严丝合缝】总时长必须精确等于用户要求的小时数（${demand.durationHours}小时，从${demand.startTime || '09:00'}开始），schedule 各步骤时长之和必须等于总时长（${Math.round(demand.durationHours * 60)}分钟）。
-5. 【公文层级规范】sections 数组必须包含规范的公文层级：
-   - 正文导语（level: "body"）
-   - 一级标题（level: "h1"，以“一、”“二、”“三、”开头）
-   - 二级标题（level: "h2"，以“（一）”“（二）”开头）
-   - 三级标题（level: "h3"，以“1.”“2.”开头）
-   - 四级标题（level: "h4"，以“（1）”“（2）”开头）
-   - 正文段落（level: "body"，内容具体可落地）。
-6. 严格只输出符合 Schema 的 JSON。`;
+5. 【双版本字段与预估成本报价（重要）】
+   - backupPlan：输出2~3条给客户看的雨天/高温/人数波动备选预案；
+   - staffExecutionNotes：输出3~4条给工作人员看的分工、库房提前备料、转场衔接执行要点；
+   - pricingEstimate：必须参考下方 costPricingKnowledge（用户喂养的成本规则）和 priceLibraryItems（价格库标准），按 ${demand.peopleCount} 人核算真实可信的 costBreakdown（含导师人工、场地体验、物料耗材、餐食/饮水、保险任务卡等，并体现仓库物料复用省钱效果），给出 totalCost、perPersonCost、suggestedPricePerPerson（合理毛利率约35%-42%，“高性价比/控成本”方向可调至28%-32%）、suggestedTotalPrice、grossMarginHint、clientPriceIncludes（对外客户报价包含项，不露成本）和 pricingNotes。
+6. 【时间严丝合缝】总时长必须精确等于用户要求的小时数（${demand.durationHours}小时，从${demand.startTime || '09:00'}开始），schedule 各步骤时长之和必须等于总时长（${Math.round(demand.durationHours * 60)}分钟）。
+7. 【公文层级规范】sections 数组必须包含规范的公文层级（body导语、h1一、h2（一）、h3 1.、h4（1）及具体body段落）。
+8. 【方案标题与环节命名规范】docTitle 必须根据活动主题、受众与特色亮点提炼一个好听、凝练、正式的研学方案名称（如《关于开展“小小菜农·田间拔萝卜与萌宠互动”幼儿园小班研学实践活动的实施方案》），若 demand.suggestedTitle 已提供则可优先润色使用；严禁直接复制或截断用户的口语原话或聊天前缀作为方案标题或 schedule 环节名称。
+9. 严格只输出符合 Schema 的 JSON。`;
 
   const userText = JSON.stringify(
     {
       demand,
+      audienceProfileGuidance: profileObj || null,
       parkMapTopology: ctx.parkMapSummary,
       parkResources: ctx.parkResources.map((p) => ({
         id: p.id,
@@ -907,6 +1289,13 @@ export async function generateLandingStudyPlan(
         title: e.title,
         content: e.content,
       })),
+      costPricingKnowledge: ctx.costPricingKnowledge.map((cp) => ({
+        id: cp.id,
+        title: cp.title,
+        category: cp.category,
+        content: cp.content,
+      })),
+      priceLibraryItems: ctx.priceLibraryItems.slice(0, 40),
       useWarehouseMaterials: demand.useWarehouseMaterials !== false,
       selectedMaterials: ctx.selectedMaterials,
       craftMaterials: ctx.craftMaterials,
@@ -947,4 +1336,121 @@ export async function generateLandingStudyPlan(
     plan: buildFallbackLandingPlan(demand, ctx),
     usedKnowledgeIds,
   };
+}
+
+const DEMAND_EXTRACT_JSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'audience',
+    'peopleCount',
+    'durationHours',
+    'startTime',
+    'seasonOrDate',
+    'specialConstraints',
+    'suggestedTitle',
+  ],
+  properties: {
+    audience: { type: ['string', 'null'] },
+    peopleCount: { type: ['integer', 'null'] },
+    durationHours: { type: ['number', 'null'] },
+    startTime: { type: ['string', 'null'] },
+    seasonOrDate: { type: ['string', 'null'] },
+    specialConstraints: { type: ['string', 'null'] },
+    suggestedTitle: { type: ['string', 'null'] },
+  },
+} as const;
+
+export async function extractDemandFieldsWithAI(
+  rawText: string,
+  aiConfig?: {
+    apiKey?: string;
+    model?: string;
+    baseUrl?: string;
+  }
+): Promise<{ fields: ExtractedDemandFields; mode: 'ai' | 'heuristic' }> {
+  const text = rawText.trim();
+  const local = extractDemandFieldsFromText(text);
+  if (!text || !aiConfig?.apiKey?.trim()) {
+    return { fields: local, mode: 'heuristic' };
+  }
+
+  const systemPrompt = `你是“研学需求字段结构化识别器”。请从一段自然语言、口语化或微信语音转文字的研学咨询中，准确提取以下 6 个字段：
+- audience：受众群体（如“幼儿园小班”“三年级学生”“亲子家庭”“公司团建”；仅写“小班/中班/大班”请规范为“幼儿园小班/幼儿园中班/幼儿园大班”；未提及返回 null）。
+- peopleCount：参与人数（整数；口语约数或语音连读如“三十二三十个小朋友”“二三十人”请给出合理的策划整数如 30，“三十多个”给 30，“25组亲子家庭”换算为 50；未提及返回 null）。
+- durationHours：活动总时长（小时数，支持 0.5 步长；如“半天”=3.5，“全天”=6，“两天一夜”=12；若文本完全未提及具体时长或半天/全天/时间段，必须返回 null，严禁猜测编造）。
+- startTime：开始时间（严格 24 小时制 HH:MM，如“09:00”“13:30”；仅提及“上午”可填“09:00”，仅提及“下午”可填“13:30”；若文本完全未提及任何时间点或时段，必须返回 null，严禁猜测编造）。
+- seasonOrDate：季节或排期日期（如“10月18日”“秋季 周六 上午”；未提及返回 null，严禁猜测编造）。
+- specialConstraints：特殊限制、指定园区点位、具体活动内容、操作流程、物资道具、活动方向（如手工/食育/采摘等）及安全/天气/餐食/预算要求。请简洁凝练地归纳要点（用中文分号“；”分隔，总长不超过 260 字；未提及任何具体要求或活动细节则返回 null）。
+- suggestedTitle：根据核心活动主题与特色亮点，提炼一个好听、有画面感且正式的研学活动主题短名称（8~20字，例如“小小菜农·田间拔萝卜与萌宠食育”或“稻田小农夫·秋收农耕文化探索”），严禁照抄用户的口语原话或聊天前缀；若文本信息过少无法提炼则返回 null。
+
+严格遵守：未在文本中提及的日期、时间、时长一律返回 null，绝不凭空补全。严格只输出 JSON。`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const raw = (await callOpenAIJson({
+      apiKey: aiConfig.apiKey,
+      baseUrl: aiConfig.baseUrl || DEFAULT_OPENAI_API_BASE,
+      model: aiConfig.model || DEFAULT_AI_ANALYSIS_MODEL,
+      systemPrompt,
+      userText: text.slice(0, 2000),
+      responseSchema: DEMAND_EXTRACT_JSON_SCHEMA,
+      responseName: 'demand_field_extraction',
+      maxOutputTokens: 500,
+      signal: controller.signal,
+    })) as Record<string, unknown>;
+
+    const aiFields: ExtractedDemandFields = {};
+
+    if (typeof raw.audience === 'string' && raw.audience.trim()) {
+      aiFields.audience = raw.audience.trim().slice(0, 80);
+    }
+
+    if (typeof raw.peopleCount === 'number' && Number.isFinite(raw.peopleCount) && raw.peopleCount >= 1) {
+      aiFields.peopleCount = Math.max(1, Math.min(2000, Math.round(raw.peopleCount)));
+    }
+
+    if (
+      typeof raw.durationHours === 'number' &&
+      Number.isFinite(raw.durationHours) &&
+      raw.durationHours > 0
+    ) {
+      aiFields.durationHours = Math.max(1, Math.min(72, Math.round(raw.durationHours * 2) / 2));
+    }
+
+    if (typeof raw.startTime === 'string') {
+      const clockMatch = raw.startTime.trim().match(/^(\d{1,2}):(\d{2})$/);
+      if (clockMatch) {
+        const hh = Number(clockMatch[1]);
+        const mm = Number(clockMatch[2]);
+        if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+          aiFields.startTime = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+        }
+      }
+    }
+
+    if (typeof raw.seasonOrDate === 'string' && raw.seasonOrDate.trim()) {
+      aiFields.seasonOrDate = raw.seasonOrDate.trim().slice(0, 60);
+    }
+
+    if (typeof raw.specialConstraints === 'string' && raw.specialConstraints.trim()) {
+      aiFields.specialConstraints = raw.specialConstraints.trim().slice(0, 300);
+    }
+
+    if (typeof raw.suggestedTitle === 'string' && raw.suggestedTitle.trim()) {
+      aiFields.suggestedTitle = raw.suggestedTitle.trim().slice(0, 40);
+    }
+
+    const merged: ExtractedDemandFields = {
+      ...local,
+      ...aiFields,
+    };
+
+    return { fields: merged, mode: 'ai' };
+  } catch {
+    return { fields: local, mode: 'heuristic' };
+  } finally {
+    clearTimeout(timer);
+  }
 }

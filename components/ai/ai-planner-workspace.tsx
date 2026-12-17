@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Sparkles,
   BookOpen,
@@ -33,6 +33,9 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Coins,
+  Users,
+  ClipboardList,
 } from 'lucide-react';
 import { compressImageToWebpDataUrl } from '@/lib/image-compress';
 import {
@@ -40,6 +43,7 @@ import {
   printOfficialDoc,
   renderOfficialDocHtml,
   type OfficialStudyPlan,
+  type PlanExportVariant,
 } from '@/lib/official-doc-export';
 import type {
   KnowledgeEntry,
@@ -47,11 +51,20 @@ import type {
   PlannerDemandInput,
 } from '@/lib/ai-planner';
 import { parseKnowledgeDocFile } from '@/lib/knowledge-doc-parser';
-import { extractDemandFieldsFromText } from '@/lib/demand-auto-extract';
+import {
+  extractDemandFieldsFromText,
+  type ExtractedDemandFields,
+} from '@/lib/demand-auto-extract';
 import {
   classifyWarehouseMaterial,
   type WarehouseMaterialLite,
 } from '@/lib/warehouse-material-classify';
+import {
+  AUDIENCE_PROFILES,
+  PLAN_DIRECTION_OPTIONS,
+  inferAudienceProfile,
+  matchResourcesForDemand,
+} from '@/lib/demand-resource-match';
 
 type MainTab = 'planner' | 'knowledge' | 'history';
 
@@ -63,8 +76,13 @@ type DemandFormState = {
   startTime: string;
   seasonOrDate: string;
   specialConstraints: string;
+  suggestedTitle: string;
+  audienceProfile: string;
+  planDirections: string[];
   useExternalReference: boolean;
   useWarehouseMaterials: boolean;
+  selectedInternalCaseIds: string[];
+  selectedExternalRefIds: string[];
   selectedWarehouseMaterials: string[];
 };
 
@@ -76,8 +94,13 @@ const EMPTY_DEMAND_FORM: DemandFormState = {
   startTime: '',
   seasonOrDate: '',
   specialConstraints: '',
+  suggestedTitle: '',
+  audienceProfile: '',
+  planDirections: [],
   useExternalReference: true,
   useWarehouseMaterials: true,
+  selectedInternalCaseIds: [],
+  selectedExternalRefIds: [],
   selectedWarehouseMaterials: [],
 };
 
@@ -151,6 +174,14 @@ const SCOPE_META: Record<
     colorClass: 'bg-sky-50 text-sky-800 border-sky-200',
     icon: Globe2,
   },
+  cost_pricing: {
+    label: '成本与报价知识库（定价参考）',
+    shortLabel: '成本报价知识',
+    badge: '随时喂养报价口径',
+    desc: '随时录入人工、门票、餐饮、物料单价与对外报价/毛利标准，AI 生成方案与测算成本时自动引用。',
+    colorClass: 'bg-violet-50 text-violet-800 border-violet-200',
+    icon: Coins,
+  },
 };
 
 export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: boolean }) {
@@ -164,6 +195,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     park_resource: 0,
     internal_case: 0,
     external_reference: 0,
+    cost_pricing: 0,
     total: 0,
   });
   const [canEdit, setCanEdit] = useState(false);
@@ -213,13 +245,23 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
   // AI 突发需求表单（默认保持空白待输入，支持粘贴文本自动识别填充）
   const [demand, setDemand] = useState<DemandFormState>(EMPTY_DEMAND_FORM);
-  const [manualFields, setManualFields] = useState<Record<string, boolean>>({});
+  const manualFieldsRef = useRef<Record<string, boolean>>({});
   const [autoMatchedLabels, setAutoMatchedLabels] = useState<string[]>([]);
+  const [extractingFields, setExtractingFields] = useState(false);
+  const [extractMode, setExtractMode] = useState<'heuristic' | 'ai' | null>(null);
+  const extractTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const extractAbortRef = useRef<AbortController | null>(null);
+  const extractSeqRef = useRef(0);
   const [generating, setGenerating] = useState(false);
   const [currentPlan, setCurrentPlan] = useState<OfficialStudyPlan | null>(null);
+  const [planVariant, setPlanVariant] = useState<PlanExportVariant>('client');
   const [previewMode, setPreviewMode] = useState<'structured' | 'official'>('structured');
   const [aiReady, setAiReady] = useState(false);
   const [warehouseMaterials, setWarehouseMaterials] = useState<WarehouseMaterialLite[]>([]);
+  const [showInternalPicker, setShowInternalPicker] = useState(false);
+  const [internalSearch, setInternalSearch] = useState('');
+  const [showExternalPicker, setShowExternalPicker] = useState(false);
+  const [externalSearch, setExternalSearch] = useState('');
   const [showMaterialPicker, setShowMaterialPicker] = useState(false);
   const [materialFilter, setMaterialFilter] = useState<'all' | 'craft' | 'food'>('all');
   const [materialSearch, setMaterialSearch] = useState('');
@@ -399,24 +441,50 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     return () => window.removeEventListener('message', handleClipperMessage);
   }, []);
 
-  const applyAutoExtractFromPrompt = (
-    nextPrompt: string,
-    overrideManual?: Record<string, boolean>
-  ) => {
-    const manual = overrideManual ?? manualFields;
-    if (!nextPrompt.trim()) {
-      setDemand((prev) => ({
-        ...EMPTY_DEMAND_FORM,
-        useExternalReference: prev.useExternalReference,
-        useWarehouseMaterials: prev.useWarehouseMaterials,
-        selectedWarehouseMaterials: prev.selectedWarehouseMaterials,
-      }));
-      setManualFields({});
-      setAutoMatchedLabels([]);
-      return;
-    }
+  useEffect(() => {
+    return () => {
+      if (extractTimerRef.current) clearTimeout(extractTimerRef.current);
+      extractAbortRef.current?.abort();
+    };
+  }, []);
 
-    const extracted = extractDemandFieldsFromText(nextPrompt);
+  const markManualField = (field: string) => {
+    manualFieldsRef.current = { ...manualFieldsRef.current, [field]: true };
+  };
+
+  const clearManualFields = () => {
+    manualFieldsRef.current = {};
+  };
+
+  const resourceMatch = useMemo(
+    () =>
+      matchResourcesForDemand(
+        {
+          prompt: demand.prompt,
+          audience: demand.audience,
+          specialConstraints: demand.specialConstraints,
+          suggestedTitle: demand.suggestedTitle,
+        },
+        knowledgeItems,
+        warehouseMaterials
+      ),
+    [
+      demand.prompt,
+      demand.audience,
+      demand.specialConstraints,
+      demand.suggestedTitle,
+      knowledgeItems,
+      warehouseMaterials,
+    ]
+  );
+
+  const applyExtractedFields = (
+    nextPrompt: string,
+    extracted: ExtractedDemandFields,
+    manual: Record<string, boolean>,
+    mode: 'heuristic' | 'ai',
+    updatePrompt = true
+  ) => {
     const labels: string[] = [];
     if (extracted.audience) labels.push('受众群体');
     if (extracted.peopleCount !== undefined) labels.push('参与人数');
@@ -425,37 +493,163 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
     if (extracted.seasonOrDate) labels.push('季节/日期');
     if (extracted.specialConstraints) labels.push('特殊要求');
     setAutoMatchedLabels(labels);
+    setExtractMode(labels.length > 0 ? mode : null);
 
-    setDemand((prev) => ({
-      ...prev,
-      prompt: nextPrompt,
-      audience: manual.audience ? prev.audience : (extracted.audience ?? ''),
-      peopleCount: manual.peopleCount
-        ? prev.peopleCount
-        : extracted.peopleCount !== undefined
-        ? String(extracted.peopleCount)
-        : '',
-      durationHours: manual.durationHours
-        ? prev.durationHours
-        : extracted.durationHours !== undefined
-        ? String(extracted.durationHours)
-        : '',
-      startTime: manual.startTime ? prev.startTime : (extracted.startTime ?? ''),
-      seasonOrDate: manual.seasonOrDate ? prev.seasonOrDate : (extracted.seasonOrDate ?? ''),
-      specialConstraints: manual.specialConstraints
+    setDemand((prev) => {
+      const nextAudience = manual.audience ? prev.audience : (extracted.audience ?? '');
+      const nextConstraints = manual.specialConstraints
         ? prev.specialConstraints
-        : (extracted.specialConstraints ?? ''),
-    }));
+        : (extracted.specialConstraints ?? '');
+      const nextSuggestedTitle =
+        mode === 'ai'
+          ? (extracted.suggestedTitle ?? '')
+          : extracted.suggestedTitle || (updatePrompt ? '' : prev.suggestedTitle);
+
+      const matched = matchResourcesForDemand(
+        {
+          prompt: nextPrompt,
+          audience: nextAudience,
+          specialConstraints: nextConstraints,
+          suggestedTitle: nextSuggestedTitle,
+        },
+        knowledgeItems,
+        warehouseMaterials
+      );
+
+      return {
+        ...prev,
+        ...(updatePrompt ? { prompt: nextPrompt } : {}),
+        audience: nextAudience,
+        audienceProfile: manual.audienceProfile
+          ? prev.audienceProfile
+          : inferAudienceProfile(nextAudience, nextPrompt) || prev.audienceProfile,
+        peopleCount: manual.peopleCount
+          ? prev.peopleCount
+          : extracted.peopleCount !== undefined
+          ? String(extracted.peopleCount)
+          : '',
+        durationHours: manual.durationHours
+          ? prev.durationHours
+          : extracted.durationHours !== undefined
+          ? String(extracted.durationHours)
+          : '',
+        startTime: manual.startTime ? prev.startTime : (extracted.startTime ?? ''),
+        seasonOrDate: manual.seasonOrDate ? prev.seasonOrDate : (extracted.seasonOrDate ?? ''),
+        specialConstraints: nextConstraints,
+        suggestedTitle: nextSuggestedTitle,
+        selectedInternalCaseIds: manual.internalCases
+          ? prev.selectedInternalCaseIds
+          : matched.recommendedInternalIds,
+        selectedExternalRefIds: manual.externalRefs
+          ? prev.selectedExternalRefIds
+          : matched.recommendedExternalIds,
+        selectedWarehouseMaterials: manual.warehouseMaterials
+          ? prev.selectedWarehouseMaterials
+          : matched.recommendedMaterialNames,
+      };
+    });
+  };
+
+  const applyAutoExtractFromPrompt = (
+    nextPrompt: string,
+    overrideManual?: Record<string, boolean>
+  ) => {
+    const manual = overrideManual ?? manualFieldsRef.current;
+    if (!nextPrompt.trim()) {
+      if (extractTimerRef.current) clearTimeout(extractTimerRef.current);
+      extractAbortRef.current?.abort();
+      extractSeqRef.current += 1;
+      setDemand((prev) => ({
+        ...EMPTY_DEMAND_FORM,
+        useExternalReference: prev.useExternalReference,
+        useWarehouseMaterials: prev.useWarehouseMaterials,
+        selectedWarehouseMaterials: prev.selectedWarehouseMaterials,
+      }));
+      clearManualFields();
+      setAutoMatchedLabels([]);
+      setExtractMode(null);
+      setExtractingFields(false);
+      return;
+    }
+
+    const extracted = extractDemandFieldsFromText(nextPrompt);
+    applyExtractedFields(nextPrompt, extracted, manual, 'heuristic', true);
+  };
+
+  const triggerAiExtract = (promptText: string, immediate = false) => {
+    if (extractTimerRef.current) {
+      clearTimeout(extractTimerRef.current);
+      extractTimerRef.current = null;
+    }
+    extractAbortRef.current?.abort();
+
+    const trimmed = promptText.trim();
+    if (!aiReady || trimmed.length < 8) {
+      setExtractingFields(false);
+      return;
+    }
+
+    const runExtract = async () => {
+      const seq = ++extractSeqRef.current;
+      const controller = new AbortController();
+      extractAbortRef.current = controller;
+      setExtractingFields(true);
+      try {
+        const res = await fetch('/api/ai-planner', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'extract_demand', prompt: promptText }),
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          fields?: ExtractedDemandFields;
+          mode?: 'heuristic' | 'ai';
+        };
+        if (seq !== extractSeqRef.current || !data.ok || !data.fields) return;
+        applyExtractedFields(
+          promptText,
+          data.fields,
+          manualFieldsRef.current,
+          data.mode || 'ai',
+          false
+        );
+      } catch {
+        // 忽略取消或网络超时，保留本地实时识别结果
+      } finally {
+        if (seq === extractSeqRef.current) {
+          setExtractingFields(false);
+        }
+      }
+    };
+
+    if (immediate) {
+      void runExtract();
+    } else {
+      extractTimerRef.current = setTimeout(() => {
+        extractTimerRef.current = null;
+        void runExtract();
+      }, 600);
+    }
   };
 
   const handleResetDemand = () => {
+    if (extractTimerRef.current) {
+      clearTimeout(extractTimerRef.current);
+      extractTimerRef.current = null;
+    }
+    extractAbortRef.current?.abort();
+    extractSeqRef.current += 1;
     setDemand((prev) => ({
       ...EMPTY_DEMAND_FORM,
       useExternalReference: prev.useExternalReference,
       useWarehouseMaterials: prev.useWarehouseMaterials,
     }));
-    setManualFields({});
+    clearManualFields();
     setAutoMatchedLabels([]);
+    setExtractMode(null);
+    setExtractingFields(false);
   };
 
   const handleGeneratePlan = async (e: React.FormEvent) => {
@@ -471,8 +665,13 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         startTime: demand.startTime.trim(),
         seasonOrDate: demand.seasonOrDate.trim(),
         specialConstraints: demand.specialConstraints.trim(),
+        suggestedTitle: demand.suggestedTitle.trim() || undefined,
+        audienceProfile: demand.audienceProfile || undefined,
+        planDirections: demand.planDirections,
         useExternalReference: demand.useExternalReference,
         useWarehouseMaterials: demand.useWarehouseMaterials,
+        selectedInternalCaseIds: demand.selectedInternalCaseIds,
+        selectedExternalRefIds: demand.selectedExternalRefIds,
         selectedWarehouseMaterials: demand.selectedWarehouseMaterials,
       };
       const res = await fetch('/api/ai-planner', {
@@ -576,6 +775,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
             ? '园区实景场地'
             : activeScope === 'external_reference'
             ? '外部导入案例'
+            : activeScope === 'cost_pricing'
+            ? '成本与报价标准'
             : '内部历史方案',
         tags: '',
         capacity: '',
@@ -1110,7 +1311,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
           </div>
           <div className="text-xs bg-[#fbfaf9] border border-[#e5d5c3] rounded-xl px-4 py-3 space-y-1 flex-shrink-0">
             <div className="font-bold text-[#121212]">
-              知识储备：园区设施 {counts.park_resource} · 内部案例 {counts.internal_case} · 外部参考 {counts.external_reference}
+              知识储备：园区设施 {counts.park_resource} · 内部案例 {counts.internal_case} · 外部参考 {counts.external_reference} · 成本报价 {counts.cost_pricing}
             </div>
             <div className="text-[#7e7e7d]">
               AI 引擎：{aiReady ? '已连接大模型 + 知识检索增强' : '智能知识检索合成引擎'}
@@ -1211,13 +1412,16 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   {demand.prompt.trim() && (
                     <button
                       type="button"
+                      disabled={extractingFields}
                       onClick={() => {
-                        setManualFields({});
+                        clearManualFields();
                         applyAutoExtractFromPrompt(demand.prompt, {});
+                        triggerAiExtract(demand.prompt, true);
                       }}
-                      className="text-[11px] font-bold text-[#27563c] hover:text-[#183325] transition-colors"
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-[#27563c] hover:text-[#183325] disabled:opacity-60 transition-colors"
                     >
-                      重新识别字段
+                      {extractingFields && <RefreshCw className="w-3 h-3 animate-spin" />}
+                      <span>{extractingFields ? '识别中…' : '重新识别字段'}</span>
                     </button>
                   )}
                 </div>
@@ -1225,23 +1429,40 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   rows={4}
                   required
                   value={demand.prompt}
-                  onPaste={() => {
-                    if (!demand.prompt.trim()) {
-                      setManualFields({});
+                  onPaste={(e) => {
+                    const el = e.currentTarget;
+                    const isReplacingAll =
+                      !el.value.trim() ||
+                      (el.selectionStart === 0 && el.selectionEnd === el.value.length);
+                    if (isReplacingAll) {
+                      clearManualFields();
                     }
                   }}
                   onChange={(e) => {
                     const nextVal = e.target.value;
-                    setDemand((prev) => ({ ...prev, prompt: nextVal }));
-                    applyAutoExtractFromPrompt(nextVal);
+                    applyAutoExtractFromPrompt(nextVal, manualFieldsRef.current);
+                    triggerAiExtract(nextVal, false);
                   }}
                   placeholder="请粘贴或输入研学需求内容，下方受众、人数、时长、日期、特殊要求将自动识别填充…"
                   className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:outline-none focus:border-[#183325]"
                 />
-                {autoMatchedLabels.length > 0 && (
-                  <div className="mt-1.5 text-[11px] text-emerald-800 bg-emerald-50/80 border border-emerald-200/80 rounded-lg px-2.5 py-1 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                    <span>已自动识别：{autoMatchedLabels.join('、')}</span>
+                {(autoMatchedLabels.length > 0 || extractingFields) && (
+                  <div className="mt-1.5 text-[11px] text-emerald-800 bg-emerald-50/80 border border-emerald-200/80 rounded-lg px-2.5 py-1 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {extractingFields ? (
+                        <RefreshCw className="w-3.5 h-3.5 text-emerald-700 shrink-0 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {extractingFields && autoMatchedLabels.length === 0
+                          ? 'AI 深度识别中…'
+                          : `${extractMode === 'ai' ? '已 AI 智能识别' : '已自动识别'}：${autoMatchedLabels.join('、')}`}
+                      </span>
+                    </div>
+                    {extractingFields && autoMatchedLabels.length > 0 && (
+                      <span className="text-[10px] text-emerald-700 shrink-0">AI 深度识别中…</span>
+                    )}
                   </div>
                 )}
               </div>
@@ -1253,7 +1474,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     type="text"
                     value={demand.audience}
                     onChange={(e) => {
-                      setManualFields((prev) => ({ ...prev, audience: true }));
+                      markManualField('audience');
                       setDemand((prev) => ({ ...prev, audience: e.target.value }));
                     }}
                     placeholder="自动识别或手动填写"
@@ -1268,7 +1489,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     max={2000}
                     value={demand.peopleCount}
                     onChange={(e) => {
-                      setManualFields((prev) => ({ ...prev, peopleCount: true }));
+                      markManualField('peopleCount');
                       setDemand((prev) => ({ ...prev, peopleCount: e.target.value }));
                     }}
                     placeholder="自动识别"
@@ -1286,7 +1507,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         key={h}
                         type="button"
                         onClick={() => {
-                          setManualFields((prev) => ({ ...prev, durationHours: true }));
+                          markManualField('durationHours');
                           setDemand((prev) => ({ ...prev, durationHours: String(h) }));
                         }}
                         className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
@@ -1308,7 +1529,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     max={72}
                     value={demand.durationHours}
                     onChange={(e) => {
-                      setManualFields((prev) => ({ ...prev, durationHours: true }));
+                      markManualField('durationHours');
                       setDemand((prev) => ({ ...prev, durationHours: e.target.value }));
                     }}
                     placeholder="时长（小时）"
@@ -1318,7 +1539,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     type="text"
                     value={demand.startTime}
                     onChange={(e) => {
-                      setManualFields((prev) => ({ ...prev, startTime: true }));
+                      markManualField('startTime');
                       setDemand((prev) => ({ ...prev, startTime: e.target.value }));
                     }}
                     placeholder="开始时间（09:00）"
@@ -1333,7 +1554,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   type="text"
                   value={demand.seasonOrDate}
                   onChange={(e) => {
-                    setManualFields((prev) => ({ ...prev, seasonOrDate: true }));
+                    markManualField('seasonOrDate');
                     setDemand((prev) => ({ ...prev, seasonOrDate: e.target.value }));
                   }}
                   placeholder="自动识别或手动填写"
@@ -1343,32 +1564,413 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
               <div>
                 <label className="block font-bold text-stone-700 mb-1">特殊限制或落地要求</label>
-                <input
-                  type="text"
+                <textarea
+                  rows={3}
                   value={demand.specialConstraints}
                   onChange={(e) => {
-                    setManualFields((prev) => ({ ...prev, specialConstraints: true }));
+                    markManualField('specialConstraints');
                     setDemand((prev) => ({ ...prev, specialConstraints: e.target.value }));
                   }}
                   placeholder="自动识别或手动填写"
-                  className="w-full px-3 py-2 rounded-xl border border-stone-200"
+                  className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:outline-none focus:border-[#183325]"
                 />
               </div>
 
-              <label className="flex items-start gap-2 p-3 rounded-xl bg-sky-50/60 border border-sky-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={demand.useExternalReference}
-                  onChange={(e) =>
-                    setDemand({ ...demand, useExternalReference: e.target.checked })
-                  }
-                  className="mt-0.5 accent-[#183325]"
-                />
-                <span className="text-[11px] text-sky-950 leading-relaxed">
-                  <strong>融合外部借鉴库创意</strong>（将外部方法论自动改造成本园现有场地可落地环节）
-                </span>
-              </label>
+              {/* 群体适配与方案制定方向（自由勾选） */}
+              <div className="p-3 rounded-xl bg-stone-50/90 border border-stone-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold text-stone-800 inline-flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5 text-[#183325]" />
+                    <span>群体适配与方案方向</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMainTab('knowledge');
+                      setActiveScope('cost_pricing');
+                    }}
+                    className="text-[10px] font-bold text-violet-700 hover:text-violet-900 inline-flex items-center gap-1"
+                    title="随时录入单价、人工、餐标、毛利等成本报价规则供 AI 引用"
+                  >
+                    <Coins className="w-3 h-3" />
+                    <span>喂养成本知识 ({counts.cost_pricing}) →</span>
+                  </button>
+                </div>
 
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-stone-500">受众群体侧重（单选，已自动匹配可微调）</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {AUDIENCE_PROFILES.map((prof) => {
+                      const active = demand.audienceProfile === prof.id;
+                      return (
+                        <button
+                          key={prof.id}
+                          type="button"
+                          onClick={() => {
+                            markManualField('audienceProfile');
+                            setDemand((prev) => ({
+                              ...prev,
+                              audienceProfile: active ? '' : prof.id,
+                            }));
+                          }}
+                          title={prof.guidance}
+                          className={`px-2 py-1 rounded-lg border text-[10px] font-bold transition-colors ${
+                            active
+                              ? 'bg-[#183325] text-white border-[#183325]'
+                              : 'bg-white text-stone-700 border-stone-200 hover:border-stone-400'
+                          }`}
+                        >
+                          {prof.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {demand.audienceProfile && (
+                    <div className="text-[10px] text-emerald-800 bg-emerald-50/70 border border-emerald-200/70 rounded-lg px-2 py-1">
+                      策略：{AUDIENCE_PROFILES.find((p) => p.id === demand.audienceProfile)?.guidance}
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-stone-500">活动形式与制定方向（可多选）</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {PLAN_DIRECTION_OPTIONS.map((dir) => {
+                      const active = demand.planDirections.includes(dir);
+                      return (
+                        <button
+                          key={dir}
+                          type="button"
+                          onClick={() =>
+                            setDemand((prev) => ({
+                              ...prev,
+                              planDirections: active
+                                ? prev.planDirections.filter((d) => d !== dir)
+                                : [...prev.planDirections, dir],
+                            }))
+                          }
+                          className={`px-2 py-1 rounded-lg border text-[10px] font-semibold transition-colors ${
+                            active
+                              ? 'bg-[#27563c] text-white border-[#27563c]'
+                              : 'bg-white text-stone-600 border-stone-200 hover:bg-stone-100'
+                          }`}
+                        >
+                          {active ? '✓ ' : ''}
+                          {dir}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* 1. 内部案例经验：自动匹配相近活动 + 可扩展勾选其他方案 */}
+              {resourceMatch.internalCases.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50/60 border border-amber-200 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-amber-950">
+                    <div className="flex items-center gap-1.5 font-bold">
+                      <FolderCheck className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                      <span>参考内部案例经验</span>
+                    </div>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white text-amber-800 border border-amber-200 font-bold">
+                      已选 {demand.selectedInternalCaseIds.length} / {resourceMatch.internalCases.length}
+                    </span>
+                  </div>
+
+                  {demand.selectedInternalCaseIds.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {demand.selectedInternalCaseIds.map((id) => {
+                        const found = resourceMatch.internalCases.find((c) => c.id === id);
+                        if (!found) return null;
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => {
+                              markManualField('internalCases');
+                              setDemand((prev) => ({
+                                ...prev,
+                                selectedInternalCaseIds: prev.selectedInternalCaseIds.filter(
+                                  (x) => x !== id
+                                ),
+                              }));
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-800 text-white text-[10px] font-semibold max-w-full"
+                            title="点击取消勾选"
+                          >
+                            <span className="truncate max-w-[180px]">{found.title}</span>
+                            <span>×</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-[10px] text-amber-900/75">
+                      {demand.prompt.trim()
+                        ? '暂未自动匹配到强相近内部案例，可展开手动勾选其他内部方案'
+                        : '输入需求后将自动匹配相近内部案例，也可手动勾选'}
+                    </p>
+                  )}
+
+                  <div className="pt-1.5 border-t border-amber-200/70 flex items-center justify-between gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setShowInternalPicker((prev) => !prev)}
+                      className="inline-flex items-center gap-1 font-bold text-amber-900 hover:text-amber-950"
+                    >
+                      {showInternalPicker ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {showInternalPicker ? '收起内部方案列表' : '勾选 / 切换其他内部方案'}
+                      </span>
+                    </button>
+                    {demand.selectedInternalCaseIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          markManualField('internalCases');
+                          setDemand((prev) => ({ ...prev, selectedInternalCaseIds: [] }));
+                        }}
+                        className="text-[10px] text-stone-500 hover:text-stone-800"
+                      >
+                        清除已选
+                      </button>
+                    )}
+                  </div>
+
+                  {showInternalPicker && (
+                    <div className="bg-white rounded-xl border border-amber-200 p-2 space-y-2">
+                      <input
+                        type="text"
+                        value={internalSearch}
+                        onChange={(e) => setInternalSearch(e.target.value)}
+                        placeholder="搜索内部案例名称或标签..."
+                        className="w-full px-2 py-1 rounded-md border border-stone-200 text-[11px]"
+                      />
+                      <div className="max-h-36 overflow-y-auto space-y-1">
+                        {resourceMatch.internalCases
+                          .filter((c) => {
+                            if (!internalSearch.trim()) return true;
+                            const q = internalSearch.trim().toLowerCase();
+                            return (
+                              c.title.toLowerCase().includes(q) ||
+                              c.tags.toLowerCase().includes(q) ||
+                              c.category.toLowerCase().includes(q)
+                            );
+                          })
+                          .map((c) => {
+                            const picked = demand.selectedInternalCaseIds.includes(c.id);
+                            return (
+                              <label
+                                key={c.id}
+                                className={`flex items-start gap-2 p-1.5 rounded-lg border cursor-pointer text-[11px] transition-colors ${
+                                  picked
+                                    ? 'bg-amber-50 border-amber-300 text-amber-950'
+                                    : 'bg-stone-50/70 border-stone-200/80 text-stone-700 hover:bg-amber-50/40'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={picked}
+                                  onChange={() => {
+                                    markManualField('internalCases');
+                                    setDemand((prev) => ({
+                                      ...prev,
+                                      selectedInternalCaseIds: picked
+                                        ? prev.selectedInternalCaseIds.filter((x) => x !== c.id)
+                                        : [...prev.selectedInternalCaseIds, c.id].slice(0, 12),
+                                    }));
+                                  }}
+                                  className="mt-0.5 accent-amber-800"
+                                />
+                                <div className="flex-1 min-w-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-semibold truncate">{c.title}</span>
+                                    {c.recommended && (
+                                      <span className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 text-[9px] font-bold">
+                                        相近推荐
+                                      </span>
+                                    )}
+                                  </div>
+                                  {c.matchedKeywords.length > 0 && (
+                                    <div className="text-[10px] text-amber-800/80 mt-0.5">
+                                      匹配：{c.matchedKeywords.join('、')}
+                                    </div>
+                                  )}
+                                </div>
+                              </label>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 2. 外部借鉴库创意：自动匹配相近灵感 + 可扩展勾选其他方案 */}
+              <div className="p-3 rounded-xl bg-sky-50/60 border border-sky-200 space-y-2">
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={demand.useExternalReference}
+                    onChange={(e) =>
+                      setDemand({ ...demand, useExternalReference: e.target.checked })
+                    }
+                    className="mt-0.5 accent-[#183325]"
+                  />
+                  <div className="text-[11px] text-sky-950 leading-relaxed flex-1">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <strong>融合外部借鉴库创意</strong>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white text-sky-800 border border-sky-200 font-bold">
+                        已选 {demand.selectedExternalRefIds.length} / {resourceMatch.externalReferences.length}
+                      </span>
+                    </div>
+                    <span className="text-sky-900/80">
+                      自动匹配相近外部灵感，并改造成本园现有场地可落地环节
+                    </span>
+                  </div>
+                </label>
+
+                {demand.useExternalReference && resourceMatch.externalReferences.length > 0 && (
+                  <div className="pt-1.5 border-t border-sky-200/70 space-y-2">
+                    {demand.selectedExternalRefIds.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {demand.selectedExternalRefIds.map((id) => {
+                          const found = resourceMatch.externalReferences.find((e) => e.id === id);
+                          if (!found) return null;
+                          return (
+                            <button
+                              key={id}
+                              type="button"
+                              onClick={() => {
+                                markManualField('externalRefs');
+                                setDemand((prev) => ({
+                                  ...prev,
+                                  selectedExternalRefIds: prev.selectedExternalRefIds.filter(
+                                    (x) => x !== id
+                                  ),
+                                }));
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-800 text-white text-[10px] font-semibold max-w-full"
+                              title="点击取消勾选"
+                            >
+                              <span className="truncate max-w-[180px]">{found.title}</span>
+                              <span>×</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-[10px] text-sky-900/75">
+                        {demand.prompt.trim()
+                          ? '当前外部库暂无高度相近灵感（已避免强行套用无关方案），可展开手动勾选'
+                          : '输入需求后将自动筛选相近外部创意，也可手动勾选'}
+                      </p>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setShowExternalPicker((prev) => !prev)}
+                        className="inline-flex items-center gap-1 font-bold text-sky-900 hover:text-sky-950"
+                      >
+                        {showExternalPicker ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {showExternalPicker ? '收起外部灵感列表' : '勾选 / 切换其他外部方案'}
+                        </span>
+                      </button>
+                      {demand.selectedExternalRefIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            markManualField('externalRefs');
+                            setDemand((prev) => ({ ...prev, selectedExternalRefIds: [] }));
+                          }}
+                          className="text-[10px] text-stone-500 hover:text-stone-800"
+                        >
+                          清除已选
+                        </button>
+                      )}
+                    </div>
+
+                    {showExternalPicker && (
+                      <div className="bg-white rounded-xl border border-sky-200 p-2 space-y-2">
+                        <input
+                          type="text"
+                          value={externalSearch}
+                          onChange={(e) => setExternalSearch(e.target.value)}
+                          placeholder="搜索外部参考标题或标签..."
+                          className="w-full px-2 py-1 rounded-md border border-stone-200 text-[11px]"
+                        />
+                        <div className="max-h-36 overflow-y-auto space-y-1">
+                          {resourceMatch.externalReferences
+                            .filter((item) => {
+                              if (!externalSearch.trim()) return true;
+                              const q = externalSearch.trim().toLowerCase();
+                              return (
+                                item.title.toLowerCase().includes(q) ||
+                                item.tags.toLowerCase().includes(q) ||
+                                item.category.toLowerCase().includes(q)
+                              );
+                            })
+                            .map((item) => {
+                              const picked = demand.selectedExternalRefIds.includes(item.id);
+                              return (
+                                <label
+                                  key={item.id}
+                                  className={`flex items-start gap-2 p-1.5 rounded-lg border cursor-pointer text-[11px] transition-colors ${
+                                    picked
+                                      ? 'bg-sky-50 border-sky-300 text-sky-950'
+                                      : 'bg-stone-50/70 border-stone-200/80 text-stone-700 hover:bg-sky-50/40'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={picked}
+                                    onChange={() => {
+                                      markManualField('externalRefs');
+                                      setDemand((prev) => ({
+                                        ...prev,
+                                        selectedExternalRefIds: picked
+                                          ? prev.selectedExternalRefIds.filter((x) => x !== item.id)
+                                          : [...prev.selectedExternalRefIds, item.id].slice(0, 10),
+                                      }));
+                                    }}
+                                    className="mt-0.5 accent-sky-800"
+                                  />
+                                  <div className="flex-1 min-w-0">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="font-semibold truncate">{item.title}</span>
+                                      {item.recommended && (
+                                        <span className="px-1.5 py-0.2 rounded bg-sky-100 text-sky-800 text-[9px] font-bold">
+                                          相近推荐
+                                        </span>
+                                      )}
+                                    </div>
+                                    {item.matchedKeywords.length > 0 && (
+                                      <div className="text-[10px] text-sky-800/80 mt-0.5">
+                                        匹配：{item.matchedKeywords.join('、')}
+                                      </div>
+                                    )}
+                                  </div>
+                                </label>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 3. 仓库现有材料：自动匹配在库道具 + 可扩展挑选其他材料 */}
               <div className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-2.5">
                 <label className="flex items-start gap-2 cursor-pointer">
                   <input
@@ -1383,11 +1985,11 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     <div className="flex flex-wrap items-center justify-between gap-1">
                       <strong>优先引用仓库现有材料</strong>
                       <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white text-emerald-800 border border-emerald-200 font-bold">
-                        现存 {warehouseMaterials.length} 种
+                        已选 {demand.selectedWarehouseMaterials.length} / 现存 {warehouseMaterials.length} 种
                       </span>
                     </div>
                     <span className="text-emerald-900/80">
-                      手工 / 食育研学活动自动调用仓库现有道具、耗材与厨具，减少额外采购
+                      按识别需求自动勾选在库道具、耗材与厨具，也可展开补充勾选其他物料
                     </span>
                   </div>
                 </label>
@@ -1403,20 +2005,21 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         <PackageCheck className="w-3.5 h-3.5" />
                         <span>
                           {showMaterialPicker
-                            ? '收起必用材料挑选'
-                            : `指定必用材料（可选${
+                            ? '收起仓库材料挑选'
+                            : `勾选 / 补充其他仓库材料${
                                 demand.selectedWarehouseMaterials.length > 0
-                                  ? ` · 已选 ${demand.selectedWarehouseMaterials.length} 项`
+                                  ? `（已选 ${demand.selectedWarehouseMaterials.length} 项）`
                                   : ''
-                              }）`}
+                              }`}
                         </span>
                       </button>
                       {demand.selectedWarehouseMaterials.length > 0 && (
                         <button
                           type="button"
-                          onClick={() =>
-                            setDemand({ ...demand, selectedWarehouseMaterials: [] })
-                          }
+                          onClick={() => {
+                            markManualField('warehouseMaterials');
+                            setDemand({ ...demand, selectedWarehouseMaterials: [] });
+                          }}
                           className="text-[10px] text-stone-500 hover:text-stone-800"
                         >
                           清除已选
@@ -1430,13 +2033,14 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                           <button
                             key={name}
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              markManualField('warehouseMaterials');
                               setDemand({
                                 ...demand,
                                 selectedWarehouseMaterials:
                                   demand.selectedWarehouseMaterials.filter((x) => x !== name),
-                              })
-                            }
+                              });
+                            }}
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#183325] text-white text-[10px] font-semibold"
                             title="点击取消引用"
                           >
@@ -1478,7 +2082,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         </div>
 
                         <div className="max-h-36 overflow-y-auto flex flex-wrap gap-1.5 pt-0.5">
-                          {warehouseMaterials
+                          {resourceMatch.warehouseMaterials
                             .filter((m) => {
                               if (
                                 materialFilter !== 'all' &&
@@ -1503,7 +2107,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                                 <button
                                   key={`${m.name}-${m.zone}-${idx}`}
                                   type="button"
-                                  onClick={() =>
+                                  onClick={() => {
+                                    markManualField('warehouseMaterials');
                                     setDemand({
                                       ...demand,
                                       selectedWarehouseMaterials: picked
@@ -1514,15 +2119,18 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                                             ...demand.selectedWarehouseMaterials,
                                             m.name,
                                           ].slice(0, 20),
-                                    })
-                                  }
+                                    });
+                                  }}
                                   className={`px-2 py-1 rounded-lg border text-[10px] font-semibold transition-colors ${
                                     picked
                                       ? 'bg-[#27563c] text-white border-[#27563c]'
+                                      : m.recommended
+                                      ? 'bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100'
                                       : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-emerald-50'
                                   }`}
-                                  title={`${m.zone} · 现存 ${m.quantity}${m.unit}`}
+                                  title={`${m.zone} · 现存 ${m.quantity}${m.unit}${m.recommended ? ' · 相近推荐' : ''}`}
                                 >
+                                  {m.recommended && !picked ? '★ ' : ''}
                                   {m.name}（{m.quantity}
                                   {m.unit}）
                                 </button>
@@ -1609,6 +2217,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     <span className="px-2.5 py-1 rounded-full bg-sky-50 text-sky-800 border border-sky-200 font-semibold">
                       外部借鉴库 {counts.external_reference} 条
                     </span>
+                    <span className="px-2.5 py-1 rounded-full bg-violet-50 text-violet-800 border border-violet-200 font-semibold">
+                      成本报价知识 {counts.cost_pricing} 条
+                    </span>
                     <span className="px-2.5 py-1 rounded-full bg-emerald-50/70 text-emerald-800 border border-emerald-200 font-semibold">
                       仓库在库材料 {warehouseMaterials.length} 种
                     </span>
@@ -1629,58 +2240,105 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
               </div>
             ) : (
               <div className="space-y-4">
-                {/* 顶部操作与视图切换栏 */}
-                <div className="bg-white rounded-2xl border border-stone-200 p-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="inline-flex rounded-xl border border-stone-200 p-1 bg-stone-50 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setPreviewMode('structured')}
-                      className={`px-3 py-1.5 rounded-lg font-bold transition-colors ${
-                        previewMode === 'structured'
-                          ? 'bg-white text-stone-900 shadow-2xs'
-                          : 'text-stone-500'
-                      }`}
-                    >
-                      落地线路总览
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPreviewMode('official')}
-                      className={`px-3 py-1.5 rounded-lg font-bold transition-colors ${
-                        previewMode === 'official'
-                          ? 'bg-white text-[#183325] shadow-2xs'
-                          : 'text-stone-500'
-                      }`}
-                    >
-                      国标公文 A4 排版预览
-                    </button>
+                {/* 顶部操作与双版本切换栏 */}
+                <div className="bg-white rounded-2xl border border-stone-200 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    {/* 版本切换：客户版 vs 工作人员执行版 */}
+                    <div className="inline-flex rounded-xl border border-stone-200 p-1 bg-stone-50 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setPlanVariant('client')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-bold transition-colors ${
+                          planVariant === 'client'
+                            ? 'bg-[#183325] text-white shadow-2xs'
+                            : 'text-stone-600 hover:text-stone-900'
+                        }`}
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                        <span>客户版方案（给客户看）</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPlanVariant('staff')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-bold transition-colors ${
+                          planVariant === 'staff'
+                            ? 'bg-amber-700 text-white shadow-2xs'
+                            : 'text-stone-600 hover:text-stone-900'
+                        }`}
+                      >
+                        <ClipboardList className="w-3.5 h-3.5" />
+                        <span>工作人员执行版（含物资+成本）</span>
+                      </button>
+                    </div>
+
+                    {/* 视图切换：卡片总览 vs A4 公文预览 */}
+                    <div className="inline-flex rounded-xl border border-stone-200 p-1 bg-stone-50 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewMode('structured')}
+                        className={`px-3 py-1.5 rounded-lg font-bold transition-colors ${
+                          previewMode === 'structured'
+                            ? 'bg-white text-stone-900 shadow-2xs'
+                            : 'text-stone-500'
+                        }`}
+                      >
+                        卡片总览
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewMode('official')}
+                        className={`px-3 py-1.5 rounded-lg font-bold transition-colors ${
+                          previewMode === 'official'
+                            ? 'bg-white text-[#183325] shadow-2xs'
+                            : 'text-stone-500'
+                        }`}
+                      >
+                        A4 公文排版预览
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleSavePlanToKnowledge()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold"
-                    >
-                      <BookmarkPlus className="w-3.5 h-3.5" />
-                      沉淀到内部案例库
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => printOfficialDoc(currentPlan)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-stone-200 bg-white hover:bg-stone-50 text-stone-700 text-xs font-bold"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      A4 公文打印 / PDF
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => downloadOfficialWordDoc(currentPlan)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#183325] hover:bg-[#234935] text-white text-xs font-bold"
-                    >
-                      <FileDown className="w-3.5 h-3.5" />
-                      导出公文 Word (.doc)
-                    </button>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-stone-100">
+                    <span className="text-[11px] text-stone-500">
+                      {planVariant === 'client'
+                        ? '当前预览「客户版」：仅展示线路亮点、时间轴、备选方案与对外参考报价（已隐藏内部采购与成本）。'
+                        : '当前预览「工作人员执行版」：包含执行分工、现场物资配置清单、预估成本明细与毛利测算。'}
+                    </span>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleSavePlanToKnowledge()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold"
+                      >
+                        <BookmarkPlus className="w-3.5 h-3.5" />
+                        沉淀案例
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => printOfficialDoc(currentPlan, planVariant)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-stone-200 bg-white hover:bg-stone-50 text-stone-700 text-xs font-bold"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        打印 / PDF
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => downloadOfficialWordDoc(currentPlan, 'client')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#183325] hover:bg-[#234935] text-white text-xs font-bold"
+                      >
+                        <FileDown className="w-3.5 h-3.5" />
+                        导出客户版 Word
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => downloadOfficialWordDoc(currentPlan, 'staff')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold"
+                      >
+                        <FileDown className="w-3.5 h-3.5" />
+                        导出执行版 Word
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -1688,7 +2346,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   <div className="bg-stone-200/70 rounded-2xl p-4 sm:p-6 overflow-x-auto">
                     <div className="text-[11px] text-stone-600 mb-3 flex flex-wrap items-center justify-between gap-2">
                       <span>
-                        公文规范：A4 (210×297mm) · 页边距 上3.7cm/下3.5cm/左2.8cm/右2.6cm · 二号小标宋体标题 · 三号仿宋GB2312正文（28磅行距/首行缩进2字符）· 数字字母 Times New Roman
+                        当前公文版本：{planVariant === 'client' ? '客户版方案' : '工作人员内部执行与成本手册'} · A4 国标排版（上3.7cm/下3.5cm/左2.8cm/右2.6cm）
                       </span>
                     </div>
                     <div
@@ -1699,18 +2357,121 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                         padding: '3.7cm 2.6cm 3.5cm 2.8cm',
                       }}
                       dangerouslySetInnerHTML={{
-                        __html: renderOfficialDocHtml(currentPlan, false),
+                        __html: renderOfficialDocHtml(currentPlan, false, planVariant),
                       }}
                     />
                   </div>
+                ) : planVariant === 'client' ? (
+                  /* ==================== 客户版卡片视图 ==================== */
+                  <div className="space-y-4">
+                    <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-4">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div>
+                          <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-bold mb-1.5">
+                            客户展示版 · {currentPlan.generationMode === 'openai' ? 'AI 定制策划' : '智能知识库策划'}
+                          </span>
+                          <h3 className="text-lg font-extrabold text-stone-900">
+                            {currentPlan.docTitle}
+                          </h3>
+                          <p className="text-xs text-stone-500 mt-1">{currentPlan.subtitle}</p>
+                        </div>
+                      </div>
+
+                      {/* 对外参考报价卡（仅对外报价，不露内部成本） */}
+                      {currentPlan.pricingEstimate && currentPlan.pricingEstimate.suggestedPricePerPerson > 0 && (
+                        <div className="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div className="space-y-1">
+                            <div className="text-xs font-bold text-emerald-900 flex items-center gap-1.5">
+                              <Coins className="w-4 h-4 text-emerald-700" />
+                              <span>对外参考报价</span>
+                            </div>
+                            <p className="text-xs text-emerald-900/85">
+                              费用包含：{currentPlan.pricingEstimate.clientPriceIncludes}
+                            </p>
+                          </div>
+                          <div className="flex items-baseline gap-4 shrink-0 bg-white px-3.5 py-2 rounded-xl border border-emerald-200">
+                            <div>
+                              <div className="text-[10px] text-stone-500">人均参考价</div>
+                              <div className="text-lg font-black text-[#183325] tabular-nums">
+                                ¥{currentPlan.pricingEstimate.suggestedPricePerPerson}
+                                <span className="text-xs font-semibold text-stone-500">/人</span>
+                              </div>
+                            </div>
+                            <div className="border-l border-stone-200 pl-3">
+                              <div className="text-[10px] text-stone-500">
+                                团队参考总价（{currentPlan.meta.peopleCount}人）
+                              </div>
+                              <div className="text-base font-extrabold text-stone-900 tabular-nums">
+                                ¥{currentPlan.pricingEstimate.suggestedTotalPrice}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </section>
+
+                    {/* 活动实施时间轴与园区落地安排 */}
+                    <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-3">
+                      <div className="flex items-center gap-2 text-sm font-bold text-stone-900">
+                        <Clock className="w-4 h-4 text-[#183325]" />
+                        <span>活动实施时间轴与园区落地安排（{currentPlan.meta.totalDuration}）</span>
+                      </div>
+                      <div className="divide-y divide-stone-100">
+                        {currentPlan.schedule.map((step, idx) => (
+                          <div key={idx} className="py-3 flex flex-col sm:flex-row gap-3 text-xs">
+                            <div className="sm:w-32 flex-shrink-0">
+                              <div className="font-mono font-extrabold text-[#183325]">
+                                {step.timeRange}
+                              </div>
+                              <div className="text-[11px] text-stone-400">{step.duration}</div>
+                            </div>
+                            <div className="flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <strong className="text-sm text-stone-900">{step.activityName}</strong>
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-stone-100 text-stone-700 text-[11px] font-semibold">
+                                  <MapPin className="w-3 h-3 text-emerald-700" />
+                                  {step.location}
+                                </span>
+                              </div>
+                              <p className="text-stone-600 leading-relaxed">{step.goalAndContent}</p>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+
+                    {/* 备选方案与天气预案 */}
+                    <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-3">
+                      <div className="flex items-center gap-2 text-sm font-bold text-stone-900">
+                        <ShieldAlert className="w-4 h-4 text-sky-600" />
+                        <span>备选方案与天气/安全保障</span>
+                      </div>
+                      <ul className="space-y-2 text-xs text-stone-700">
+                        {(currentPlan.backupPlan && currentPlan.backupPlan.length > 0
+                          ? currentPlan.backupPlan
+                          : [
+                              '如遇降雨或高温天气，整体转场至园区室内工坊与稻田餐厅开展备选课程，保障活动体验不受影响。',
+                            ]
+                        ).map((b, i) => (
+                          <li
+                            key={i}
+                            className="p-2.5 rounded-xl bg-sky-50/50 border border-sky-100 leading-relaxed"
+                          >
+                            {i + 1}. {b}
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  </div>
                 ) : (
+                  /* ==================== 工作人员执行版卡片视图 ==================== */
                   <div className="space-y-4">
                     {/* 标题与园区落地核查 */}
                     <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-4">
                       <div className="flex flex-wrap items-start justify-between gap-3">
                         <div>
-                          <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-bold mb-1.5">
-                            {currentPlan.generationMode === 'openai' ? 'AI 大模型深度策划' : '知识库检索智能合成'}
+                          <span className="inline-block px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-bold mb-1.5">
+                            工作人员内部执行版 · 含物资清单与成本测算
                           </span>
                           <h3 className="text-lg font-extrabold text-stone-900">
                             {currentPlan.docTitle}
@@ -1761,11 +2522,116 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       )}
                     </section>
 
+                    {/* 预估成本与对外报价测算卡 */}
+                    {currentPlan.pricingEstimate && (
+                      <section className="bg-white rounded-2xl border border-violet-200 p-5 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-sm font-bold text-stone-900">
+                            <Coins className="w-4 h-4 text-violet-700" />
+                            <span>预估成本与对外售价测算</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMainTab('knowledge');
+                              setActiveScope('cost_pricing');
+                            }}
+                            className="text-[11px] font-bold text-violet-700 hover:text-violet-900 hover:underline"
+                          >
+                            补充 / 喂养最新成本报价知识 →
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                          <div className="p-3 rounded-xl bg-stone-50 border border-stone-200">
+                            <div className="text-[10px] text-stone-500">预估人均成本</div>
+                            <div className="text-lg font-black text-stone-900 tabular-nums mt-0.5">
+                              ¥{currentPlan.pricingEstimate.perPersonCost}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-xl bg-stone-50 border border-stone-200">
+                            <div className="text-[10px] text-stone-500">预估团队总成本</div>
+                            <div className="text-lg font-black text-stone-900 tabular-nums mt-0.5">
+                              ¥{currentPlan.pricingEstimate.totalCost}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200">
+                            <div className="text-[10px] text-emerald-800">建议对外人均售价</div>
+                            <div className="text-lg font-black text-[#183325] tabular-nums mt-0.5">
+                              ¥{currentPlan.pricingEstimate.suggestedPricePerPerson}
+                            </div>
+                          </div>
+                          <div className="p-3 rounded-xl bg-violet-50 border border-violet-200">
+                            <div className="text-[10px] text-violet-800">建议总售价 / 毛利</div>
+                            <div className="text-base font-black text-violet-950 tabular-nums mt-0.5">
+                              ¥{currentPlan.pricingEstimate.suggestedTotalPrice}
+                            </div>
+                            <div className="text-[10px] text-violet-700 mt-0.5">
+                              {currentPlan.pricingEstimate.grossMarginHint}
+                            </div>
+                          </div>
+                        </div>
+
+                        {currentPlan.pricingEstimate.costBreakdown.length > 0 && (
+                          <div className="overflow-x-auto rounded-xl border border-stone-200">
+                            <table className="w-full text-xs text-left">
+                              <thead className="bg-stone-50 text-stone-600 border-b border-stone-200">
+                                <tr>
+                                  <th className="px-3 py-2 font-bold">成本项目</th>
+                                  <th className="px-3 py-2 font-bold">单价/口径</th>
+                                  <th className="px-3 py-2 font-bold">数量</th>
+                                  <th className="px-3 py-2 font-bold text-right">小计</th>
+                                  <th className="px-3 py-2 font-bold">参考依据</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-stone-100">
+                                {currentPlan.pricingEstimate.costBreakdown.map((c, idx) => (
+                                  <tr key={idx} className="hover:bg-stone-50/70">
+                                    <td className="px-3 py-2 font-semibold text-stone-900">{c.item}</td>
+                                    <td className="px-3 py-2 text-stone-600">{c.unitPrice}</td>
+                                    <td className="px-3 py-2 text-stone-600">{c.qty}</td>
+                                    <td className="px-3 py-2 font-mono font-bold text-stone-900 text-right">
+                                      ¥{c.subtotal}
+                                    </td>
+                                    <td className="px-3 py-2 text-stone-500">{c.source}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        <p className="text-[11px] text-stone-500">
+                          {currentPlan.pricingEstimate.pricingNotes}
+                        </p>
+                      </section>
+                    )}
+
+                    {/* 工作人员执行要点与分工 */}
+                    {currentPlan.staffExecutionNotes && currentPlan.staffExecutionNotes.length > 0 && (
+                      <section className="bg-white rounded-2xl border border-amber-200 p-5 space-y-3">
+                        <div className="flex items-center gap-2 text-sm font-bold text-stone-900">
+                          <ClipboardList className="w-4 h-4 text-amber-700" />
+                          <span>工作人员现场执行与分工要点</span>
+                        </div>
+                        <ul className="space-y-2 text-xs text-stone-700">
+                          {currentPlan.staffExecutionNotes.map((n, i) => (
+                            <li
+                              key={i}
+                              className="p-2.5 rounded-xl bg-amber-50/50 border border-amber-100 leading-relaxed"
+                            >
+                              {i + 1}. {n}
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
+
                     {/* 实施时间轴 */}
                     <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-3">
                       <div className="flex items-center gap-2 text-sm font-bold text-stone-900">
                         <Clock className="w-4 h-4 text-[#183325]" />
-                        <span>可落地活动时间轴（{currentPlan.meta.totalDuration}）</span>
+                        <span>全流程执行时间轴（{currentPlan.meta.totalDuration}）</span>
                       </div>
                       <div className="divide-y divide-stone-100">
                         {currentPlan.schedule.map((step, idx) => (
@@ -1785,7 +2651,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                                 </span>
                               </div>
                               <p className="text-stone-600 leading-relaxed">{step.goalAndContent}</p>
-                              <p className="text-[11px] text-stone-400">保障：{step.supportNotes}</p>
+                              <p className="text-[11px] text-amber-800/90">执行保障：{step.supportNotes}</p>
                             </div>
                           </div>
                         ))}
@@ -1797,7 +2663,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                       <section className="bg-white rounded-2xl border border-stone-200 p-5 space-y-3">
                         <div className="flex items-center gap-2 text-sm font-bold text-stone-900">
                           <PackageCheck className="w-4 h-4 text-amber-600" />
-                          <span>现场物资清单</span>
+                          <span>现场物资与教具配置清单</span>
                         </div>
                         <div className="space-y-2 text-xs">
                           {currentPlan.materials.map((m, i) => (
@@ -1845,9 +2711,9 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
       {/* ==================== TAB 2: 内外分离知识库 ==================== */}
       {mainTab === 'knowledge' && (
         <div className="space-y-4">
-          {/* 分区选择（极简三卡） */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            {(['park_resource', 'internal_case', 'external_reference'] as KnowledgeScope[]).map(
+          {/* 分区选择（四区隔离） */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {(['park_resource', 'internal_case', 'external_reference', 'cost_pricing'] as KnowledgeScope[]).map(
               (sc) => {
                 const m = SCOPE_META[sc];
                 const Icon = m.icon;
@@ -1977,6 +2843,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                             ? '园区实景场地'
                             : activeScope === 'external_reference'
                             ? '外部借鉴案例'
+                            : activeScope === 'cost_pricing'
+                            ? '成本与报价标准'
                             : '内部经验案例',
                         tags: '',
                         capacity: '',
@@ -2952,6 +3820,7 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                     <option value="park_resource">🌿 园区实景与设施（内部落地约束）</option>
                     <option value="internal_case">📚 内部案例与经验（内部学习库）</option>
                     <option value="external_reference">🌐 外部借鉴知识库（隔离参考区）</option>
+                    <option value="cost_pricing">💰 成本与报价知识库（定价参考）</option>
                   </select>
                 </div>
                 <div>

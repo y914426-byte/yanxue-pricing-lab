@@ -11,7 +11,12 @@ import {
 export const dynamic = 'force-dynamic';
 
 function parseScope(val: unknown): KnowledgeScope | null {
-  if (val === 'park_resource' || val === 'internal_case' || val === 'external_reference') {
+  if (
+    val === 'park_resource' ||
+    val === 'internal_case' ||
+    val === 'external_reference' ||
+    val === 'cost_pricing'
+  ) {
     return val;
   }
   return null;
@@ -61,6 +66,7 @@ export async function GET(request: Request) {
       park_resource: allItems.filter((x) => x.scope === 'park_resource').length,
       internal_case: allItems.filter((x) => x.scope === 'internal_case').length,
       external_reference: allItems.filter((x) => x.scope === 'external_reference').length,
+      cost_pricing: allItems.filter((x) => x.scope === 'cost_pricing').length,
       total: allItems.length,
     };
 

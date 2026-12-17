@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
 import { extractDemandFieldsFromText } from '../lib/demand-auto-extract.ts';
+import {
+  AUDIENCE_PROFILES,
+  inferAudienceProfile,
+  matchResourcesForDemand,
+  synthesizeCleanStudyPlanTitle,
+} from '../lib/demand-resource-match.ts';
+import { renderOfficialDocHtml } from '../lib/official-doc-export.ts';
 
 // 1. 空白文本安全返回空对象
 assert.deepEqual(extractDemandFieldsFromText(''), {});
@@ -57,4 +64,169 @@ assert.equal(case4.seasonOrDate, '11月20日 全天');
 assert.ok(case4.specialConstraints?.includes('含农家餐'));
 assert.ok(case4.specialConstraints?.includes('不要太累'));
 
-console.log('Passed: demand auto-extract tests (natural text, time ranges, Chinese numbers, labeled briefs).');
+// 6. 口语化/语音转文字长需求（用户真实反馈案例）
+const case5 = extractDemandFieldsFromText(
+  '有没有适合小班的，然后做一些跟蔬菜有关的活动呢？三十二三十个小朋友。可以在稻田餐厅做一个拔萝卜的小活动，我们提前把萝卜种进去，小朋友戴上手套拔，然后我们加工弄成小胡萝卜，他们自己可以拿去喂小动物；还有一个就是我们稻田餐厅这里有个小菜地可以做一个蔬菜认识，有一块区域可以正常的做拔蔬菜的活动.或者说咱们是要做手工方面的吗，还是食育方面的，或者其他方面的他们想要做一些蔬菜采摘类的活动。'
+);
+assert.equal(case5.audience, '幼儿园小班');
+assert.equal(case5.peopleCount, 30);
+assert.ok(case5.specialConstraints?.includes('稻田餐厅'));
+assert.ok(case5.specialConstraints?.includes('拔萝卜'));
+assert.ok(case5.specialConstraints?.includes('喂小动物'));
+assert.ok(case5.specialConstraints?.includes('小菜地'));
+assert.ok(case5.specialConstraints?.includes('蔬菜采摘'));
+
+// 7. 多种口语约数、范围与幼儿园班型
+const case6 = extractDemandFieldsFromText('二三十个小朋友想参加农耕活动');
+assert.equal(case6.peopleCount, 30);
+
+const case7 = extractDemandFieldsFromText('三十多个孩子来体验插秧');
+assert.equal(case7.peopleCount, 30);
+
+const case8 = extractDemandFieldsFromText('20-30人中班小朋友想做食育活动');
+assert.equal(case8.peopleCount, 30);
+assert.equal(case8.audience, '幼儿园中班小朋友');
+
+const case9 = extractDemandFieldsFromText('大概一两百人来研学');
+assert.equal(case9.peopleCount, 200);
+
+// 8. 方案标题提炼（严禁复制聊天前缀原话）
+const titleResult = synthesizeCleanStudyPlanTitle({
+  prompt:
+    '这个我复制粘贴之后，没有把我剩下的内容直接识别出来，有没有适合小班的，可以在稻田餐厅拔萝卜、喂小动物、小菜地蔬菜认识和蔬菜采摘',
+  audience: '幼儿园小班',
+  specialConstraints:
+    '蔬菜主题活动：稻田餐厅拔萝卜，小朋友戴手套拔，加工成小胡萝卜喂小动物；小菜地蔬菜认识；蔬菜采摘类活动',
+});
+assert.ok(!titleResult.docTitle.includes('复制粘贴'));
+assert.ok(titleResult.docTitle.includes('小小菜农'));
+assert.ok(titleResult.docTitle.includes('拔萝卜'));
+assert.ok(!titleResult.mainStepName.includes('复制粘贴'));
+
+// 9. 内部案例、外部灵感与仓库材料智能匹配（无关外部方案不应被强行勾选）
+const matchRes = matchResourcesForDemand(
+  {
+    prompt: '幼儿园小班30人蔬菜采摘拔萝卜喂小动物',
+    audience: '幼儿园小班',
+    specialConstraints: '稻田餐厅拔萝卜，戴手套拔，喂小动物，小菜地蔬菜认识',
+  },
+  [
+    {
+      id: 'in-1',
+      scope: 'internal_case',
+      title: '稻田里的小小农场主',
+      category: '农耕研学',
+      tags: '稻田,幼儿园,农耕,蔬菜',
+      content: '适合低龄小朋友的稻田农耕与菜地体验',
+    },
+    {
+      id: 'in-2',
+      scope: 'internal_case',
+      title: '团建活动（20人左右）11.7',
+      category: '企业团建',
+      tags: '团建,拓展',
+      content: '企业员工户外团队拓展竞赛',
+    },
+    {
+      id: 'ex-1',
+      scope: 'external_reference',
+      title: '哪个天才想出来的甘蔗烧烤活动!!',
+      category: '小红书灵感',
+      tags: '甘蔗,烧烤,露营',
+      content: '户外炭火烤甘蔗',
+    },
+    {
+      id: 'ex-2',
+      scope: 'external_reference',
+      title: '青瓷 | 医药塑料瓶爆改!',
+      category: '小红书灵感',
+      tags: '青瓷,塑料瓶,DIY',
+      content: '废旧瓶子手工改造',
+    },
+  ],
+  [
+    { name: '儿童防护手套', zone: '稻田餐厅仓库', category: '研学', quantity: 50, unit: '副' },
+    { name: '园艺小铲子', zone: '稻田餐厅仓库', category: '农耕', quantity: 30, unit: '把' },
+    { name: '烧烤炭炉', zone: '摩天轮仓库', category: '露营', quantity: 5, unit: '套' },
+  ]
+);
+assert.deepEqual(matchRes.recommendedInternalIds, ['in-1']);
+assert.deepEqual(matchRes.recommendedExternalIds, []);
+assert.ok(matchRes.recommendedMaterialNames.includes('儿童防护手套'));
+assert.ok(!matchRes.recommendedMaterialNames.includes('烧烤炭炉'));
+
+// 10. 受众群体风格自动推断
+assert.equal(inferAudienceProfile('幼儿园小班', ''), 'kindergarten');
+assert.equal(inferAudienceProfile('三年级学生', ''), 'primary_low');
+assert.equal(inferAudienceProfile('高二学生团建', ''), 'high_school');
+assert.equal(inferAudienceProfile('某公司部门团建', ''), 'corporate');
+assert.equal(inferAudienceProfile('亲子家庭', ''), 'family');
+assert.ok(AUDIENCE_PROFILES.length >= 6);
+
+// 11. 双版本导出隔离验证（客户版不泄露内部成本/毛利/物资清单；执行版完整包含）
+const samplePlan = {
+  docTitle: '关于开展“小小菜农·田间拔萝卜与萌宠互动”幼儿园小班研学实践活动的实施方案',
+  subtitle: '幼儿园小班 · 30人 · 3.5小时落地实施方案',
+  meta: {
+    audience: '幼儿园小班',
+    peopleCount: 30,
+    totalDuration: '3.5 小时',
+    seasonOrDate: '近期排期',
+    parkLocation: '稻田餐厅及小菜地',
+  },
+  sections: [
+    { level: 'h1', text: '一、活动概述' },
+    { level: 'body', text: '面向幼儿园小班开展趣味蔬菜采摘与萌宠互动体验。' },
+  ],
+  schedule: [
+    {
+      timeRange: '09:00-10:30',
+      duration: '90分钟',
+      activityName: '核心田野实践：田间拔萝卜',
+      location: '稻田餐厅小菜地',
+      goalAndContent: '戴手套拔萝卜并喂食小动物',
+      supportNotes: '主导师1名、配班老师2名及库房备货手套',
+    },
+  ],
+  materials: [
+    { name: '儿童防护手套', qty: '30 副', note: '稻田餐厅仓库领用' },
+  ],
+  safetyPlan: ['严禁幼儿独自接触尖锐农具'],
+  backupPlan: ['雨天整体转入稻田餐厅室内区开展蔬菜认知与食育手作'],
+  staffExecutionNotes: ['开营前30分钟由库管完成手套出库分装'],
+  pricingEstimate: {
+    perPersonCost: 42,
+    totalCost: 1260,
+    suggestedPricePerPerson: 75,
+    suggestedTotalPrice: 2250,
+    grossMarginHint: '约 44%',
+    costBreakdown: [
+      { item: '内部导师人工成本', unitPrice: '¥200/人', qty: '2名', subtotal: 400, source: '价格库' },
+    ],
+    clientPriceIncludes: '含场地体验、导师带队与活动道具',
+    pricingNotes: '按30人标准测算',
+  },
+  landingChecks: ['场地承载匹配'],
+  knowledgeSources: [],
+};
+
+const clientHtml = renderOfficialDocHtml(samplePlan, true, 'client');
+const clientText = clientHtml.replace(/<[^>]+>/g, '');
+assert.ok(clientText.includes('活动参考报价汇总表'));
+assert.ok(clientText.includes('¥75'));
+assert.ok(clientText.includes('雨天整体转入稻田餐厅室内区'));
+assert.ok(!clientText.includes('内部导师人工成本'));
+assert.ok(!clientText.includes('约 44%'));
+assert.ok(!clientText.includes('现场物资与教具配置清单'));
+assert.ok(!clientText.includes('开营前30分钟由库管完成手套出库分装'));
+
+const staffHtml = renderOfficialDocHtml(samplePlan, true, 'staff');
+const staffText = staffHtml.replace(/<[^>]+>/g, '');
+assert.ok(staffText.includes('内部执行与成本手册'));
+assert.ok(staffText.includes('开营前30分钟由库管完成手套出库分装'));
+assert.ok(staffText.includes('现场物资与教具配置清单'));
+assert.ok(staffText.includes('儿童防护手套'));
+assert.ok(staffText.includes('预估成本与对外报价测算表'));
+assert.ok(staffText.includes('内部导师人工成本'));
+
+console.log('Passed: demand auto-extract, resource matching, audience profiles & dual-edition export tests.');

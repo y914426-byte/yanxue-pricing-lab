@@ -5,6 +5,7 @@ import { checkCalendarUserRole } from '@/lib/calendar-auth';
 import { isAdminGoogleUser } from '@/lib/admin-auth';
 import {
   ensureKnowledgeSchema,
+  extractDemandFieldsWithAI,
   generateLandingStudyPlan,
   type PlannerDemandInput,
 } from '@/lib/ai-planner';
@@ -118,12 +119,27 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   if (!sameOrigin(request)) return authReply({ error: '请求来源无效' }, 403);
   try {
+    const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body) return authReply({ error: '请求格式无效' }, 400);
+
+    // 动作0：智能识别突发需求文本中的结构化字段（AI + 本地规则兜底）
+    if (body.action === 'extract_demand') {
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+      if (!prompt) {
+        return authReply({ ok: true, fields: {}, mode: 'heuristic' });
+      }
+      const envObj = env as unknown as Record<string, unknown>;
+      const { fields, mode } = await extractDemandFieldsWithAI(prompt.slice(0, 2000), {
+        apiKey: typeof envObj.OPENAI_API_KEY === 'string' ? envObj.OPENAI_API_KEY : undefined,
+        model: typeof envObj.AI_ANALYSIS_MODEL === 'string' ? envObj.AI_ANALYSIS_MODEL : undefined,
+        baseUrl: typeof envObj.OPENAI_API_BASE === 'string' ? envObj.OPENAI_API_BASE : undefined,
+      });
+      return authReply({ ok: true, fields, mode });
+    }
+
     const db = getDb();
     await ensureKnowledgeSchema(db);
     const { user, canEdit } = await getUserEditPermission(db, request);
-
-    const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!body) return authReply({ error: '请求格式无效' }, 400);
 
     // 动作1：将已生成的方案一键沉淀到内部案例库
     if (body.action === 'save_to_knowledge') {
@@ -217,8 +233,28 @@ export async function POST(request: Request) {
         extracted.specialConstraints ||
         ''
       ).slice(0, 300),
+      suggestedTitle: strField(body.suggestedTitle).slice(0, 50) || undefined,
+      audienceProfile: strField(body.audienceProfile).slice(0, 40) || undefined,
+      planDirections: Array.isArray(body.planDirections)
+        ? body.planDirections
+            .map((x) => (typeof x === 'string' ? x.trim() : ''))
+            .filter(Boolean)
+            .slice(0, 10)
+        : undefined,
       useExternalReference: body.useExternalReference !== false,
       useWarehouseMaterials: body.useWarehouseMaterials !== false,
+      selectedInternalCaseIds: Array.isArray(body.selectedInternalCaseIds)
+        ? body.selectedInternalCaseIds
+            .map((x) => (typeof x === 'string' ? x.trim() : ''))
+            .filter(Boolean)
+            .slice(0, 12)
+        : undefined,
+      selectedExternalRefIds: Array.isArray(body.selectedExternalRefIds)
+        ? body.selectedExternalRefIds
+            .map((x) => (typeof x === 'string' ? x.trim() : ''))
+            .filter(Boolean)
+            .slice(0, 10)
+        : undefined,
       selectedWarehouseMaterials: Array.isArray(body.selectedWarehouseMaterials)
         ? body.selectedWarehouseMaterials
             .map((x) => (typeof x === 'string' ? x.trim() : ''))

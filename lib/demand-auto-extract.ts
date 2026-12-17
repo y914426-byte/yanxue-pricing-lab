@@ -5,6 +5,7 @@ export type ExtractedDemandFields = {
   startTime?: string;
   seasonOrDate?: string;
   specialConstraints?: string;
+  suggestedTitle?: string;
 };
 
 const CN_DIGIT_MAP: Record<string, number> = {
@@ -73,6 +74,37 @@ function parseSimpleChineseNumber(raw: string): number | null {
   return total > 0 ? total : null;
 }
 
+function parseChineseApproxNumber(raw: string): number | null {
+  const s = raw.trim();
+  if (!s) return null;
+
+  const exact = parseSimpleChineseNumber(s);
+  if (exact !== null) return exact;
+
+  // 处理口语约数或语音识别连读，如 “二三十”->30、“三十二三十”->30、“三四十”->40
+  const approxTenMatch = s.match(/([一二两三四五六七八])([二三四五六七八九])十$/);
+  if (approxTenMatch) {
+    const upper = CN_DIGIT_MAP[approxTenMatch[2]];
+    if (upper !== undefined) return upper * 10;
+  }
+
+  // 处理口语约数百位，如 “一两百”->200、“两三百”->300
+  const approxHundredMatch = s.match(/([一二两三四五六七八])([二两三四五六七八九])百$/);
+  if (approxHundredMatch) {
+    const upper = CN_DIGIT_MAP[approxHundredMatch[2]];
+    if (upper !== undefined) return upper * 100;
+  }
+
+  // 处理口语重复尾数，如 “三十二十”->20
+  const trailingExactMatch = s.match(/([一二两三四五六七八九]?十[一二三四五六七八九]?)$/);
+  if (trailingExactMatch && trailingExactMatch[1] !== s) {
+    const trailingVal = parseSimpleChineseNumber(trailingExactMatch[1]);
+    if (trailingVal !== null) return trailingVal;
+  }
+
+  return null;
+}
+
 function formatClock(hour: number, minute: number): string {
   const h = Math.max(0, Math.min(23, Math.floor(hour)));
   const m = Math.max(0, Math.min(59, Math.floor(minute)));
@@ -132,7 +164,11 @@ function extractAudience(text: string): string | undefined {
   const patterns: RegExp[] = [
     /(?:小学|初中|高中)?[一二三四五六七八九1-6]年级(?:学生|小朋友|同学)?/,
     /小学[低中高]年级(?:学生)?/,
-    /幼儿园(?:大班|中班|小班)?(?:小朋友|儿童|幼儿)?/,
+    /(?:幼儿园)?(?:托班|小班|中班|大班|大大班|学前班|幼小衔接)(?:小朋友|孩子|儿童|幼儿|宝宝)?/,
+    /幼儿园(?:小朋友|孩子|儿童|幼儿|宝宝)?/,
+    /\d{1,2}\s*[-~～到至]\s*\d{1,2}\s*岁(?:小朋友|孩子|儿童|宝宝)?/,
+    /\d{1,2}岁(?:小朋友|孩子|儿童|宝宝)/,
+    /低龄(?:小朋友|儿童|幼儿|孩子)/,
     /小学生|初中生|高中生|中学生|大学生|青少年学生|青少年|研学小营员/,
     /(?:亲子家庭|亲子团|亲子)/,
     /(?:老年团|老年人|银发群体|银发团|退休人员)/,
@@ -144,7 +180,11 @@ function extractAudience(text: string): string | undefined {
   for (const pat of patterns) {
     const m = text.match(pat);
     if (m?.[0]) {
-      return m[0].trim().slice(0, 60);
+      let matched = m[0].trim();
+      if (/^(?:托班|小班|中班|大班|大大班)/.test(matched)) {
+        matched = `幼儿园${matched}`;
+      }
+      return matched.slice(0, 60);
     }
   }
   return undefined;
@@ -155,15 +195,30 @@ function extractPeopleCount(text: string): number | undefined {
   if (labeled) {
     const numMatch = labeled.match(/([0-9]+|[一二两三四五六七八九十百]+)/);
     if (numMatch?.[1]) {
-      const parsed = parseSimpleChineseNumber(numMatch[1]);
+      const parsed = parseChineseApproxNumber(numMatch[1]);
       if (parsed !== null && parsed >= 1) {
         return Math.max(1, Math.min(2000, Math.round(parsed)));
       }
     }
   }
 
+  const unitPattern = '(?:名|人|位|个(?:学生|孩子|小朋友|人|员工|老师|游客|幼儿|宝宝))';
+  const approxModPattern = '(?:多|余|来|左右|上下|几)?';
+
+  const arabicRangeMatch = text.match(
+    new RegExp(`(\\d{1,4})\\s*(?:-|~|～|到|至|、)\\s*(\\d{1,4})\\s*${approxModPattern}\\s*${unitPattern}`)
+  );
+  if (arabicRangeMatch?.[1] && arabicRangeMatch?.[2]) {
+    const n1 = Number(arabicRangeMatch[1]);
+    const n2 = Number(arabicRangeMatch[2]);
+    const chosen = Number.isFinite(n2) && n2 >= 1 ? n2 : n1;
+    if (Number.isFinite(chosen) && chosen >= 1) {
+      return Math.max(1, Math.min(2000, Math.round(chosen)));
+    }
+  }
+
   const directMatch = text.match(
-    /(?:约|大约|共|一共|合计|大概|预计)?\s*(\d{1,4})\s*(?:名|人|位|个(?:学生|孩子|小朋友|人|员工|老师|游客))/
+    new RegExp(`(?:约|大约|共|一共|合计|大概|预计)?\\s*(\\d{1,4})\\s*${approxModPattern}\\s*${unitPattern}`)
   );
   if (directMatch?.[1]) {
     const n = Number(directMatch[1]);
@@ -172,20 +227,34 @@ function extractPeopleCount(text: string): number | undefined {
     }
   }
 
+  const cnRangeMatch = text.match(
+    new RegExp(
+      `([一二两三四五六七八九十百]{1,5})\\s*(?:到|至|、|~|～|-)\\s*([一二两三四五六七八九十百]{1,5})\\s*${approxModPattern}\\s*${unitPattern}`
+    )
+  );
+  if (cnRangeMatch?.[1] && cnRangeMatch?.[2]) {
+    const p2 = parseChineseApproxNumber(cnRangeMatch[2]);
+    const p1 = parseChineseApproxNumber(cnRangeMatch[1]);
+    const chosen = p2 !== null && p2 >= 1 ? p2 : p1;
+    if (chosen !== null && chosen >= 1) {
+      return Math.max(1, Math.min(2000, Math.round(chosen)));
+    }
+  }
+
   const cnMatch = text.match(
-    /(?:约|大约|共|一共|大概|预计|来|接待)?\s*([一二两三四五六七八九十百]{1,5})\s*(?:名|人|位|个(?:学生|孩子|小朋友|人))/
+    new RegExp(`(?:约|大约|共|一共|大概|预计|来|接待)?\\s*([一二两三四五六七八九十百]{1,8})\\s*${approxModPattern}\\s*${unitPattern}`)
   );
   if (cnMatch?.[1]) {
-    const parsed = parseSimpleChineseNumber(cnMatch[1]);
+    const parsed = parseChineseApproxNumber(cnMatch[1]);
     if (parsed !== null && parsed >= 1) {
       return Math.max(1, Math.min(2000, Math.round(parsed)));
     }
   }
 
-  const familyGroupMatch = text.match(/(\d{1,3})\s*(?:组|对)\s*(?:亲子|家庭)/);
+  const familyGroupMatch = text.match(/(\d{1,3}|[一二两三四五六七八九十百]{1,5})\s*(?:组|对)\s*(?:亲子|家庭)/);
   if (familyGroupMatch?.[1]) {
-    const groups = Number(familyGroupMatch[1]);
-    if (Number.isFinite(groups) && groups >= 1) {
+    const groups = parseChineseApproxNumber(familyGroupMatch[1]);
+    if (groups !== null && groups >= 1) {
       return Math.max(1, Math.min(2000, Math.round(groups * 2)));
     }
   }
@@ -320,16 +389,21 @@ function extractSpecialConstraints(text: string): string | undefined {
   if (labeled) addNote(labeled);
 
   const clauses = text
-    .split(/[，,。；;\n\r]+/)
+    .split(/[，,。；;？！?!\n\r]+|(?<!\d)\.(?!\d)/)
     .map((c) => c.trim())
     .filter(Boolean);
 
   const constraintKeyword =
-    /雨天|下雨|室内备选|备选方案|安全|刀具|镰刀|防滑|防晒|遮阳|低龄|忌口|过敏|清真|素食|预算|人均|含餐|午餐|农家餐|伴手礼|大巴|车位|团建|拓展|不要太累|少走路|拍照|颁证|仪式/;
+    /雨天|下雨|室内备选|备选方案|安全|刀具|镰刀|防滑|防晒|遮阳|低龄|忌口|过敏|清真|素食|预算|人均|含餐|午餐|农家餐|伴手礼|大巴|车位|团建|拓展|不要太累|少走路|拍照|颁证|仪式|稻田餐厅|小菜地|菜地|菜园|稻田|农田|温室|大棚|工坊|手作教室|木工坊|豆腐坊|窑艺|露营地|草坪|研学教室|室内场地|小动物园|萌宠|农场|餐厅|食堂|水田|果园|拔萝卜|拔蔬菜|种萝卜|蔬菜采摘|采摘|摘菜|蔬菜认识|认识蔬菜|喂小动物|投喂|小动物|手工|手作|食育|烘焙|包饺子|磨豆浆|割水稻|插秧|扎染|拓印|陶艺|戴手套|戴上手套|手套|提前.*种|提前.*埋|加工|清洗|带回家|带走/;
+
+  const conversationalPrefix =
+    /^(?:或者说|还有一个就是|另外|然后|就是|咱们|我们|他们|可以在|可以|有一块区域可以|正常的)+/;
 
   for (const clause of clauses) {
-    if (constraintKeyword.test(clause) && clause.length <= 60) {
-      addNote(clause);
+    if (constraintKeyword.test(clause) && clause.length <= 80) {
+      const stripped = clause.replace(conversationalPrefix, '').trim();
+      const candidate = stripped.length >= 2 && constraintKeyword.test(stripped) ? stripped : clause;
+      addNote(candidate);
     }
   }
 
