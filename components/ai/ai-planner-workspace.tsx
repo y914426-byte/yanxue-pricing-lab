@@ -72,6 +72,7 @@ import {
 } from '@/lib/park-map-route';
 import { ParkMapRouteEditor } from '@/components/ai/park-map-route-editor';
 import { ParkMapZoneAnnotator } from '@/components/ai/park-map-zone-annotator';
+import { DemandAudioInputBar } from '@/components/ai/demand-audio-input-bar';
 import type {
   KnowledgeEntry,
   KnowledgeScope,
@@ -403,6 +404,8 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
 
   // AI 突发需求表单（默认保持空白待输入，支持粘贴文本自动识别填充）
   const [demand, setDemand] = useState<DemandFormState>(EMPTY_DEMAND_FORM);
+  const demandPromptRef = useRef(demand.prompt);
+  demandPromptRef.current = demand.prompt;
   const [savedKeywords, setSavedKeywords] = useState<string[]>(DEFAULT_SAVED_KEYWORDS);
   const [keywordInput, setKeywordInput] = useState('');
   const keywordFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -918,6 +921,38 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
         extractTimerRef.current = null;
         void runExtract();
       }, 600);
+    }
+  };
+
+  const handleAppendVoiceTranscript = (
+    chunk: string,
+    options?: { triggerAi?: boolean }
+  ) => {
+    const cleanChunk = chunk.trim();
+    const currentPrompt = demandPromptRef.current;
+
+    if (!cleanChunk) {
+      if (options?.triggerAi && currentPrompt.trim()) {
+        triggerAiExtract(currentPrompt, true);
+      }
+      return;
+    }
+
+    const base = currentPrompt.trim();
+    if (!base) {
+      clearManualFields();
+    }
+    const separator = base
+      ? /[，。！？；,.!?;\n]$/.test(base)
+        ? '\n'
+        : '，'
+      : '';
+    const nextPrompt = base ? `${base}${separator}${cleanChunk}` : cleanChunk;
+    demandPromptRef.current = nextPrompt;
+
+    applyAutoExtractFromPrompt(nextPrompt, manualFieldsRef.current);
+    if (options?.triggerAi !== false) {
+      triggerAiExtract(nextPrompt, true);
     }
   };
 
@@ -2943,6 +2978,10 @@ export function AiPlannerWorkspace({ compactHeader = false }: { compactHeader?: 
                   }}
                   placeholder="请粘贴或输入研学需求内容，下方受众、人数、时长、日期、特殊要求将自动识别填充…"
                   className="w-full px-3 py-2 rounded-xl border border-stone-200 focus:outline-none focus:border-[#183325]"
+                />
+                <DemandAudioInputBar
+                  disabled={generating}
+                  onAppendTranscript={handleAppendVoiceTranscript}
                 />
                 {(autoMatchedLabels.length > 0 || extractingFields) && (
                   <div className="mt-1.5 text-[11px] text-emerald-800 bg-emerald-50/80 border border-emerald-200/80 rounded-lg px-2.5 py-1 flex items-center justify-between gap-2">
