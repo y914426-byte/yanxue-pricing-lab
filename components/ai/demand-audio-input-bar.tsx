@@ -246,7 +246,12 @@ export function DemandAudioInputBar({
       }
 
       onAppendRef.current(data.text, { triggerAi: true });
-      setStatusMessage(`已转写「${fileName}」并自动填入需求识别`);
+      const isVoiceRecord = fileName.startsWith('voice-record-');
+      setStatusMessage(
+        isVoiceRecord
+          ? '已完成录音转写并自动填入需求识别'
+          : `已转写「${fileName}」并自动填入需求识别`
+      );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : '音频转写失败，请稍后重试');
     } finally {

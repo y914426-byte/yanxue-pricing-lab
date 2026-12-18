@@ -101,8 +101,10 @@ globalThis.__TEST_ENV__ = mockEnv;
 
 const {
   AudioTranscribeError,
+  DEFAULT_WORKERS_AI_TRANSCRIBE_MODEL,
   MAX_AUDIO_UPLOAD_BYTES,
   transcribeAudioWithOpenAI,
+  transcribeAudioWithWorkersAI,
   validateAudioFile,
 } = await import('../lib/audio-transcribe.ts');
 const { hashToken, randomToken } = await import('../lib/google-auth.ts');
@@ -238,9 +240,143 @@ async function createSessionCookie(userId, displayName, email) {
     assert.ok(body.text.includes('小学四年级'));
     assert.equal(body.extracted.peopleCount, 80);
     assert.equal(body.extracted.durationHours, 3.5);
+    assert.equal(body.provider, 'openai-compatible');
   } finally {
     globalThis.fetch = origFetch;
   }
 }
 
-console.log('✅ audio-transcribe tests passed (validation, Whisper API, auth 401/403, demand field extraction)');
+// 4. transcribeAudioWithWorkersAI 与模型自动降级
+{
+  let capturedModel = '';
+  let capturedInput = null;
+  const mockAi = {
+    async run(model, input) {
+      capturedModel = model;
+      capturedInput = input;
+      return { text: '  周六小学五年级90人全天研学6小时不要游戏对抗  ' };
+    },
+  };
+  const bytes = new Uint8Array([72, 101, 108, 108, 111]);
+  const res = await transcribeAudioWithWorkersAI({
+    file: new Blob([bytes], { type: 'audio/webm' }),
+    ai: mockAi,
+  });
+  assert.equal(capturedModel, DEFAULT_WORKERS_AI_TRANSCRIBE_MODEL);
+  assert.equal(capturedInput.audio, Buffer.from(bytes).toString('base64'));
+  assert.equal(capturedInput.task, 'transcribe');
+  assert.equal(capturedInput.language, 'zh');
+  assert.ok(typeof capturedInput.initial_prompt === 'string' && capturedInput.initial_prompt.length > 0);
+  assert.equal(res.text, '周六小学五年级90人全天研学6小时不要游戏对抗');
+  assert.equal(res.model, DEFAULT_WORKERS_AI_TRANSCRIBE_MODEL);
+}
+
+{
+  const calledModels = [];
+  const fallbackAi = {
+    async run(model, input) {
+      calledModels.push({ model, audioIsArray: Array.isArray(input.audio) });
+      if (model === '@cf/openai/whisper-large-v3-turbo') {
+        throw new Error('model temporarily unavailable');
+      }
+      return { text: '下周二100位幼儿园小朋友半天研学' };
+    },
+  };
+  const res = await transcribeAudioWithWorkersAI({
+    file: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/webm' }),
+    ai: fallbackAi,
+  });
+  assert.equal(calledModels.length, 2);
+  assert.deepEqual(calledModels[0], { model: '@cf/openai/whisper-large-v3-turbo', audioIsArray: false });
+  assert.deepEqual(calledModels[1], { model: '@cf/openai/whisper', audioIsArray: true });
+  assert.equal(res.model, '@cf/openai/whisper');
+  assert.equal(res.text, '下周二100位幼儿园小朋友半天研学');
+}
+
+// 5. DeepSeek 默认端点下自动走 Cloudflare Workers AI，显式外部转写端点优先级更高
+{
+  const cookie = await createSessionCookie('google:workers-ai-user', 'WorkersAI测试员', 'wai@example.test');
+  const prevEnv = { ...globalThis.__TEST_ENV__ };
+  try {
+    Object.assign(globalThis.__TEST_ENV__, {
+      OPENAI_API_KEY: 'sk-deepseek-test',
+      OPENAI_API_BASE: 'https://api.deepseek.com/v1',
+      AI: {
+        async run() {
+          return { text: '本周五小学三年级120人亲子室内研学3.5小时不要对抗游戏' };
+        },
+      },
+    });
+    const fd = new FormData();
+    fd.append('audio', new Blob([new Uint8Array([5, 6, 7, 8])], { type: 'audio/webm' }), 'voice-record-1.webm');
+    const res = await transcribeRoute.POST(
+      new Request(`${ORIGIN}/api/ai-planner/transcribe`, {
+        method: 'POST',
+        headers: { Origin: ORIGIN, Cookie: cookie },
+        body: fd,
+      })
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.provider, 'workers-ai');
+    assert.equal(body.model, '@cf/openai/whisper-large-v3-turbo');
+    assert.equal(body.extracted.peopleCount, 120);
+    assert.equal(body.extracted.durationHours, 3.5);
+  } finally {
+    for (const key of Object.keys(globalThis.__TEST_ENV__)) {
+      delete globalThis.__TEST_ENV__[key];
+    }
+    Object.assign(globalThis.__TEST_ENV__, prevEnv);
+  }
+}
+
+{
+  const cookie = await createSessionCookie('google:priority-user', '优先级测试员', 'prio@example.test');
+  const prevEnv = { ...globalThis.__TEST_ENV__ };
+  const origFetch = globalThis.fetch;
+  let aiCalled = false;
+  globalThis.fetch = async (url) => {
+    assert.equal(String(url), 'https://audio.custom.example/v1/audio/transcriptions');
+    return new Response(
+      JSON.stringify({ text: '明天下午小学二年级50人3小时手作研学' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+  try {
+    Object.assign(globalThis.__TEST_ENV__, {
+      OPENAI_API_KEY: 'sk-deepseek-test',
+      OPENAI_API_BASE: 'https://api.deepseek.com/v1',
+      AUDIO_TRANSCRIBE_API_KEY: 'sk-audio-explicit',
+      AUDIO_TRANSCRIBE_API_BASE: 'https://audio.custom.example/v1',
+      AI: {
+        async run() {
+          aiCalled = true;
+          return { text: 'should not be called' };
+        },
+      },
+    });
+    const fd = new FormData();
+    fd.append('audio', new Blob([new Uint8Array([9, 10, 11])], { type: 'audio/mp3' }), 'explicit.mp3');
+    const res = await transcribeRoute.POST(
+      new Request(`${ORIGIN}/api/ai-planner/transcribe`, {
+        method: 'POST',
+        headers: { Origin: ORIGIN, Cookie: cookie },
+        body: fd,
+      })
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.provider, 'openai-compatible');
+    assert.equal(aiCalled, false);
+  } finally {
+    for (const key of Object.keys(globalThis.__TEST_ENV__)) {
+      delete globalThis.__TEST_ENV__[key];
+    }
+    Object.assign(globalThis.__TEST_ENV__, prevEnv);
+    globalThis.fetch = origFetch;
+  }
+}
+
+console.log('✅ audio-transcribe tests passed (validation, Whisper API, Workers AI fallback, auth 401/403, demand field extraction)');

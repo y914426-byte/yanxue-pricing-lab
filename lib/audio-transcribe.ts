@@ -1,5 +1,7 @@
 export const MAX_AUDIO_UPLOAD_BYTES = 15 * 1024 * 1024;
 export const DEFAULT_AUDIO_TRANSCRIBE_MODEL = 'whisper-1';
+export const DEFAULT_WORKERS_AI_TRANSCRIBE_MODEL = '@cf/openai/whisper-large-v3-turbo';
+const FALLBACK_WORKERS_AI_TRANSCRIBE_MODEL = '@cf/openai/whisper';
 
 export const SUPPORTED_AUDIO_EXTENSIONS = [
   '.mp3',
@@ -105,6 +107,125 @@ export type TranscribeAudioOptions = {
   signal: AbortSignal;
   fetchImpl?: typeof fetch;
 };
+
+export type WorkersAiBinding = {
+  run: (model: string, input: Record<string, unknown>) => Promise<unknown>;
+};
+
+export type TranscribeAudioWithWorkersAiOptions = {
+  file: Blob;
+  ai: WorkersAiBinding;
+  model?: string;
+  language?: string;
+  prompt?: string;
+};
+
+/**
+ * 将 ArrayBuffer 分块编码为 Base64，兼容 Workers 与 Node 环境，避免大数组展开溢出调用栈
+ */
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    let chunk = '';
+    for (let j = 0; j < slice.length; j += 1) {
+      chunk += String.fromCharCode(slice[j]!);
+    }
+    binary += chunk;
+  }
+  return btoa(binary);
+}
+
+/**
+ * 从不同转写返回结构中提取并清理文本
+ */
+function extractTranscriptText(raw: unknown): string {
+  let transcript = '';
+  if (typeof raw === 'string') {
+    transcript = raw.trim();
+  } else if (raw && typeof raw === 'object') {
+    const obj = raw as { text?: unknown; result?: { text?: unknown } };
+    if (typeof obj.text === 'string') {
+      transcript = obj.text.trim();
+    } else if (obj.result && typeof obj.result.text === 'string') {
+      transcript = obj.result.text.trim();
+    }
+  }
+  return transcript.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * 调用 Cloudflare Workers AI 内置 Whisper 模型将音频转写为中文文本
+ */
+export async function transcribeAudioWithWorkersAI(
+  options: TranscribeAudioWithWorkersAiOptions
+): Promise<{ text: string; model: string }> {
+  if (!options.ai || typeof options.ai.run !== 'function') {
+    throw new AudioTranscribeError('未检测到可用的 Cloudflare Workers AI 绑定', 'config', 503);
+  }
+
+  const requestedModel =
+    String(options.model || DEFAULT_WORKERS_AI_TRANSCRIBE_MODEL).trim() ||
+    DEFAULT_WORKERS_AI_TRANSCRIBE_MODEL;
+  const language = String(options.language || 'zh').trim() || 'zh';
+  const prompt = String(options.prompt || DEFAULT_STUDY_TRANSCRIBE_PROMPT).trim();
+
+  const buffer = await options.file.arrayBuffer();
+  if (buffer.byteLength <= 0) {
+    throw new AudioTranscribeError('音频文件为空，请选择有效音频或重新录制', 'validation', 400);
+  }
+
+  const runModel = async (modelId: string): Promise<unknown> => {
+    if (modelId === FALLBACK_WORKERS_AI_TRANSCRIBE_MODEL) {
+      // 旧版 @cf/openai/whisper 接收 number[] 作为 audio 输入
+      return options.ai.run(modelId, {
+        audio: Array.from(new Uint8Array(buffer)),
+      });
+    }
+    const base64 = arrayBufferToBase64(buffer);
+    return options.ai.run(modelId, {
+      audio: base64,
+      task: 'transcribe',
+      language,
+      initial_prompt: prompt,
+    });
+  };
+
+  let rawResult: unknown;
+  let usedModel = requestedModel;
+
+  try {
+    rawResult = await runModel(requestedModel);
+  } catch (err) {
+    const canFallback = requestedModel === DEFAULT_WORKERS_AI_TRANSCRIBE_MODEL;
+    if (!canFallback) {
+      throw new AudioTranscribeError(
+        `Cloudflare Workers AI 音频转写失败：${err instanceof Error ? err.message : '未知错误'}`,
+        'http',
+        502
+      );
+    }
+    try {
+      usedModel = FALLBACK_WORKERS_AI_TRANSCRIBE_MODEL;
+      rawResult = await runModel(FALLBACK_WORKERS_AI_TRANSCRIBE_MODEL);
+    } catch (fallbackErr) {
+      throw new AudioTranscribeError(
+        `Cloudflare Workers AI 音频转写失败：${fallbackErr instanceof Error ? fallbackErr.message : '未知错误'}`,
+        'http',
+        502
+      );
+    }
+  }
+
+  const normalized = extractTranscriptText(rawResult);
+  if (!normalized) {
+    throw new AudioTranscribeError('未从音频中识别出有效语音文字，请确认音频包含清晰人声', 'response', 422);
+  }
+
+  return { text: normalized, model: usedModel };
+}
 
 /**
  * 调用 OpenAI 兼容 /audio/transcriptions 接口将音频转写为中文文本

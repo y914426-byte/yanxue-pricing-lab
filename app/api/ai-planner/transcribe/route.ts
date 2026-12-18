@@ -4,8 +4,12 @@ import { authReply, getGoogleUser, sameOrigin } from '@/lib/google-auth';
 import {
   AudioTranscribeError,
   DEFAULT_AUDIO_TRANSCRIBE_MODEL,
+  DEFAULT_WORKERS_AI_TRANSCRIBE_MODEL,
+  isDeepSeekTranscribeUnsupported,
   transcribeAudioWithOpenAI,
+  transcribeAudioWithWorkersAI,
   validateAudioFile,
+  type WorkersAiBinding,
 } from '@/lib/audio-transcribe';
 import { extractDemandFieldsFromText } from '@/lib/demand-auto-extract';
 import { DEFAULT_OPENAI_API_BASE } from '@/lib/scheme-analyzer';
@@ -51,33 +55,68 @@ export async function POST(request: Request) {
     });
 
     const envObj = env as unknown as Record<string, unknown>;
-    const apiKey =
-      readEnvString(envObj, 'AUDIO_TRANSCRIBE_API_KEY') ||
-      readEnvString(envObj, 'OPENAI_API_KEY');
-    const baseUrl =
-      readEnvString(envObj, 'AUDIO_TRANSCRIBE_API_BASE') ||
-      readEnvString(envObj, 'OPENAI_API_BASE') ||
-      DEFAULT_OPENAI_API_BASE;
-    const model =
+    const dedicatedApiKey = readEnvString(envObj, 'AUDIO_TRANSCRIBE_API_KEY');
+    const dedicatedBaseUrl = readEnvString(envObj, 'AUDIO_TRANSCRIBE_API_BASE');
+    const openAiApiKey = readEnvString(envObj, 'OPENAI_API_KEY');
+    const openAiBaseUrl =
+      readEnvString(envObj, 'OPENAI_API_BASE') || DEFAULT_OPENAI_API_BASE;
+
+    const apiKey = dedicatedApiKey || openAiApiKey;
+    const baseUrl = dedicatedBaseUrl || openAiBaseUrl;
+    const openAiModel =
       readEnvString(envObj, 'AUDIO_TRANSCRIBE_MODEL') ||
       DEFAULT_AUDIO_TRANSCRIBE_MODEL;
+    const workersAiModel =
+      readEnvString(envObj, 'WORKERS_AI_TRANSCRIBE_MODEL') ||
+      DEFAULT_WORKERS_AI_TRANSCRIBE_MODEL;
+
+    const rawAi = envObj.AI;
+    const aiBinding: WorkersAiBinding | null =
+      rawAi && typeof rawAi === 'object' && typeof (rawAi as { run?: unknown }).run === 'function'
+        ? (rawAi as WorkersAiBinding)
+        : null;
 
     const languageRaw = formData.get('language');
     const language =
       typeof languageRaw === 'string' && languageRaw.trim() ? languageRaw.trim() : 'zh';
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 45000);
+    const canUseExternalOpenAi = Boolean(apiKey) && !isDeepSeekTranscribeUnsupported(baseUrl);
 
-    try {
-      const result = await transcribeAudioWithOpenAI({
+    if (canUseExternalOpenAi) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 45000);
+
+      try {
+        const result = await transcribeAudioWithOpenAI({
+          file: audioEntry,
+          fileName,
+          apiKey,
+          baseUrl,
+          model: openAiModel,
+          language,
+          signal: controller.signal,
+        });
+
+        const extracted = extractDemandFieldsFromText(result.text);
+
+        return authReply({
+          ok: true,
+          text: result.text,
+          extracted,
+          model: result.model,
+          provider: 'openai-compatible',
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (aiBinding) {
+      const result = await transcribeAudioWithWorkersAI({
         file: audioEntry,
-        fileName,
-        apiKey,
-        baseUrl,
-        model,
+        ai: aiBinding,
+        model: workersAiModel,
         language,
-        signal: controller.signal,
       });
 
       const extracted = extractDemandFieldsFromText(result.text);
@@ -87,10 +126,23 @@ export async function POST(request: Request) {
         text: result.text,
         extracted,
         model: result.model,
+        provider: 'workers-ai',
       });
-    } finally {
-      clearTimeout(timer);
     }
+
+    if (!apiKey) {
+      throw new AudioTranscribeError(
+        '未配置音频转写服务：请在 Cloudflare Pages 绑定 Workers AI（变量名 AI），或配置 AUDIO_TRANSCRIBE_API_BASE 与 AUDIO_TRANSCRIBE_API_KEY',
+        'config',
+        503
+      );
+    }
+
+    throw new AudioTranscribeError(
+      '当前默认模型端点（DeepSeek）暂不支持音频转写：请在 Cloudflare Pages 绑定 Workers AI（变量名 AI）即可免密转写，或配置 AUDIO_TRANSCRIBE_API_BASE 与 AUDIO_TRANSCRIBE_API_KEY',
+      'unsupported',
+      503
+    );
   } catch (err) {
     if (err instanceof AudioTranscribeError) {
       const status =
