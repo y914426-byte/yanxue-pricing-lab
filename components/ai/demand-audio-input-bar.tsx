@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Radio,
+  AudioLines,
 } from 'lucide-react';
 import { MAX_AUDIO_UPLOAD_BYTES } from '@/lib/audio-transcribe';
 
@@ -106,11 +107,15 @@ export function DemandAudioInputBar({
   const [errorMessage, setErrorMessage] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const modeRef = useRef<RecordingMode>('idle');
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const stopGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const interimTextRef = useRef('');
+  const sessionHasTextRef = useRef(false);
   const userStoppedRef = useRef(false);
   const onAppendRef = useRef(onAppendTranscript);
   const onInterimRef = useRef(onInterimTextChange);
@@ -118,10 +123,28 @@ export function DemandAudioInputBar({
   onAppendRef.current = onAppendTranscript;
   onInterimRef.current = onInterimTextChange;
 
+  const setActiveMode = (nextMode: RecordingMode) => {
+    modeRef.current = nextMode;
+    setMode(nextMode);
+  };
+
+  const updateInterim = (nextText: string) => {
+    interimTextRef.current = nextText;
+    setInterimText(nextText);
+    onInterimRef.current?.(nextText);
+  };
+
   const clearTimer = () => {
     if (timerRef.current) {
       clearInterval(timerRef.current);
       timerRef.current = null;
+    }
+  };
+
+  const clearStopGuardTimer = () => {
+    if (stopGuardTimerRef.current) {
+      clearTimeout(stopGuardTimerRef.current);
+      stopGuardTimerRef.current = null;
     }
   };
 
@@ -138,21 +161,36 @@ export function DemandAudioInputBar({
     }
   };
 
-  const cleanupAllAudio = () => {
-    clearTimer();
-    if (recognitionRef.current) {
+  const detachAndAbortSpeech = (rec: BrowserSpeechRecognition | null) => {
+    if (!rec) return;
+    try {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      rec.stop();
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
       try {
-        recognitionRef.current.onresult = null;
-        recognitionRef.current.onerror = null;
-        recognitionRef.current.onend = null;
-        recognitionRef.current.abort();
+        rec.abort();
       } catch {
         // ignore
       }
+    }, 200);
+  };
+
+  const cleanupAllAudio = () => {
+    clearTimer();
+    clearStopGuardTimer();
+    if (recognitionRef.current) {
+      detachAndAbortSpeech(recognitionRef.current);
       recognitionRef.current = null;
     }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       try {
+        mediaRecorderRef.current.ondataavailable = null;
+        mediaRecorderRef.current.onstop = null;
         mediaRecorderRef.current.stop();
       } catch {
         // ignore
@@ -160,6 +198,9 @@ export function DemandAudioInputBar({
     }
     mediaRecorderRef.current = null;
     releaseMediaStream();
+    setActiveMode('idle');
+    setElapsedSec(0);
+    updateInterim('');
   };
 
   useEffect(() => {
@@ -214,16 +255,25 @@ export function DemandAudioInputBar({
     }
   };
 
-  const startMediaRecorderFallback = async (fallbackNotice?: string) => {
+  const startMediaRecorder = async (notice?: string) => {
+    if (disabled || transcribing) return;
+    if (modeRef.current !== 'idle') {
+      stopLiveAudio();
+      return;
+    }
+
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices?.getUserMedia ||
       typeof MediaRecorder === 'undefined'
     ) {
-      setMode('idle');
-      setErrorMessage('当前浏览器不支持麦克风录音与语音识别，请使用「导入音频转写」上传音频文件');
+      setActiveMode('idle');
+      setErrorMessage('当前浏览器不支持麦克风录音，请使用「导入音频转写」上传音频文件');
       return;
     }
+
+    setErrorMessage('');
+    setStatusMessage('');
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -242,18 +292,19 @@ export function DemandAudioInputBar({
 
       recorder.onstop = () => {
         clearTimer();
+        clearStopGuardTimer();
         const blobType = mimeType || 'audio/webm';
         const recordedBlob = new Blob(recordChunksRef.current, { type: blobType });
         recordChunksRef.current = [];
         releaseMediaStream();
         mediaRecorderRef.current = null;
-        setMode('idle');
+        setActiveMode('idle');
         setElapsedSec(0);
 
         if (recordedBlob.size > 0) {
           void uploadAndTranscribeAudio(
             recordedBlob,
-            `realtime-voice-${Date.now()}.${ext}`,
+            `voice-record-${Date.now()}.${ext}`,
             '正在将麦克风录音转写为文字…'
           );
         } else {
@@ -263,13 +314,11 @@ export function DemandAudioInputBar({
 
       mediaRecorderRef.current = recorder;
       recorder.start(500);
-      setMode('recorder');
+      setActiveMode('recorder');
       setElapsedSec(0);
-      setInterimText('');
-      onInterimRef.current?.('');
-      setErrorMessage('');
+      updateInterim('');
       setStatusMessage(
-        fallbackNotice || '已开启麦克风录音模式：请清晰说出研学需求，说完点击「停止并转写」'
+        notice || '麦克风录音中：请清晰说出研学需求，说完点击「停止并转写」'
       );
 
       clearTimer();
@@ -278,7 +327,7 @@ export function DemandAudioInputBar({
       }, 1000);
     } catch (err) {
       releaseMediaStream();
-      setMode('idle');
+      setActiveMode('idle');
       setErrorMessage(
         err instanceof Error && /permission|denied|notallowed/i.test(err.message)
           ? '麦克风权限被拒绝，请在浏览器地址栏允许麦克风权限后再试'
@@ -289,13 +338,22 @@ export function DemandAudioInputBar({
 
   const startLiveSpeech = () => {
     if (disabled || transcribing) return;
+    if (modeRef.current !== 'idle') {
+      stopLiveAudio();
+      return;
+    }
+
     setErrorMessage('');
     setStatusMessage('');
     userStoppedRef.current = false;
+    sessionHasTextRef.current = false;
+    updateInterim('');
 
     const SpeechCtor = getSpeechRecognitionCtor();
     if (!SpeechCtor) {
-      void startMediaRecorderFallback();
+      void startMediaRecorder(
+        '当前浏览器不支持免上传实时识别，已切换为「录音转文字」模式，说完点击「停止并转写」'
+      );
       return;
     }
 
@@ -306,6 +364,7 @@ export function DemandAudioInputBar({
       recognition.interimResults = true;
 
       recognition.onresult = (event: BrowserSpeechEvent) => {
+        if (modeRef.current !== 'speech') return;
         let finalChunk = '';
         let currentInterim = '';
         const startIdx = Math.max(0, event.resultIndex ?? 0);
@@ -320,8 +379,10 @@ export function DemandAudioInputBar({
           }
         }
 
-        setInterimText(currentInterim);
-        onInterimRef.current?.(currentInterim);
+        if (currentInterim.trim() || finalChunk.trim()) {
+          sessionHasTextRef.current = true;
+        }
+        updateInterim(currentInterim);
 
         if (finalChunk.trim()) {
           onAppendRef.current(finalChunk.trim(), { triggerAi: false });
@@ -329,6 +390,7 @@ export function DemandAudioInputBar({
       };
 
       recognition.onerror = (event: BrowserSpeechErrorEvent) => {
+        if (userStoppedRef.current || modeRef.current !== 'speech') return;
         const code = String(event?.error || '');
         if (code === 'no-speech' || code === 'aborted') {
           return;
@@ -336,86 +398,137 @@ export function DemandAudioInputBar({
         if (code === 'not-allowed' || code === 'audio-capture') {
           clearTimer();
           recognitionRef.current = null;
-          setMode('idle');
-          setInterimText('');
-          onInterimRef.current?.('');
-          setErrorMessage('请允许浏览器麦克风权限后使用实时语音识别');
+          setActiveMode('idle');
+          setElapsedSec(0);
+          updateInterim('');
+          setErrorMessage('请允许浏览器麦克风权限后使用语音识别');
           return;
         }
         if (code === 'service-not-allowed' || code === 'network') {
           clearTimer();
-          try {
-            recognition.abort();
-          } catch {
-            // ignore
-          }
+          detachAndAbortSpeech(recognition);
           recognitionRef.current = null;
-          setInterimText('');
-          onInterimRef.current?.('');
-          void startMediaRecorderFallback(
-            '浏览器内置实时语音服务受限，已自动切换为麦克风录音，说完点击「停止并转写」'
+          setActiveMode('idle');
+          setElapsedSec(0);
+          updateInterim('');
+          void startMediaRecorder(
+            '浏览器实时语音引擎不可用，已自动切换为「录音转文字」模式，说完点停止即可'
           );
           return;
         }
-        setErrorMessage(`实时语音识别异常（${code || '未知错误'}），已停止`);
         clearTimer();
+        detachAndAbortSpeech(recognition);
         recognitionRef.current = null;
-        setMode('idle');
+        setActiveMode('idle');
+        setElapsedSec(0);
+        updateInterim('');
+        setErrorMessage(`实时语音识别异常（${code || '未知错误'}），已自动停止`);
       };
 
       recognition.onend = () => {
+        if (modeRef.current !== 'speech') return;
         clearTimer();
         recognitionRef.current = null;
-        setInterimText('');
-        onInterimRef.current?.('');
-        setMode('idle');
+        const pendingInterim = interimTextRef.current.trim();
+        const hadText = sessionHasTextRef.current || Boolean(pendingInterim);
+        updateInterim('');
+        setActiveMode('idle');
         setElapsedSec(0);
-        if (userStoppedRef.current) {
+        if (pendingInterim) {
+          onAppendRef.current(pendingInterim, { triggerAi: true });
+          setStatusMessage('已完成实时语音输入，并同步识别需求字段');
+        } else if (hadText) {
           onAppendRef.current('', { triggerAi: true });
+          setStatusMessage('已完成实时语音输入，并同步识别需求字段');
+        } else {
+          setErrorMessage('未检测到语音文字（国内网络下浏览器内置实时识别常受限），请改用「录音转文字」或「导入音频转写」');
         }
       };
 
       recognitionRef.current = recognition;
       recognition.start();
-      setMode('speech');
+      setActiveMode('speech');
       setElapsedSec(0);
-      setStatusMessage('正在实时聆听中文语音（边说边自动填入需求框）…');
+      setStatusMessage('正在实时聆听中文语音（点击「停止识别」可随时结束）…');
 
       clearTimer();
       timerRef.current = setInterval(() => {
         setElapsedSec((prev) => prev + 1);
       }, 1000);
     } catch {
-      void startMediaRecorderFallback();
+      void startMediaRecorder();
     }
   };
 
   const stopLiveAudio = () => {
     userStoppedRef.current = true;
     clearTimer();
-    if (mode === 'speech' && recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        recognitionRef.current = null;
-        setMode('idle');
+
+    const activeMode = modeRef.current;
+
+    if (activeMode === 'speech') {
+      const rec = recognitionRef.current;
+      recognitionRef.current = null;
+      const pendingInterim = interimTextRef.current.trim();
+      const hadText = sessionHasTextRef.current || Boolean(pendingInterim);
+
+      // 立即复位 UI，绝不等待可能卡死的浏览器 onend 回调
+      setActiveMode('idle');
+      setElapsedSec(0);
+      updateInterim('');
+      detachAndAbortSpeech(rec);
+
+      if (pendingInterim) {
+        onAppendRef.current(pendingInterim, { triggerAi: true });
+        setStatusMessage('已停止实时语音识别，并同步识别需求字段');
+      } else if (hadText) {
+        onAppendRef.current('', { triggerAi: true });
+        setStatusMessage('已停止实时语音识别，并同步识别需求字段');
+      } else {
+        setStatusMessage('');
+        setErrorMessage(
+          '已停止识别：当前浏览器实时引擎未返回文字（国内网络常见限制），请直接使用旁边的「录音转文字」或「导入音频转写」'
+        );
       }
-      setInterimText('');
-      onInterimRef.current?.('');
-      setStatusMessage('已完成实时语音输入，正在同步深度识别字段…');
       return;
     }
-    if (mode === 'recorder' && mediaRecorderRef.current) {
-      try {
-        if (mediaRecorderRef.current.state !== 'inactive') {
-          mediaRecorderRef.current.stop();
+
+    if (activeMode === 'recorder') {
+      const recorder = mediaRecorderRef.current;
+      setStatusMessage('正在结束录音并准备转写…');
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          releaseMediaStream();
+          mediaRecorderRef.current = null;
+          setActiveMode('idle');
+          setElapsedSec(0);
+          setErrorMessage('停止录音失败，已重置麦克风状态');
+          return;
         }
-      } catch {
+        // 兜底保护：若极端情况下 onstop 未在 1.5s 内触发，强制解锁 UI 并释放麦克风
+        clearStopGuardTimer();
+        stopGuardTimerRef.current = setTimeout(() => {
+          if (modeRef.current === 'recorder') {
+            releaseMediaStream();
+            mediaRecorderRef.current = null;
+            setActiveMode('idle');
+            setElapsedSec(0);
+            setErrorMessage('录音停止响应超时，已强制释放麦克风，请重试或使用「导入音频转写」');
+          }
+        }, 1500);
+      } else {
         releaseMediaStream();
         mediaRecorderRef.current = null;
-        setMode('idle');
+        setActiveMode('idle');
+        setElapsedSec(0);
       }
+      return;
     }
+
+    // 兜底解锁
+    cleanupAllAudio();
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -429,37 +542,63 @@ export function DemandAudioInputBar({
 
   return (
     <div className="mt-2 space-y-1.5">
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
-          disabled={disabled || transcribing}
+          disabled={disabled || transcribing || mode === 'recorder'}
           onClick={() => {
-            if (isListening) {
+            if (mode === 'speech') {
               stopLiveAudio();
             } else {
               startLiveSpeech();
             }
           }}
           className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-all disabled:opacity-50 ${
-            isListening
+            mode === 'speech'
               ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-600 shadow-xs'
               : 'bg-white hover:bg-emerald-50 text-[#183325] border-stone-200 hover:border-emerald-300'
           }`}
-          title="开启麦克风实时语音识别，说出客户要求即可自动转写并提取字段"
+          title="边说边实时出字（需浏览器支持内置语音服务）；若无反应请使用右侧「录音转文字」"
         >
-          {isListening ? (
+          {mode === 'speech' ? (
             <>
               <Square className="w-3 h-3 fill-current" />
-              <span>
-                {mode === 'recorder'
-                  ? `停止并转写 (${formatSeconds(elapsedSec)})`
-                  : `停止识别 (${formatSeconds(elapsedSec)})`}
-              </span>
+              <span>停止识别 ({formatSeconds(elapsedSec)})</span>
             </>
           ) : (
             <>
               <Mic className="w-3.5 h-3.5 text-emerald-700" />
               <span>实时语音识别</span>
+            </>
+          )}
+        </button>
+
+        <button
+          type="button"
+          disabled={disabled || transcribing || mode === 'speech'}
+          onClick={() => {
+            if (mode === 'recorder') {
+              stopLiveAudio();
+            } else {
+              void startMediaRecorder();
+            }
+          }}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-all disabled:opacity-50 ${
+            mode === 'recorder'
+              ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-600 shadow-xs'
+              : 'bg-white hover:bg-sky-50 text-sky-900 border-stone-200 hover:border-sky-300'
+          }`}
+          title="直接录下麦克风语音后调用后台大模型转写为文字，国内网络下最稳定"
+        >
+          {mode === 'recorder' ? (
+            <>
+              <Square className="w-3 h-3 fill-current" />
+              <span>停止并转写 ({formatSeconds(elapsedSec)})</span>
+            </>
+          ) : (
+            <>
+              <AudioLines className="w-3.5 h-3.5 text-sky-700" />
+              <span>录音转文字</span>
             </>
           )}
         </button>
@@ -503,7 +642,7 @@ export function DemandAudioInputBar({
               <div className="text-rose-700/80">
                 {mode === 'recorder'
                   ? '请说出受众、人数、时长及具体要求，完成后点击“停止并转写”。'
-                  : '请直接说话，系统将边听边填入上方需求框并识别字段。'}
+                  : '请直接说话，系统将边听边填入上方需求框并识别字段（若未出字请点停止后改用“录音转文字”）。'}
               </div>
             )}
           </div>
@@ -520,7 +659,7 @@ export function DemandAudioInputBar({
       {!isListening && !transcribing && statusMessage && (
         <div className="px-2.5 py-1 rounded-lg bg-emerald-50/70 border border-emerald-200/80 text-[11px] text-emerald-800 flex items-center gap-1.5">
           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-          <span className="truncate">{statusMessage}</span>
+          <span className="leading-relaxed">{statusMessage}</span>
         </div>
       )}
 
